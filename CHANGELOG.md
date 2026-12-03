@@ -2,6 +2,17 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.25 (2026-12-03)
+- **Compare flow verification dates without parenthetical notes.**
+  - **What:** Keep raw `Last verified` values in scanner output, but ignore parenthetical notes and their following sentence when comparing equal ISO dates.
+    Preserve mismatches for different dates, arbitrary suffixes, and empty values.
+    Keep the scanner in shadow mode and leave startup rules unchanged.
+  - **Why:** SmarType PR #755 reports false mismatches from parenthetical index notes.
+    PR #757 reports recurring unrelated date-mismatch noise.
+    The weekly review reproduced the equal-date fault with a failing scanner regression.
+  - **Check:** Run `node --test scripts/scan-flow-drift.test.mjs scripts/release.test.mjs` and `node scripts/check.mjs`.
+    Next week, confirm that equal annotated dates produce no mismatch and that different dates still produce one.
+
 ## 0.5.24 (2026-11-27)
 - **Add opt-in Budget mode (`budget mode` / `standard mode` and `AGENTS.md` `### Budget mode`) for lower-credit execution.**
   - **What:** Add `skills/dev-loop/references/budget-mode.md`, wire `Core Rule 4` in `com.github.copilot/rules/core.mdc` and `dev-loop-context.md`, and connect `skills/dev-loop/SKILL.md`, `references/review-panel.md`, `references/testing.md`, `assets/project-profile.md`, and `assets/pr-body.md`.

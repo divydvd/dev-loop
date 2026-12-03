@@ -178,6 +178,45 @@ test("T2: clean indexed flow doc scores 0 and ignores routes, functions, command
   assert.equal(checkout.diffStatus, "untouched");
 });
 
+test("verification date comparison ignores parenthetical notes but preserves other differences", (t) => {
+  const { repoRoot } = initRepo(t);
+  const cases = [
+    ["2026-10-01.", "2026-10-01 (source checked)", false],
+    ["2026-10-01 (source checked).", "2026-10-01", false],
+    ["2026-10-01 (source checked)", "2026-10-01 (docs checked)", false],
+    ["2026-11-06 (source). The PR records device evidence for the tested commit", "2026-11-06 (source)", false],
+    ["2026-10-01 (source checked)", "2026-10-02 (source checked)", true],
+    ["2026-10-01 draft", "2026-10-01", true],
+    ["2026-10-01 (source) draft (not verified)", "2026-10-01", true],
+    ["2026-10-010", "2026-10-01", true],
+    ["2026-10-01 (source checked)", "", true],
+  ];
+  writeRepoFile(repoRoot, "src/main.ts", "export const value = 1;\n");
+  const rows = cases.map(([docValue, indexValue], i) => {
+    writeRepoFile(
+      repoRoot,
+      `docs/flows/flow-${i}.md`,
+      `# Flow ${i}\n\nLast verified: ${docValue}\n\n## Key files\n- \`src/main.ts\`\n`,
+    );
+    return `| Flow ${i} | [flow-${i}.md](flow-${i}.md) | \`src/main.ts\` | ${indexValue} |`;
+  });
+  writeRepoFile(
+    repoRoot,
+    "docs/flows/INDEX.md",
+    ["# Flows", "", "| Flow | Doc | Key areas | Last verified |", "| --- | --- | --- | --- |", ...rows, ""].join("\n"),
+  );
+  git(repoRoot, ["add", "."]);
+  git(repoRoot, ["commit", "-m", "verification date fixtures"]);
+
+  const report = scanFlowDrift({ repoRoot });
+  for (const [i, [docValue, indexValue, mismatch]] of cases.entries()) {
+    const doc = report.docs.find((d) => d.docPath === `docs/flows/flow-${i}.md`);
+    assert.equal(doc.issues.includes("verified_date_mismatch"), mismatch, `${docValue} versus ${indexValue}`);
+    assert.equal(doc.lastVerifiedDoc, docValue.replace(/\.$/, ""));
+    assert.equal(doc.lastVerifiedIndex, indexValue);
+  }
+});
+
 test("T3: deleted key file, dead related flow, Last verified mismatch, missing indexed doc, and unindexed sibling doc compute exact 5 * issueCount", (t) => {
   const { repoRoot } = initRepo(t);
   writeRepoFile(repoRoot, "src/checkout/Cart.ts", "export const cart = 1;\n");
