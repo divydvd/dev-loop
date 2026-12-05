@@ -11,8 +11,10 @@ Source preparation does not change the live guard.
 
 ## Boundary
 
-The extension is separate from the dev-loop Copilot plugin.
-The plugin does not load this directory.
+This directory is an optional, advanced owner-only `@github/copilot-sdk/extension` tool.
+External community plugin users do not install it.
+The dev-loop plugin runs on Copilot CLI, Claude Code, and Gemini CLI without this extension.
+The extension is separate from the dev-loop Copilot plugin, and the plugin does not load this directory.
 The extension uses `joinSession` from `@github/copilot-sdk/extension` in a compatible extension host.
 Node can run the pure helper tests without that SDK.
 
@@ -330,6 +332,7 @@ For a corrected release, check `SOURCE.sha256` instead.
 ## Installation boundary
 
 Use the [owner installation guide](INSTALL.md), not a direct copy over an active extension.
+`owner-install.mjs` upgrades a reviewed owner installation and does not provide a `--fresh-install` path for external users.
 `owner-install.mjs` previews by default.
 Actual installation needs a pinned request, exact confirmation, and an owner attestation that affected hosts stopped.
 The package preserves the whole extension directory and provides a pinned rollback receipt.

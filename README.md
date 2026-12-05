@@ -18,7 +18,7 @@ A multi-host plugin and extension (GitHub Copilot, Claude Code, and Gemini CLI) 
 | Testing contract checks | `scripts/testing-contract.test.mjs` | Structural checks for test planning, evidence fields, coverage review, and readiness instructions. |
 | Objective metrics collector | `scripts/collect-metrics.mjs` | Read-only shadow-mode collector for 14-day code survival, Git-ancestry ledger verification, autonomy, route-bucketed `totalNanoAiu`, and mixed-host `unmatched_non_copilot_or_missing_session` PR reporting. |
 | Executable benchmark runner | `scripts/run-benchmark.mjs` | Isolated Git sandbox runner and anti-tampering oracle grader for baseline-vs-candidate plugin comparisons (`B1–B6`). |
-| Work-ledger source | `tools/work-ledger/` | Separate Copilot SDK extension with classification corrections, scoped controls, and verified local Maven recovery. Owner installation remains outstanding. The plugin does not load it, and it does not run on Claude Code or Gemini CLI. |
+| Work-ledger source | `tools/work-ledger/` | Optional, advanced owner-only `@github/copilot-sdk/extension` tool with classification corrections, scoped controls, and verified local Maven recovery. External community plugin users do not install it, the plugin does not load it, and it does not run on Claude Code or Gemini CLI. |
 
 ## Layers
 1. **Superpowers:** the process skills (brainstorming, plans, TDD, debugging, review).

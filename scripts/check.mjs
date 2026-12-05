@@ -539,6 +539,49 @@ function checkSkills() {
   }
 }
 
+function checkPackageJson() {
+  const pkgPath = join(root, "package.json");
+  if (!pathOrLinkExists(pkgPath)) {
+    if (pathOrLinkExists(join(root, "scripts/dev-loop-cli.mjs"))) fault(pkgPath, "package.json: missing root package.json");
+    return;
+  }
+  if (lstatSync(pkgPath).isSymbolicLink() || !checkExistingFileInsideDir(root, "package.json")) {
+    fault(pkgPath, "package.json: must be a regular file inside repo root");
+    return;
+  }
+  const pkg = readJson(pkgPath);
+  const pluginPath = join(root, "plugin.json");
+  const plugin = existsSync(pluginPath) ? readJson(pluginPath) : null;
+  if (!pkg) return;
+  if (plugin && pkg.name !== plugin.name) fault(pkgPath, `package.json: name "${pkg.name}" !== plugin.json "${plugin.name}"`);
+  if (plugin && pkg.version !== plugin.version) fault(pkgPath, `package.json: version "${pkg.version}" !== plugin.json "${plugin.version}"`);
+  if (pkg.private !== false) fault(pkgPath, "package.json: private must be false for npx execution");
+  if (pkg.license !== "MIT") fault(pkgPath, 'package.json: license must be "MIT"');
+  if (pkg.type !== "module") fault(pkgPath, 'package.json: type must be "module"');
+  if (typeof pkg.engines?.node !== "string" || !pkg.engines.node.trim()) fault(pkgPath, "package.json: engines.node is required");
+  for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies"]) {
+    if (pkg[field] !== undefined && (!isPlainObject(pkg[field]) || Object.keys(pkg[field]).length > 0)) fault(pkgPath, `package.json: ${field} must be empty`);
+  }
+  for (const hook of ["preinstall", "install", "postinstall", "prepare"]) {
+    if (pkg.scripts?.[hook] !== undefined) fault(pkgPath, `package.json: lifecycle install script "${hook}" is forbidden`);
+  }
+  const requiredBins = ["dev-loop", "dev-loop-init", "dev-loop-metrics"];
+  if (!isPlainObject(pkg.bin) || requiredBins.some((k) => typeof pkg.bin[k] !== "string")) {
+    fault(pkgPath, `package.json: bin must define ${requiredBins.join(", ")}`);
+    return;
+  }
+  for (const [cmd, relTarget] of Object.entries(pkg.bin)) {
+    const target = typeof relTarget === "string" && !isAbsolute(relTarget) ? checkExistingFileInsideDir(root, relTarget) : null;
+    if (!target || lstatSync(target).isSymbolicLink()) {
+      fault(pkgPath, `package.json: bin "${cmd}" must be a relative non-symlink file inside repo root`);
+      continue;
+    }
+    const text = readFileSync(target, "utf8");
+    if (!text.startsWith("#!/usr/bin/env node\n") || text.includes("\r")) fault(target, `bin "${cmd}" needs LF #!/usr/bin/env node shebang`);
+    if (process.platform !== "win32" && (statSync(target).mode & 0o111) === 0) fault(target, `bin "${cmd}" target must be executable`);
+  }
+}
+
 export function checkRepo(repoRoot = defaultRoot) {
   const prevRoot = root;
   const prevFaults = faults;
@@ -548,6 +591,7 @@ export function checkRepo(repoRoot = defaultRoot) {
     const agentsPath = join(root, "AGENTS.md");
     const agentsBytes = existsSync(agentsPath) ? utf8Bytes(readFileSync(agentsPath, "utf8")) : 0;
     checkManifest();
+    checkPackageJson();
     checkRules(agentsBytes);
     checkHooks(agentsBytes);
     checkSkills();

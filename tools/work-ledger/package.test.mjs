@@ -26,3 +26,20 @@ test("owner package pins runtime, installer, provenance, and owner guides", () =
     "fixtures/real-host-acceptance.py",
   ].sort());
 });
+
+test("README.md and tools/work-ledger/README.md label work-ledger as an optional, advanced owner-only Copilot SDK extension", () => {
+  const repoReadme = fs.readFileSync(path.join(root, "..", "..", "README.md"), "utf8");
+  const workLedgerRow = repoReadme.split("\n").find((line) => line.startsWith("| Work-ledger source |"));
+  assert.ok(workLedgerRow, "root README.md must keep the Work-ledger source table row");
+  assert.match(workLedgerRow, /optional,\s*advanced\s+owner-only/i);
+  assert.match(workLedgerRow, /@github\/copilot-sdk\/extension/);
+  assert.match(workLedgerRow, /community|external/i);
+
+  const toolReadme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+  assert.match(toolReadme, /optional,\s*advanced\s+owner-only/i);
+  assert.match(toolReadme, /@github\/copilot-sdk\/extension/);
+  assert.match(toolReadme, /external community plugin users do not install/i);
+  assert.match(toolReadme, /Copilot CLI,\s*Claude Code,\s*and\s*Gemini CLI/i);
+  assert.match(toolReadme, /--fresh-install/);
+});
+

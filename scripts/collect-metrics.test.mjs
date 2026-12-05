@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import * as timing from "./collect-metrics.mjs";
 
@@ -1835,3 +1835,56 @@ test("T-M5-1: mixed-host Copilot and non-Copilot PRs preserve Git/GitHub metrics
     rmSync(gitDir, { recursive: true, force: true });
   }
 });
+
+test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and invalid-option handling", () => {
+  const dir = makeTempDir("metrics-symlink");
+  try {
+    assert.equal(typeof timing.runMetricsCli, "function");
+    const helpLines = [];
+    assert.equal(timing.runMetricsCli(["--help"], { stdout: (s) => helpLines.push(s) }), 0);
+    assert.match(helpLines.join("\n"), /Usage:.*metrics/i);
+
+    const errLines = [];
+    const emptyOpts = ["--ledger-dir", join(dir, "no-ledger"), "--sessions-dir", join(dir, "no-sessions")];
+    assert.equal(timing.runMetricsCli(["--unknown-flag"], { stderr: (s) => errLines.push(s) }), 1);
+    assert.match(errLines.join("\n"), /unknown/i);
+    assert.equal(timing.runMetricsCli(["--format", "yaml", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+    assert.equal(timing.runMetricsCli(["--maturity-days", "abc", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+    assert.equal(timing.runMetricsCli(["--maturity-days", "-1", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+
+    const binDir = join(dir, ".bin");
+    mkdirSync(binDir);
+    const shim = join(binDir, "dev-loop-metrics");
+    symlinkSync(resolve("scripts/collect-metrics.mjs"), shim);
+    const prsPath = join(dir, "prs.json");
+    writeFileSync(prsPath, "[]");
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k]) => k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS" && !k.startsWith("GIT_"),
+      ),
+    );
+
+    const raw = execFileSync(
+      process.execPath,
+      [
+        shim,
+        "--repo",
+        "org/app",
+        "--prs-file",
+        prsPath,
+        "--ledger-dir",
+        join(dir, "no-ledger"),
+        "--sessions-dir",
+        join(dir, "no-sessions"),
+        "--format",
+        "json",
+      ],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.mergedPrCount, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
