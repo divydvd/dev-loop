@@ -1648,3 +1648,278 @@ test("host capability matrix and copilot/claude/gemini guides synchronize happy-
     assert.match(doc, /ready/i, `${name} must preserve readiness when the local happy-flow video exists`);
   }
 });
+
+test("T-OSS-M1-1: checkRepo enforces manifest license validation and parity across all host and marketplace manifests", () => {
+  // 1. Minimal fixtures omitting license still pass, while child-only license without plugin.json license faults
+  withFixtureRepo((dir) => {
+    assert.deepEqual(checkMod.checkRepo(dir), []);
+
+    mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+    writeFileSync(
+      join(dir, ".claude-plugin/plugin.json"),
+      JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+    );
+    const childOnlyFaults = checkMod.checkRepo(dir);
+    assert.ok(
+      childOnlyFaults.some((f) => f.includes(".claude-plugin/plugin.json") && f.includes("license")),
+      `expected fault when child manifest sets license without plugin.json license, got: ${childOnlyFaults.join("; ")}`,
+    );
+  });
+
+  // 2. Blank, whitespace-padded, or non-string plugin.json license faults
+  for (const badLicense of ["", "   ", " MIT ", 123, null]) {
+    withFixtureRepo((dir) => {
+      writeFileSync(
+        join(dir, "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "dev-loop",
+          version: "0.5.13",
+          license: badLicense,
+        }),
+      );
+      const faults = checkMod.checkRepo(dir);
+      assert.ok(
+        faults.some((f) => f.startsWith("plugin.json:") && f.includes("license")),
+        `expected plugin.json license fault for ${JSON.stringify(badLicense)}, got: ${faults.join("; ")}`,
+      );
+    });
+  }
+
+  // 3. When plugin.json sets "MIT", all present host and marketplace manifests must match "MIT"
+  withFixtureRepo((dir) => {
+    mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+    mkdirSync(join(dir, ".codex-plugin"), { recursive: true });
+    writeFileSync(join(dir, "dev-loop-context.md"), CORE_BODY);
+
+    const writeAligned = () => {
+      writeFileSync(
+        join(dir, "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "dev-loop",
+          version: "0.5.13",
+          license: "MIT",
+        }),
+      );
+      writeFileSync(
+        join(dir, ".github/plugin/marketplace.json"),
+        JSON.stringify({
+          name: "dev-loop",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        }),
+      );
+      writeFileSync(
+        join(dir, ".claude-plugin/plugin.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+      );
+      writeFileSync(
+        join(dir, ".claude-plugin/marketplace.json"),
+        JSON.stringify({
+          name: "dev-loop",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        }),
+      );
+      writeFileSync(
+        join(dir, ".codex-plugin/plugin.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+      );
+      writeFileSync(
+        join(dir, "gemini-extension.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", contextFileName: "dev-loop-context.md", license: "MIT" }),
+      );
+    };
+
+    writeAligned();
+    assert.deepEqual(checkMod.checkRepo(dir), []);
+
+    for (const [relPath, driftedContent] of [
+      [
+        ".github/plugin/marketplace.json",
+        { name: "dev-loop", metadata: { version: "0.5.13" }, plugins: [{ name: "dev-loop", version: "0.5.13" }] },
+      ],
+      [
+        ".github/plugin/marketplace.json",
+        {
+          name: "dev-loop",
+          license: "MIT",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        },
+      ],
+      [".claude-plugin/plugin.json", { name: "dev-loop", version: "0.5.13", license: "Apache-2.0" }],
+      [
+        ".claude-plugin/marketplace.json",
+        { name: "dev-loop", metadata: { version: "0.5.13" }, plugins: [{ name: "dev-loop", version: "0.5.13", license: "BSD-3-Clause" }] },
+      ],
+      [
+        ".claude-plugin/marketplace.json",
+        {
+          name: "dev-loop",
+          license: "MIT",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        },
+      ],
+      [".codex-plugin/plugin.json", { name: "dev-loop", version: "0.5.13" }],
+      ["gemini-extension.json", { name: "dev-loop", version: "0.5.13", contextFileName: "dev-loop-context.md" }],
+    ]) {
+      writeAligned();
+      writeFileSync(join(dir, relPath), JSON.stringify(driftedContent));
+      const faults = checkMod.checkRepo(dir);
+      assert.ok(
+        faults.some((f) => f.startsWith(`${relPath}:`) && f.includes("license")),
+        `expected license drift fault on ${relPath}, got: ${faults.join("; ")}`,
+      );
+    }
+  });
+
+  // 4. Real repository manifests all declare "MIT" at >= 0.5.26 and CHANGELOG.md documents 0.5.26
+  const rootPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugin.json"), "utf8"));
+  const ghMarket = JSON.parse(readFileSync(join(REPO_ROOT, ".github/plugin/marketplace.json"), "utf8"));
+  const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin/plugin.json"), "utf8"));
+  const claudeMarket = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin/marketplace.json"), "utf8"));
+  const geminiExt = JSON.parse(readFileSync(join(REPO_ROOT, "gemini-extension.json"), "utf8"));
+
+  assert.equal(rootPlugin.license, "MIT");
+  assert.equal(ghMarket.plugins[0]?.license, "MIT");
+  assert.equal(claudePlugin.license, "MIT");
+  assert.equal(claudeMarket.plugins[0]?.license, "MIT");
+  assert.equal(geminiExt.license, "MIT");
+  assert.equal(ghMarket.license, undefined, "top-level .github/plugin/marketplace.json should keep license inside plugins[0]");
+  assert.equal(claudeMarket.license, undefined, "top-level .claude-plugin/marketplace.json must not set license (claude --strict)");
+
+  const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8");
+  assert.match(changelog, /^## 0\.5\.26\b/m);
+});
+
+test("T-OSS-M1-2: repository includes MIT LICENSE, scoped .gitignore, community guides, FUNDING.yml, and valid GitHub issue/PR templates", () => {
+  const license = readFileSync(join(REPO_ROOT, "LICENSE"), "utf8");
+  assert.match(license, /^MIT License\b/m);
+  assert.match(license, /Copyright \(c\) 2026 Divy Dwivedi/);
+  assert.match(license, /Permission is hereby granted, free of charge/);
+
+  assert.equal(existsSync(join(REPO_ROOT, ".gitignore")), true, ".gitignore must exist at repo root");
+  for (const ignoredPath of [
+    ".DS_Store",
+    "nested/.DS_Store",
+    "node_modules/pkg/index.js",
+    ".superpowers/sdd/plan/progress.md",
+    ".env",
+    ".env.local",
+    "nested/.env.production",
+    "debug.log",
+    "logs/run.log",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "--no-index", "-q", ignoredPath], {
+      cwd: REPO_ROOT,
+      env: sanitizedEnv(),
+    });
+    assert.equal(res.status, 0, `expected .gitignore to ignore ${ignoredPath}`);
+  }
+  for (const trackedPath of [
+    "docs/superpowers/plans/example.md",
+    "docs/superpowers/specs/example-design.md",
+    ".github/workflows/check.yml",
+    "plugin.json",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "--no-index", "-q", trackedPath], {
+      cwd: REPO_ROOT,
+      env: sanitizedEnv(),
+    });
+    assert.equal(res.status, 1, `expected .gitignore NOT to ignore ${trackedPath}`);
+  }
+
+  const contributing = readFileSync(join(REPO_ROOT, "CONTRIBUTING.md"), "utf8");
+  assert.match(contributing, /node scripts\/check\.mjs/);
+  assert.match(contributing, /CHANGELOG\.md/);
+  assert.match(contributing, /\b400\b/);
+  assert.match(contributing, /com\.github\.copilot\/rules\/core\.mdc/);
+  assert.doesNotMatch(contributing, /\/Users\/|\/home\//);
+
+  const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8");
+  assert.match(security, /https:\/\/github\.com\/divydvd\/dev-loop\/security\/advisories\/new/);
+  assert.match(security, /instructions?.*not.*sandbox|not a runtime sandbox|instruction-only/is);
+  assert.doesNotMatch(security, /\/Users\/|\/home\//);
+
+  const funding = readFileSync(join(REPO_ROOT, ".github/FUNDING.yml"), "utf8");
+  assert.match(funding, /^github:\s*\[divydvd\]\s*$/m);
+
+  for (const formName of ["bug_report.yml", "feature_request.yml"]) {
+    const raw = readFileSync(join(REPO_ROOT, ".github/ISSUE_TEMPLATE", formName), "utf8");
+    assert.doesNotMatch(raw, /\t/, `${formName} must use spaces, not tabs`);
+    assert.match(raw, /^name:\s+\S+/m, `${formName} missing name`);
+    assert.match(raw, /^description:\s+\S+/m, `${formName} missing description`);
+    assert.match(raw, /^title:\s+\S+/m, `${formName} missing title`);
+    assert.match(raw, /^body:\s*$/m, `${formName} missing body array`);
+    const ids = [...raw.matchAll(/^\s+id:\s+([a-z0-9_-]+)\s*$/gm)].map((m) => m[1]);
+    assert.ok(ids.length >= 2, `${formName} must declare at least 2 input field ids`);
+    assert.equal(new Set(ids).size, ids.length, `${formName} has duplicate input field ids`);
+    const labels = [...raw.matchAll(/^\s+label:\s+\S+/gm)];
+    assert.equal(labels.length, ids.length, `${formName} must pair each input id with an attributes.label`);
+  }
+
+  const issueConfig = readFileSync(join(REPO_ROOT, ".github/ISSUE_TEMPLATE/config.yml"), "utf8");
+  assert.doesNotMatch(issueConfig, /\t/);
+  assert.match(issueConfig, /^blank_issues_enabled:\s+(true|false)\s*$/m);
+
+  const prTemplate = readFileSync(join(REPO_ROOT, ".github/PULL_REQUEST_TEMPLATE.md"), "utf8");
+  assert.match(prTemplate, /node scripts\/check\.mjs/);
+  assert.match(prTemplate, /CHANGELOG\.md/);
+  assert.match(prTemplate, /skills\/dev-loop\/assets\/pr-body\.md/);
+
+  for (const m1RelPath of [
+    "LICENSE",
+    ".gitignore",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    ".github/FUNDING.yml",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "docs/superpowers/specs/2026-12-05-oss-community-launch-m1-design.md",
+    "docs/superpowers/plans/2026-12-05-oss-hygiene-m1.md",
+  ]) {
+    const content = readFileSync(join(REPO_ROOT, m1RelPath), "utf8");
+    assert.doesNotMatch(
+      content,
+      /\/Users\/|\/home\/|\/Volumes\/|C:\\Users\\/,
+      `${m1RelPath} must not contain machine-specific local user paths`,
+    );
+  }
+});
+
+test("T-OSS-M1-3: git index tracks zero .superpowers files and README.md omits stale private-repo claim", () => {
+  const trackedSuperpowers = spawnSync("git", ["ls-files", ".superpowers"], {
+    cwd: REPO_ROOT,
+    env: sanitizedEnv(),
+    encoding: "utf8",
+  });
+  assert.equal(trackedSuperpowers.status, 0);
+  assert.equal(
+    trackedSuperpowers.stdout.trim(),
+    "",
+    `expected zero tracked .superpowers files, got: ${trackedSuperpowers.stdout.trim()}`,
+  );
+
+  // Verify non-no-index git check-ignore also ignores the formerly tracked file now that it is untracked
+  const realIgnoreCheck = spawnSync(
+    "git",
+    ["check-ignore", "-q", ".superpowers/sdd/2026-10-30-local-maven-recovery/progress.md"],
+    { cwd: REPO_ROOT, env: sanitizedEnv() },
+  );
+  assert.equal(
+    realIgnoreCheck.status,
+    0,
+    "expected git check-ignore (with index) to ignore untracked .superpowers ledger",
+  );
+
+  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  assert.doesNotMatch(readme, /This repo is private/i);
+});
+
+
+

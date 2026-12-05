@@ -173,14 +173,36 @@ function checkManifest() {
   if (!PLUGIN_NAME.test(plugin.name ?? "")) fault(pluginPath, `name "${plugin.name}" is not valid`);
   const version = typeof plugin.version === "string" ? plugin.version : "";
   if (!version) fault(pluginPath, "version is missing or is not a string");
+  const hasPluginLicense =
+    typeof plugin.license === "string" &&
+    plugin.license.trim().length > 0 &&
+    plugin.license.trim() === plugin.license;
+  if (plugin.license !== undefined && !hasPluginLicense) {
+    fault(pluginPath, "license must be a trimmed non-empty string when specified");
+  }
+  const checkChildLicense = (targetPath, childObj) => {
+    if (hasPluginLicense) {
+      if (childObj.license !== plugin.license) {
+        fault(targetPath, `license "${childObj.license}" differs from plugin.json license "${plugin.license}"`);
+      }
+    } else if (plugin.license === undefined && childObj.license !== undefined) {
+      fault(targetPath, `license "${childObj.license}" is set while plugin.json has no license`);
+    }
+  };
 
+  if (market.license !== undefined) {
+    fault(marketPath, "license must be set on plugins[0].license, not at marketplace.json root");
+  }
   if (!Array.isArray(market.plugins)) {
     fault(marketPath, "plugins must be an array");
   } else {
     const entry = market.plugins.find((p) => p?.name === plugin.name);
     if (!entry) fault(marketPath, `no plugin entry named "${plugin.name}"`);
-    else if (entry.version !== plugin.version) {
-      fault(marketPath, `version ${entry.version} differs from plugin.json version ${plugin.version}`);
+    else {
+      if (entry.version !== plugin.version) {
+        fault(marketPath, `version ${entry.version} differs from plugin.json version ${plugin.version}`);
+      }
+      checkChildLicense(marketPath, entry);
     }
   }
   if (market.metadata?.version !== plugin.version) {
@@ -199,6 +221,7 @@ function checkManifest() {
     if (!host) continue;
     if (host.name !== plugin.name) fault(hostPath, `name "${host.name}" differs from plugin.json name "${plugin.name}"`);
     if (host.version !== plugin.version) fault(hostPath, `version ${host.version} differs from plugin.json version ${plugin.version}`);
+    checkChildLicense(hostPath, host);
     if (relManifest === "gemini-extension.json") {
       if (typeof plugin.description === "string" && host.description !== plugin.description) {
         fault(hostPath, "description differs from plugin.json description");
@@ -218,13 +241,19 @@ function checkManifest() {
         if (claudeMarket.name !== plugin.name) {
           fault(claudeMarketPath, `name "${claudeMarket.name}" differs from plugin.json name "${plugin.name}"`);
         }
+        if (claudeMarket.license !== undefined) {
+          fault(claudeMarketPath, "license must be set on plugins[0].license, not at marketplace.json root");
+        }
         if (!Array.isArray(claudeMarket.plugins)) {
           fault(claudeMarketPath, "plugins must be an array");
         } else {
           const claudeEntry = claudeMarket.plugins.find((p) => p?.name === plugin.name);
           if (!claudeEntry) fault(claudeMarketPath, `no plugin entry named "${plugin.name}"`);
-          else if (claudeEntry.version !== plugin.version) {
-            fault(claudeMarketPath, `version ${claudeEntry.version} differs from plugin.json version ${plugin.version}`);
+          else {
+            if (claudeEntry.version !== plugin.version) {
+              fault(claudeMarketPath, `version ${claudeEntry.version} differs from plugin.json version ${plugin.version}`);
+            }
+            checkChildLicense(claudeMarketPath, claudeEntry);
           }
         }
         if (claudeMarket.metadata?.version !== undefined && claudeMarket.metadata.version !== plugin.version) {

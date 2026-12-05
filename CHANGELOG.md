@@ -2,6 +2,17 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.26 (2026-12-05)
+- **Add MIT open-source hygiene, community health templates, manifest license parity, and internal leak cleanup (Milestone 1).**
+  - **What:** Add `LICENSE` (MIT, `Copyright (c) 2026 Divy Dwivedi`), `.gitignore` (`.DS_Store`, `node_modules/`, `/.superpowers/`, `.env*`, `*.log`), `CONTRIBUTING.md`, `SECURITY.md`, `.github/FUNDING.yml` (`github: [divydvd]`), `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`, and `.github/PULL_REQUEST_TEMPLATE.md` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines, `+0` startup bytes).
+    Add `"license": "MIT"` across all five host manifests (`plugin.json`, `.github/plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and `gemini-extension.json`) at version `0.5.26`, and extend `checkManifest()` in `scripts/check.mjs` to enforce cross-manifest `license` validation and parity.
+    Untrack `.superpowers/sdd/2026-10-30-local-maven-recovery/progress.md` from the Git index, delete the stale `- This repo is private. The Copilot cloud agent may not be able to read it.` line from `README.md`, and add `T-OSS-M1-1`, `T-OSS-M1-2`, and `T-OSS-M1-3` in `scripts/portability-contract.test.mjs`.
+  - **Why:** Prior to public open-source release, `divydvd/dev-loop` lacked a root `LICENSE`, `.gitignore`, security and contribution guides, GitHub issue/PR forms, and `"license": "MIT"` metadata across its five host manifests (`plugin.json` `0.5.25`).
+    In addition, `git ls-files` still tracked `.superpowers/sdd/2026-10-30-local-maven-recovery/progress.md` from an internal session, and `README.md:639` stated that the repository was private.
+    Validating `"license": "MIT"` inside `plugins[0]` (rather than top-level `marketplace.json`) passed `copilot plugin install`, `claude plugin validate --strict --json`, and `gemini extensions validate` with zero schema errors.
+  - **Check:** Run `node scripts/check.mjs`, all `13` `.github/workflows/check.yml` test suites (`scripts/portability-contract.test.mjs` `T-OSS-M1-1`–`T-OSS-M1-3` and `scripts/release.test.mjs`), and isolated temporary-home `copilot`, `claude`, and `gemini` CLI checks.
+    During the next weekly `infra-review`, confirm that GitHub's community profile detects `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, issue templates, PR template, and `FUNDING.yml`, and that `git ls-files .superpowers` remains empty across merged PRs.
+
 ## 0.5.25 (2026-12-04)
 - **Require at least one complete happy-flow video on unwaived visible-flow tests, recorded once at final Step-6 `HEAD` verification.**
   - **What:** Update `skills/dev-loop/SKILL.md` (`## 6. Verify`, `## 7. Ship`, `## 8. Report`, and `## Stop conditions`), `skills/dev-loop/assets/acceptance-record.md`, `skills/dev-loop/assets/pr-body.md` (`### Happy-flow video` inside `## Screenshots`), `skills/dev-loop/assets/project-profile.md` (`5,382 <= 5,500` bytes), `skills/dev-loop/references/testing.md`, and `skills/dev-loop/references/hosts/{README,copilot,claude,gemini}.md` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` unchanged (`0` diff lines, `+0` startup bytes).
