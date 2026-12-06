@@ -1230,6 +1230,50 @@ test("B-T7b: budgetMode configures sandbox AGENTS.md, BENCHMARK_BUDGET_MODE, pro
   }
 });
 
+test("B-T7c-root-calls: sandbox requests override logged turns independently of complete event cost", () => {
+  const dir = makeTempDir("root-calls");
+  try {
+    const home = join(dir, "home"), session = join(home, "session-state", "main");
+    mkdirSync(session, { recursive: true });
+    writeFileSync(join(session, "events.jsonl"), [
+      { type: "assistant.turn_start", data: { turnId: "0" } },
+      { type: "session.shutdown", data: { totalNanoAiu: 5000 } },
+    ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+    writeFileSync(join(dir, "usage.json"), JSON.stringify({
+      modelMetrics: { model: { requests: { count: 16 }, usage: { totalNanoAiu: 5000 } } },
+    }));
+    const telemetry = benchMod.extractSandboxTelemetry(home, dir);
+    assert.equal(telemetry.modelCalls, 16);
+    assert.equal(telemetry.totalNanoAiu, 5000, "event and sandbox cost must not be added together");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("B-T7c-root-cost: complete sandbox cost replaces an incomplete session sum", () => {
+  const dir = makeTempDir("root-cost");
+  try {
+    const home = join(dir, "home"), sessions = join(home, "session-state");
+    mkdirSync(join(sessions, "main"), { recursive: true });
+    mkdirSync(join(sessions, "reviewer"), { recursive: true });
+    writeFileSync(join(sessions, "main", "usage.json"), JSON.stringify({
+      modelMetrics: { model: { requests: { count: 13 }, usage: { totalNanoAiu: 5000 } } },
+    }));
+    writeFileSync(join(sessions, "reviewer", "usage.json"), JSON.stringify({
+      modelMetrics: { model: { requests: { count: 3 }, usage: {} } },
+    }));
+    writeFileSync(join(dir, "usage.json"), JSON.stringify({
+      modelMetrics: { model: { requests: { count: 16 }, usage: { totalNanoAiu: 7000 } } },
+    }));
+    const telemetry = benchMod.extractSandboxTelemetry(home, dir);
+    assert.equal(telemetry.totalNanoAiu, 7000);
+    assert.equal(telemetry.modelCalls, 16);
+    assert.equal(telemetry.activeSec, null, "usage totals do not establish event timing");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("B-T7c: live copilot -p passes --usage-output-file and extractSandboxTelemetry falls back to sandbox and session usage.json", () => {
   const dir = makeTempDir("usage-json");
   try {
@@ -1451,6 +1495,15 @@ test("B-T7c: live copilot -p passes --usage-output-file and extractSandboxTeleme
     assert.equal(oneArgMixed.modelCalls, 4, "must sum events.jsonl calls (1) + usage.json-only subagent calls (3) and ignore parent usage.json");
     const twoArgPartialTop = benchMod.extractSandboxTelemetry(mixedHome, mixedRoot);
     assert.equal(twoArgPartialTop.totalNanoAiu, 12500, "topUsage lacking totalNanoAiu must not mask complete per-session nanoAIU");
+    writeFileSync(join(mixedRoot, "usage.json"), JSON.stringify({
+      modelMetrics: {
+        metered: { requests: { count: 1 }, usage: { totalNanoAiu: 10000 } },
+        partial: { usage: { totalNanoAiu: 2500 } },
+      },
+    }));
+    const partialRootCalls = benchMod.extractSandboxTelemetry(mixedHome, mixedRoot);
+    assert.equal(partialRootCalls.modelCalls, 4, "incomplete sandbox request counts must not mask available session counts");
+    assert.equal(partialRootCalls.totalNanoAiu, 12500);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

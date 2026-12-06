@@ -62,15 +62,20 @@ The expected result is deterministic zero-credit CI coverage of `O1`–`O11` web
 
 | Case | Required | Input / risk | Expected result | Method / location | Status |
 | --- | --- | --- | --- | --- | --- |
-| T4-root-calls | yes | One logged event turn with complete cost; sandbox usage has 16 requests | Return 16 requests, not one logged turn; do not add cost twice | `scripts/run-benchmark.test.mjs`, root request regression | pending |
-| T4-root-cost | yes | One metered session and one session with missing cost; sandbox cost is complete | Return complete sandbox cost and requests; no partial sum | `scripts/run-benchmark.test.mjs`, root cost regression | pending |
-| T4-root-partial | yes | Sandbox usage omits cost or requests | Preserve available complete session metrics; missing metrics stay null | Existing T4 plus focused controls | pending |
+| T4-root-calls | yes | One logged event turn with complete cost; sandbox usage has 16 requests | Return 16 requests, not one logged turn; do not add cost twice | `scripts/run-benchmark.test.mjs`, root request regression | RED then GREEN; final head run pending |
+| T4-root-cost | yes | One metered session and one session with missing cost; sandbox cost is complete | Return complete sandbox cost and requests; no partial sum | `scripts/run-benchmark.test.mjs`, root cost regression | RED then GREEN; final head run pending |
+| T4-root-partial | yes | Sandbox usage omits cost or requests | Preserve available complete session metrics; missing metrics stay null | Existing T4 plus focused controls | GREEN; final head run pending |
 | T5-current-main | yes | Merge current main and synchronize six manifests at 0.5.35 | Preserve current docs and all CI cases | Plugin check and all CI suites | pending |
 
 - Existing matrix T1–T5 remains required. Its passing records above describe historical evidence, not the resumed head.
 - Inventory remains the existing CI suites; no new inventory is introduced.
 - Review coverage: reuse the saved initial panel and follow-up reviews; require a fresh review of final content and merge interactions.
 - Decisions: release 0.5.35 follows the coordinator's allocation; no source dependency on PR #56.
+- Merge commit: `9c7ace0967b6d88feed271e202404d786b3e0068` integrates main `eb1cc3e` without a rebase or history rewrite.
+- RED: `node --test --test-name-pattern='B-T7c-root' scripts/run-benchmark.test.mjs` failed both tests at original code `a96df09`: `1 !== 16`, `null !== 7000`.
+- GREEN: `node --test --test-name-pattern='B-T7c' scripts/run-benchmark.test.mjs` passed 3/3 after the correction.
+- Integration check: `node --test scripts/run-benchmark.test.mjs scripts/testing-contract.test.mjs scripts/portability-contract.test.mjs scripts/release.test.mjs` passed 73/73 on the pre-commit worktree.
+- `node scripts/check.mjs` reported `check: no faults`. Full final-head CI and independent final-content review remain required.
 
 - [x] Plan and compact test matrix saved before implementation.
 - [x] Task 1 (TDD): Added failing tests (`T1`–`T4`) in `scripts/run-benchmark.test.mjs`, verified RED, implemented `B7-webhook-queue`, `budgetMode` flags, and `usage.json` telemetry in `scripts/run-benchmark.mjs`, and verified GREEN.
@@ -78,6 +83,7 @@ The expected result is deterministic zero-credit CI coverage of `O1`–`O11` web
 - [x] Task 3 (Review & verify): Ran Step-5 `panel` review (`arch-correctness`, `concurrency-state`, `security-privacy` -> `skeptic-judge`), fixed `SJ-1`–`SJ-7` (`19a33aa`), opened PR `#55`, fixed Round-1 `CCR-1`–`CCR-3` + `F-1`–`F-2` (`6bfdc02`), fixed Round-2 `CCR2-1`–`CCR2-3` with RED->GREEN tests, and verified `node scripts/check.mjs` + all `.github/workflows/check.yml` suites.
 
 ## Conclusion
-All `T1`–`T5` test cases, `node scripts/check.mjs`, and `.github/workflows/check.yml` suites pass with zero local path leaks and `175` changed production lines (`+140/-35`).
-Next, complete the focused follow-up review on the committed Round-2 `HEAD` SHA, push Round 2 (`2` fix rounds max per `Core Rule 20`) to PR `#55` without merging (`Core Rule 21`), and verify GitHub Actions `check` and `copilot-pull-request-reviewer`.
-The main remaining check is GitHub Actions `check` and `copilot-pull-request-reviewer` on the final Round-2 commit.
+The resumed correction passes both sandbox-root regressions and the targeted integration suites.
+Complete final-head verification and independent review before publishing the owner-directed correction to existing PR #55.
+Keep the saved live report as historical evidence; do not claim a new A/B experiment.
+The owner must review the final PR and explicitly authorize its later merge in release order.

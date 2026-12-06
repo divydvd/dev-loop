@@ -371,7 +371,7 @@ function readUsageMetrics(filePath) {
 export function extractSandboxTelemetry(homeDir, sandboxDir = null) {
   const empty = { totalNanoAiu: null, modelCalls: null, duplicateReadRate: null, activeSec: null, parallelismFactor: null };
   const sessRoot = join(homeDir, "session-state"), topUsage = readUsageMetrics(sandboxDir ? join(sandboxDir, "usage.json") : null);
-  let sessNanoSum = 0, hasSessNano = false, missingSessNano = false, hasSessUsageFile = false, missingSessCalls = false, missingActiveTime = false, calls = 0, hasSession = false, readChars = 0, dupChars = 0, toolWorkSec = 0;
+  let sessNanoSum = 0, hasSessNano = false, missingSessNano = false, missingSessCalls = false, missingActiveTime = false, calls = 0, hasSession = false, readChars = 0, dupChars = 0, toolWorkSec = 0;
   const activeIvs = [], toolIvs = [];
   if (existsSync(sessRoot)) {
     for (const entry of readdirSync(sessRoot, { withFileTypes: true })) {
@@ -379,7 +379,6 @@ export function extractSandboxTelemetry(homeDir, sandboxDir = null) {
       const evPath = join(sessRoot, entry.name, "events.jsonl"), uSess = readUsageMetrics(join(sessRoot, entry.name, "usage.json")), hasEv = existsSync(evPath);
       if (!hasEv && !uSess) continue;
       hasSession = true;
-      if (uSess) hasSessUsageFile = true;
       const m = hasEv ? parseSessionEvents(evPath) : null;
       const sNano = m?.totalNanoAiu ?? uSess?.totalNanoAiu ?? null;
       const rawCalls = uSess?.modelCalls ?? (m?.totalNanoAiu !== null && m?.totalNanoAiu !== undefined ? m.modelCalls : (m && m.modelCalls > 0 ? m.modelCalls : (uSess?.active ? null : (m?.modelCalls ?? null))));
@@ -396,11 +395,10 @@ export function extractSandboxTelemetry(homeDir, sandboxDir = null) {
   if (!hasSession && !topUsage) return empty;
   const mergedActive = mergeIntervals(activeIvs), mergedTools = mergeIntervals(toolIvs);
   const toolClockSec = mergedTools.reduce((a, [s, e]) => a + (e - s), 0) / 1000;
-  const completeSessions = hasSessNano && !missingSessNano, partialPerSession = hasSessUsageFile && missingSessNano;
-  const partialPerSessionCalls = hasSessUsageFile && missingSessCalls;
+  const completeSessions = hasSessNano && !missingSessNano;
   return {
-    totalNanoAiu: completeSessions ? sessNanoSum : (!partialPerSession ? (topUsage?.totalNanoAiu ?? null) : null),
-    modelCalls: hasSession && !missingSessCalls && (completeSessions || !topUsage?.modelCalls) ? calls : (!partialPerSessionCalls ? (topUsage?.modelCalls ?? null) : null),
+    totalNanoAiu: completeSessions ? sessNanoSum : (topUsage?.totalNanoAiu ?? null),
+    modelCalls: topUsage?.modelCalls ?? (hasSession && !missingSessCalls ? calls : null),
     duplicateReadRate: readChars > 0 ? dupChars / readChars : null,
     activeSec: mergedActive.length > 0 && !missingActiveTime ? mergedActive.reduce((a, [s, e]) => a + (e - s), 0) / 1000 : null,
     parallelismFactor: toolClockSec > 0 && !missingActiveTime ? toolWorkSec / toolClockSec : null,
