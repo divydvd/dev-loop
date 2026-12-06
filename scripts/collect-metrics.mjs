@@ -610,6 +610,107 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
 
 const fmtPct = (num, den, rate) => (rate === null || rate === undefined ? "n/a" : `${num}/${den} (${(rate * 100).toFixed(1)}%)`);
 const fmtNum = (n, digits = 1) => (Number.isFinite(n) ? n.toFixed(digits) : "n/a");
+const escapeHtml = (value) => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+export function formatHtmlReport(r) {
+  const cs = r.durability.codeSurvival;
+  const survivalCell = cs.rate !== null ? fmtPct(cs.survivingLines, cs.addedLines, cs.rate) : `n/a (${cs.status === "ok" ? "no_added_prod_lines" : cs.status})`;
+  const partialLabel = r.durability.fixupStatus === "blame_unavailable" ? "explicit refs" : "detected";
+  const fixupCell = r.durability.fixupStatus === "ok" ? String(r.durability.fixupPrCount) : `n/a (${r.durability.fixupStatus}; ${partialLabel}: ${r.durability.fixupPrCount})`;
+  const verifyCell = r.verification.rate !== null ? fmtPct(r.verification.verifiedCount, r.mergedPrCount, r.verification.rate) : `n/a (${r.verification.status})`;
+  const greenCell = r.autonomy.firstPushGreenRate !== null ? fmtPct(r.autonomy.firstPushGreenCount, r.autonomy.commitInfoCount, r.autonomy.firstPushGreenRate) : `n/a (${r.prsTruncated ? "prs_truncated" : r.mergedPrCount === 0 ? "no_prs" : "no_commits"})`;
+  const yieldCell = r.durableFirstPassYield.rate !== null ? fmtPct(r.durableFirstPassYield.passedCount, r.durableFirstPassYield.eligibleCount, r.durableFirstPassYield.rate) : `n/a (${r.durableFirstPassYield.status})`;
+  const repeatReason = r.prsTruncated ? "prs_truncated" : r.autonomy.status && r.autonomy.status !== "ok" ? r.autonomy.status : r.mergedPrCount === 0 ? "no_prs" : "unmatched_non_copilot_or_missing_session";
+  const repeatCell = r.autonomy.ownerRepeatMessages ?? `n/a (${repeatReason})`;
+  const sharedNote = r.prsTruncated ? "n/a (prs_truncated)" : r.autonomy.sharedSessions?.length
+    ? r.autonomy.sharedSessions.map((s) => `ambiguous on #${s.inWindowPrNumbers.join(", #")} (${s.totalNanoAiu !== null ? s.totalNanoAiu.toExponential(2) : "n/a"} nanoAIU, ${s.modelCalls} calls, ${s.activeSec !== null && s.activeSec !== undefined ? `${s.activeSec.toFixed(1)}s active` : "n/a active"})`).join("; ")
+    : "none";
+  const unmatchedNote = r.prsTruncated ? "n/a (prs_truncated)" : r.autonomy.status !== "ok" ? `n/a (${r.autonomy.status || "unavailable"})` : r.autonomy.unmatchedPrNumbers?.length
+    ? `unmatched_non_copilot_or_missing_session on #${r.autonomy.unmatchedPrNumbers.join(", #")}`
+    : "none";
+
+  const kpis = [
+    { label: "Durable First-Pass Yield", value: yieldCell, target: "Target: 90.0% or higher" },
+    { label: `${r.window.maturityDays}d Code Survival`, value: survivalCell, target: "Target: 95.0% or higher" },
+    { label: `Fix-up PRs (${r.window.maturityDays}d)`, value: fixupCell, target: "Target: 0" },
+    { label: "First-Push Green Rate", value: greenCell, target: "Target: 70.0% or higher" },
+    { label: "Verified Merges", value: verifyCell, target: "Target: 100.0%" },
+  ];
+
+  const routeRows = ["trivial", "small", "multi-task"].map((route) => {
+    const b = r.routeBuckets[route];
+    const domCell = b.dominantBottleneck ? `${b.dominantBottleneck} (${(b.dominantBottleneckShare * 100).toFixed(1)}%)` : "n/a";
+    const parCell = b.medianParallelism !== null && b.medianParallelism !== undefined ? `${b.medianParallelism.toFixed(2)}x` : "n/a";
+    return `<tr><td><code>${escapeHtml(route)}</code></td><td>${b.count}</td><td>${b.uniqueSessions}</td><td>${escapeHtml(fmtNum(b.medianProdLines, 0))}</td><td>${escapeHtml(b.medianNanoAiu !== null ? b.medianNanoAiu.toExponential(2) : "n/a")}</td><td>${escapeHtml(fmtNum(b.meanModelCalls, 1))}</td><td>${escapeHtml(b.medianDuplicateReadRate !== null ? `${(b.medianDuplicateReadRate * 100).toFixed(1)}%` : "n/a")}</td><td>${escapeHtml(fmtNum(b.medianActiveSec, 1))}</td><td>${escapeHtml(domCell)}</td><td>${escapeHtml(parCell)}</td></tr>`;
+  }).join("");
+
+  const labels = { beforePr: "Session before PR creation", prOpen: "PR open", afterMerge: "After merge" };
+  const bucketLabels = [
+    ["model", "Model"],
+    ["buildTest", "Build/test"],
+    ["poll", "Poll"],
+    ["subagent", "Subagent"],
+    ["otherIo", "Other I/O"],
+  ];
+  const phaseRows = ["trivial", "small", "multi-task"].flatMap((route) => PHASE_KEYS.map((key) => {
+    const p = r.routeBuckets[route].phaseTiming?.[key];
+    const maxSec = Math.max(0.001, ...TIMING_BUCKET_KEYS.map((k) => Number(p?.bucketMediansSec?.[k]) || 0));
+    const bars = bucketLabels.map(([k, label]) => {
+      const val = p?.bucketMediansSec?.[k];
+      const pct = Number.isFinite(val) ? Math.min(100, Math.round((val / maxSec) * 100)) : 0;
+      return `<div class="bar-row"><span class="bar-label">${escapeHtml(label)}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><span class="bar-val">${escapeHtml(fmtNum(val))}s</span></div>`;
+    }).join("");
+    return `<tr><td><code>${escapeHtml(route)}</code></td><td>${escapeHtml(labels[key])}</td><td>${p?.sampleCount ?? 0}</td><td>${escapeHtml(fmtNum(p?.medianActiveSec))}</td><td><div class="bars">${bars}</div></td></tr>`;
+  })).join("");
+
+  const repoTitle = escapeHtml(r.repo || "repo");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>dev-loop metrics — ${repoTitle}</title>
+<style>
+:root{--bg:#f8fafc;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#e2e8f0;--accent:#2563eb;--track:#e2e8f0}
+@media (prefers-color-scheme:dark){:root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--border:#334155;--accent:#60a5fa;--track:#334155}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+main{max-width:1120px;margin:0 auto}
+h1,h2{margin:0 0 12px}
+h1{font-size:1.4rem}
+h2{font-size:1.1rem;margin-top:28px}
+.meta{color:var(--muted);font-size:.9rem;margin-bottom:20px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px}
+.kpi-label{font-size:.8rem;color:var(--muted);margin-bottom:6px}
+.kpi-val{font-size:1.15rem;font-weight:600}
+.kpi-target{font-size:.75rem;color:var(--muted);margin-top:4px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden;font-size:.88rem}
+th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:.8rem}
+.bars{display:flex;flex-direction:column;gap:4px;min-width:220px}
+.bar-row{display:grid;grid-template-columns:72px 1fr 48px;align-items:center;gap:8px;font-size:.78rem}
+.bar-track{height:8px;background:var(--track);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;background:var(--accent);border-radius:999px}
+.bar-val{text-align:right;color:var(--muted)}
+.notes{margin-top:12px;font-size:.85rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>dev-loop metrics — ${repoTitle}</h1>
+<p class="meta">Merged PRs: ${r.mergedPrCount} | Owner repeat-rule messages: ${escapeHtml(String(repeatCell))}</p>
+<section class="kpis">${kpis.map((k) => `<div class="kpi"><div class="kpi-label">${escapeHtml(k.label)}</div><div class="kpi-val">${escapeHtml(k.value)}</div><div class="kpi-target">${escapeHtml(k.target)}</div></div>`).join("")}</section>
+<p class="notes">Shared-session PRs: ${escapeHtml(sharedNote)}<br>Unmatched PRs: ${escapeHtml(unmatchedNote)}</p>
+<h2>Task-route comparison</h2>
+<table><thead><tr><th>Task route</th><th>PRs</th><th>Unique sessions</th><th>Median prod lines</th><th>Median totalNanoAiu</th><th>Mean model calls</th><th>Median dup read</th><th>Median active (s)</th><th>Dominant bottleneck</th><th>Median parallelism</th></tr></thead><tbody>${routeRows}</tbody></table>
+<h2>PR-relative phase-bottleneck breakdown</h2>
+<table><thead><tr><th>Task route</th><th>Phase</th><th>Samples</th><th>Median active (s)</th><th>Phase buckets</th></tr></thead><tbody>${phaseRows}</tbody></table>
+</main>
+</body>
+</html>`;
+}
+
 export function formatMarkdownReport(r) {
   const cs = r.durability.codeSurvival;
   const survivalCell = cs.rate !== null ? fmtPct(cs.survivingLines, cs.addedLines, cs.rate) : `n/a (${cs.status === "ok" ? "no_added_prod_lines" : cs.status})`;
@@ -670,7 +771,7 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
 export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now() } = {}) {
   const args = argv[0] === "metrics" ? argv.slice(1) : argv;
   if (args.includes("-h") || args.includes("--help")) {
-    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json]");
+    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json|html]");
     return 0;
   }
   try {
@@ -679,7 +780,7 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
       from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
     } });
-    if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
+    if (v.format !== "markdown" && v.format !== "json" && v.format !== "html") throw new Error(`Invalid --format "${v.format}". Expected markdown, json, or html.`);
     const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
     if (!Number.isFinite(maturityDays) || maturityDays < 0) throw new Error(`Invalid --maturity-days "${v["maturity-days"]}". Expected a number >= 0.`);
     let fromIso = v.from || null;
@@ -699,7 +800,7 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
     const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
     const prs = v["prs-file"] ? JSON.parse(readFileSync(resolve(cwd, v["prs-file"]), "utf8")) : v.repo ? fetchMergedPrs(v.repo, { cutoffMs }) : [];
     const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: fromIso, to: toIso, maturityDays, checkoutDir: v.checkout ? resolve(cwd, v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(cwd, v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(cwd, v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD", nowMs });
-    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : v.format === "html" ? formatHtmlReport(report) : formatMarkdownReport(report));
     return 0;
   } catch (err) {
     stderr(`dev-loop metrics error: ${err instanceof Error ? err.message : String(err)}`);

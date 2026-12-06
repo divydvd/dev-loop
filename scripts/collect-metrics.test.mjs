@@ -1973,3 +1973,34 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
   }
 });
 
+test("formatHtmlReport and --format html output self-contained escaped HTML and updated help text", async () => {
+  const { runMetricsCli } = await import("./collect-metrics.mjs");
+  const helpOut = [];
+  assert.equal(runMetricsCli(["--help"], { stdout: (s) => helpOut.push(s) }), 0);
+  assert.match(helpOut.join("\n"), /--format markdown\|json\|html/);
+
+  const root = mkdtempSync(join(tmpdir(), "dev-loop-html-"));
+  try {
+    const prsPath = join(root, "prs.json");
+    writeFileSync(prsPath, JSON.stringify([]));
+    const htmlOut = [];
+    assert.equal(
+      runMetricsCli(
+        ["--repo", "org/<script>alert(1)</script>", "--prs-file", prsPath, "--format", "html", "--ledger-dir", join(root, "no-ledger"), "--sessions-dir", join(root, "no-sessions")],
+        { stdout: (s) => htmlOut.push(s) },
+      ),
+      0,
+    );
+    const html = htmlOut.join("\n");
+    assert.match(html, /^<!doctype html>/i);
+    assert.doesNotMatch(html, /https?:\/\//i);
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+    assert.match(html, /org\/&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    for (const label of ["Durable First-Pass Yield", "Code Survival", "Fix-up PRs", "First-Push Green Rate", "Verified Merges", "trivial", "small", "multi-task", "Model", "Build/test", "Poll", "Subagent", "Other I/O"]) {
+      assert.ok(html.includes(label), `expected HTML to include ${label}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.31 (2026-12-06)
+- **Add self-contained HTML dashboard output (`--format html`) to `dev-loop metrics` (`scripts/collect-metrics.mjs`).**
+  - **What:** Extend `--format` in `scripts/collect-metrics.mjs` to accept `markdown|json|html`, add `formatHtmlReport(r)` with inline CSS, dark/light theme support, HTML escaping, summary KPI cards, task-route comparison, and phase-bottleneck bars with zero external network dependencies, add unit tests in `scripts/collect-metrics.test.mjs`, and bump all `6` synchronized manifests to `0.5.31`.
+  - **Why:** Developers and engineering leads reviewing 14-day code survival, Durable First-Pass Yield, fix-up rates, and session phase bottlenecks needed a visual report they can open in a browser or attach to a CI workflow artifact.
+  - **Check:** Run `node --test scripts/collect-metrics.test.mjs` and `node scripts/check.mjs`.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.
