@@ -306,6 +306,11 @@ git commit -m "docs: register cost-dashboard suite in CI and update 0.5.24 relea
   An invalid explicit session directory rejects the CLI request.
   The dashboard is 403 source lines, plus one CI step and release metadata, within the core rule's approximate 400-line concern limit.
   Required remaining work: focused review, final-head suite, fresh visible-flow recording, and one final publication/review.
+- Round 2 independent review at `803930c`: `dashboard-round2-reviewer` confirmed reverse-scope parent consumption as Important.
+  It also found an empty explicit directory option as Minor. Both cases reproduced with failing T20/T23 additions.
+  Parent consumption now requires an in-window, in-scope report row. Empty explicit directories reject the request.
+  T19 also checks partial agent fields. All 22 dashboard tests and the plugin check pass after these corrections.
+  The focused reviewer must check these final corrections before publication.
 - Plan created and self-reviewed on 2026-11-26 against `docs/superpowers/specs/2026-11-26-cost-dashboard-m1-design.md` at base `d5335e2293019ae0d36d1d644b83f94c17a65185`.
 - Execution method: Native inline (`executing-plans`) per `dev-loop` Core Rule 7 (`4` tasks, `0` risky areas).
 - Task 1 (`4c4469c`): Implemented `parseCostSession` and `attributeCostChains` with `T1`–`T5` RED -> GREEN.

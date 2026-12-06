@@ -165,7 +165,7 @@ export function attributeCostChains({ prsByRepo = {}, repos = [], sessionsDir = 
       while (curr && !visited.has(curr.idKey)) {
         visited.add(curr.idKey);
         if (cycleNodeIds.has(curr.idKey) || curr.spawnedChildCount !== 1 || curr.directPrKeys.length > 0) { hadSharedParent = true; break; }
-        ancestors.push(curr); curr.consumedByPrKey = item.prKey; if (curr.parentId && !sessionsById.has(curr.parentId)) missingParent = true; curr = curr.parentId ? sessionsById.get(curr.parentId) : null;
+        ancestors.push(curr); if (item.inWin && inRepoScope(item.repo)) curr.consumedByPrKey = item.prKey; if (curr.parentId && !sessionsById.has(curr.parentId)) missingParent = true; curr = curr.parentId ? sessionsById.get(curr.parentId) : null;
       }
     }
     if (!item.inWin || !inRepoScope(item.repo)) continue;
@@ -386,7 +386,7 @@ export function runCli(argv = process.argv.slice(2)) {
   const nowMs = Date.now(), to = values.to || new Date(nowMs).toISOString(), from = values.from || new Date(nowMs - 30 * DAY_MS).toISOString();
   if (!Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(to)) || Date.parse(from) >= Date.parse(to)) throw new Error(`Invalid date window: --from (${from}) must be earlier than --to (${to})`);
   const repos = uniqRepos((values.repo || []).flatMap((r) => r.split(","))), prsByRepo = Object.create(null), sessionsDir = values["sessions-dir"] ? resolve(values["sessions-dir"]) : join(homedir(), ".copilot", "session-state");
-  if (values["sessions-dir"] && (!existsSync(sessionsDir) || !statSync(sessionsDir).isDirectory())) throw new Error("Invalid --sessions-dir: expected an existing directory");
+  if (values["sessions-dir"] !== undefined && (!values["sessions-dir"].trim() || !existsSync(sessionsDir) || !statSync(sessionsDir).isDirectory())) throw new Error("Invalid --sessions-dir: expected an existing directory");
   if (values["prs-file"]) { const raw = JSON.parse(readFileSync(resolve(values["prs-file"]), "utf8")); if (Array.isArray(raw)) for (const pr of raw) (prsByRepo[String(pr?.url || "").match(/github\.com\/([^/]+\/[^/]+)\/pull\//i)?.[1] || repos[0] || "local/repo"] ||= []).push(pr); else Object.assign(prsByRepo, raw); }
   else for (const r of repos) prsByRepo[r] = fetchMergedPrs(r, { maxPages: 10 });
   const effRepos = uniqRepos(repos.length ? repos : Object.keys(prsByRepo)), checkoutByRepo = values["checkout-dir"] && effRepos.length === 1 ? { [effRepos[0]]: resolve(values["checkout-dir"]) } : {};

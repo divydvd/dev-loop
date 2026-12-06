@@ -155,6 +155,12 @@ test("T19: absent agent breakdowns remain unavailable rather than zero", (t) => 
   } } }]);
   assert.equal(report().agentBreakdown.main.pruCost, 0);
   assert.equal(report().agentBreakdown.main.nanoAiu, 0);
+  writeSession(dir, "agent-session", fields, [{ type: "session.shutdown", data: { accountingSnapshot: {
+    totalPremiumRequestCost: 0, agentMetrics: { main: { totalNanoAiu: 4, requests: { count: 1 } } },
+  } } }]);
+  assert.equal(report().agentBreakdown.main.requests, 1);
+  assert.equal(report().agentBreakdown.main.nanoAiu, 4);
+  assert.equal(report().agentBreakdown.main.pruCost, null);
   writeSession(dir, "unknown-extra", fields, [{ type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 3 } } }]);
   assert.equal(report().agentBreakdown.main.pruCost, null, "Mixed coverage must not imply a complete agent breakdown");
 });
@@ -180,6 +186,21 @@ test("T20: supplied out-of-scope PR history prevents false exclusive parent chai
   assert.equal(r.prRows[0].chainPruCost, 5);
   assert.equal(r.prRows[0].ideationAttribution, "shared_parent_unallocated");
   assert.equal(r.totals.scopedTotalPru, 5);
+  const reverse = join(dir, "reverse");
+  writeSession(reverse, parent, { repository: "org/b", created_at: "2026-11-20T00:00:00Z" }, [
+    { type: "tool.execution_start", data: { toolCallId: "child", toolName: "create_session" } },
+    { type: "tool.execution_complete", data: { toolCallId: "child", success: true, result: `id: ${child}` } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 20 } } },
+  ]);
+  writeSession(reverse, child, { repository: "org/a", created_at: "2026-11-20T01:00:00Z" }, [
+    { type: "user.message", data: { source: `agent-${parent}`, content: "Build the child" } },
+    { type: "assistant.message", data: { content: "https://github.com/org/a/pull/3" } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 5 } } },
+  ]);
+  const scopedParent = buildCostDashboardReport({ sessionsDir: reverse, repos: ["org/b"], prsByRepo: { "org/a": [{ number: 3, mergedAt: "2026-11-21T00:00:00Z" }] } });
+  assert.equal(scopedParent.prRows.length, 0);
+  assert.equal(scopedParent.totals.scopedTotalPru, 20, "An out-of-scope child must not consume scoped parent spend");
+  assert.equal(scopedParent.unattributed.unmergedSessions[0].sessionId, parent);
 });
 
 test("T21: missing parent sessions keep direct cost but exclude incomplete chain medians", (t) => {
@@ -227,6 +248,7 @@ test("T23: an explicit missing sessions directory rejects the report request", (
   const dir = makeTempSessionsDir(t), fixture = join(dir, "prs.json");
   writeFileSync(fixture, "{}");
   assert.throws(() => runCli(["--prs-file", fixture, "--sessions-dir", join(dir, "typo"), "--format", "json"]), /sessions-dir.*directory/i);
+  assert.throws(() => runCli(["--prs-file", fixture, "--sessions-dir", "", "--format", "json"]), /sessions-dir.*directory/i);
 });
 
 test("T1: parseCostSession keeps latest valid accountingSnapshot and preserves null PRU when snapshot is absent", (t) => {
