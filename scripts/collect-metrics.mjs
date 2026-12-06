@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Read-only objective metrics collector for dev-loop weekly infra-review.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { computeDiffMoveStats } from "../skills/dev-loop/scripts/diff-move-budget.mjs";
@@ -800,17 +800,100 @@ export function invokeForgeProvider(providerPath, { repo = "", fromIso = null, t
   return out;
 }
 
-export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now() } = {}) {
+function commonPathPrefix(a, b) {
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.root !== pb.root) return pa.root;
+  const segA = a.slice(pa.root.length).split(sep).filter(Boolean);
+  const segB = b.slice(pb.root.length).split(sep).filter(Boolean);
+  const common = [];
+  for (let i = 0; i < Math.min(segA.length, segB.length) && segA[i] === segB[i]; i++) {
+    common.push(segA[i]);
+  }
+  return join(pa.root, ...common);
+}
+
+/**
+ * Verify every component from the trusted root down to `outPath` via `lstatSync`
+ * (catching ancestor symlinks and dangling destination symlinks) and stage into
+ * a sibling temp file before renaming so existing bytes and permissions survive
+ * write failures.
+ *
+ * Trusted-folder limitation: `cwd` (and OS system root symlinks such as
+ * `/var` -> `/private/var` or `/tmp` -> `/private/tmp` on macOS when `outPath`
+ * lives outside `cwd`) is assumed to be trusted by the caller.
+ */
+function assertNoSymlinkComponents(outPath, cwd) {
+  const base = resolve(cwd);
+  const rel = relative(base, outPath);
+  const insideCwd = rel !== ".." && !rel.startsWith(`..${sep}`) && rel !== "" && !parse(rel).root;
+  const start = insideCwd ? base : commonPathPrefix(base, outPath);
+  const tail = relative(start, outPath);
+  const parts = tail ? tail.split(sep).filter(Boolean) : [];
+  const osRootSymlinks = process.platform === "darwin" ? new Set(["/tmp", "/var", "/etc"]) : new Set();
+
+  let cur = start;
+  for (const part of parts) {
+    cur = join(cur, part);
+    if (osRootSymlinks.has(cur)) continue;
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to traverse or write through symlink: ${cur}`);
+    }
+  }
+
+  // Also check if `outPath` itself is a dangling or live symlink when `start === outPath`.
+  const targetStat = lstatSync(outPath, { throwIfNoEntry: false });
+  if (targetStat?.isSymbolicLink()) {
+    throw new Error(`Refusing to write to symlink: ${outPath}`);
+  }
+  return targetStat;
+}
+
+export function writeMetricsReportAtomic(outPath, content, { cwd = process.cwd(), stageWrite = writeFileSync } = {}) {
+  const existingStat = assertNoSymlinkComponents(outPath, cwd);
+  if (existingStat && !existingStat.isFile()) {
+    throw new Error(`Refusing to overwrite non-regular file: ${outPath}`);
+  }
+  const outDir = dirname(outPath);
+  mkdirSync(outDir, { recursive: true });
+  // Re-check after mkdirSync in case a parent directory changed concurrently.
+  assertNoSymlinkComponents(outPath, cwd);
+
+  const existingMode = existingStat ? existingStat.mode & 0o777 : null;
+  const tmpPath = join(outDir, `.collect-metrics.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    stageWrite(tmpPath, content, {
+      encoding: "utf8",
+      flag: "wx",
+      ...(existingMode !== null ? { mode: existingMode } : {}),
+    });
+    if (existingMode !== null) {
+      chmodSync(tmpPath, existingMode);
+    }
+    renameSync(tmpPath, outPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now(), stageWrite = writeFileSync } = {}) {
   const args = argv[0] === "metrics" ? argv.slice(1) : argv;
   if (args.includes("-h") || args.includes("--help")) {
-    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--forge-provider <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json]");
+    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--forge-provider <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json] [--output <path> | -o <path>]");
     return 0;
   }
   try {
     const { values: v } = parseArgs({ args, options: {
       repo: { type: "string", default: "" }, days: { type: "string" }, "prs-file": { type: "string" }, "forge-provider": { type: "string" }, checkout: { type: "string" },
       "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
-      from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
+      from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" }, output: { type: "string", short: "o" },
     } });
     if (v["prs-file"] !== undefined && v["forge-provider"] !== undefined) throw new Error("Cannot combine --prs-file with --forge-provider; pass one PR source.");
     if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
@@ -843,7 +926,15 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       prs = fetchMergedPrs(v.repo, { cutoffMs });
     }
     const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: fromIso, to: toIso, maturityDays, checkoutDir: v.checkout ? resolve(cwd, v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(cwd, v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(cwd, v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD", nowMs });
-    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+    const rendered = v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report);
+    if (v.output !== undefined) {
+      if (v.output === "") throw new Error("Invalid --output path: expected a non-empty file path.");
+      const outPath = resolve(cwd, v.output);
+      writeMetricsReportAtomic(outPath, `${rendered}\n`, { cwd, stageWrite });
+      stderr(`Wrote ${v.format} report to ${outPath}`);
+    } else {
+      stdout(rendered);
+    }
     return 0;
   } catch (err) {
     stderr(`dev-loop metrics error: ${err instanceof Error ? err.message : String(err)}`);

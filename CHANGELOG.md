@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## Unreleased
+- **Add `--output <path>` (`-o <path>`) to `dev-loop metrics` (`scripts/collect-metrics.mjs`).**
+  - **What:** Accept `--output` / `-o` in `runMetricsCli`, verify every path component with `lstat` (including dangling links and ancestor directories, assuming `cwd` itself is a trusted folder), stage the rendered report to a sibling temp file, preserve existing permissions, and atomically rename into place while logging a confirmation line to `stderr`.
+  - **Why:** Saving weekly reports in CI workflows or local scripts without shell redirection quirks requires an explicit output-file flag that fails closed on symlinks and partial writes.
+  - **Check:** `node scripts/check.mjs` and `node --test scripts/collect-metrics.test.mjs` pass.
+
 ## 0.5.37 (2026-12-28)
 - **Add `dev-loop pre-push` (`pre-push-check.mjs`) for isolated `Revert-to-Red` bug-fix verification, zero post-Verify SHA-chase commits, route-aware size checks, and `3`-round Copilot review caps.**
   - **What:** Add `skills/dev-loop/scripts/pre-push-check.mjs`, repo-root wrapper `scripts/pre-push-check.mjs`, and `dev-loop pre-push` in `scripts/dev-loop-cli.mjs` (`--repo-root`, `--base`, `--head`, `--route`, `--test-cmd`, `--skip-revert-to-red`, `--repo`, `--pr`, `--offline`, `--owner-extra-round`, `--timeout-ms`, `--json`).
