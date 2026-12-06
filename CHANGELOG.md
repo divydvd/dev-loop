@@ -2,6 +2,26 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.36 (2026-12-06)
+- **Add read-only ideation-to-merge cost dashboard and subscription budget simulator.**
+  - **What:** Add `scripts/cost-dashboard.mjs` and `scripts/cost-dashboard.test.mjs` (`html`, `json`, and `markdown` outputs).
+    Parse `accountingSnapshot` checkpoints for exact Copilot PRU cost, model multipliers, token usage, and main-vs-review subagent splits.
+    Link exclusive `1:1` parent planning chains to merged PRs across multiple repositories (`<repo>#<number>`).
+    Isolate shared multi-PR sessions, multi-child coordinators, unmerged sessions, unmatched PRs, and repo-less standalone chats.
+    Add an interactive `$10` / `$20` / `$39` / custom monthly simulator using capped medians from the same feature chains.
+    Keep workspace-wide savings separate from the labeled turn-reduction projection.
+    Support optional `--include-actions` Ubuntu CI minutes separately from Copilot PRUs, and stream large or out-of-scope `events.jsonl` logs in `64 KiB` chunks without retaining raw line arrays across sessions.
+    Keep startup context (`core.mdc`, `dev-loop-context.md`, and `skills/*/SKILL.md`) unchanged (`+0` startup bytes).
+  - **Why:** Local workspace analysis across 338 sessions (`43,181` PRUs = `~$1,727.25` at `$0.04`/PRU) showed high model-multiplier variance (`15x` vs `1x`) and significant review-subagent share (`54%` of subagent AIUs).
+    Single-session PR checks missed parent ideation spend when work moved into a child worktree session, and retaining raw `events.jsonl` line arrays across a `22 GB` `session-state` folder caused an out-of-memory crash.
+    The five automatic findings at `b6fb2e7` exposed pending creation calls, missing AIU totals, mixed-model cap errors, incorrect capped medians, and incomplete PR history.
+    Focused regressions T14-T18 failed before the corrections and passed afterward.
+    Unknown billing turns and incomplete history now remain unavailable instead of producing exact-looking estimates.
+    The next automatic review found missing agent breakdowns, filtered cross-repo history, missing ancestors, partial Actions labels, and invalid session paths.
+    T19-T23 failed before correction and passed afterward. Unknown agent metrics and missing chains remain unavailable.
+  - **Check:** Run `node scripts/check.mjs`, `node --test scripts/cost-dashboard.test.mjs`, all CI suites, and a read-only `/tmp` smoke report on `~/.copilot/session-state`.
+    In the next weekly review, compare attributed chain medians and unattributed session buckets before enabling Milestone 2 Budget Mode.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.
