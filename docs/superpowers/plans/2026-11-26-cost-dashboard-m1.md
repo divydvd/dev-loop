@@ -257,6 +257,23 @@ git commit -m "docs: register cost-dashboard suite in CI and update 0.5.24 relea
 ```
 
 ## Execution ledger
+- Resume on 2026-12-06: merged main `eb1cc3e` with merge commit `b11b38d`; preserved its clock-relative outage fixture.
+  The coordinator reserved release `0.5.36`. The approved M1 scope remains unchanged.
+- Resume acceptance: confirm the five automatic findings at `b6fb2e7`, fix real faults, and extend independent review coverage.
+  Required cases: T14 unresolved creation starts and duplicate completions; T15 missing, zero, and partial AIU totals;
+  T16 mixed-model cap costs and unavailable turn counts; T17 matched current/capped feature medians and WIP isolation;
+  T18 full-history CLI attribution and truncated-history disclosure.
+  Each case uses `scripts/cost-dashboard.test.mjs`. All five are unrun before implementation.
+  Required checks remain the plugin check, all CI suites, and a read-only HTML smoke report.
+  Existing T1-T13 results are historical, not evidence for the resumed head.
+  Expected source growth is about 30 lines. No rule, service, device, or installed plugin will change.
+- T14-T18 RED: all five failed against `b11b38d` for the reported faults.
+  GREEN: `node --test scripts/cost-dashboard.test.mjs` passed 17/17 after corrections.
+  T12 retains the complete-history case-deduplication control and now expects ambiguity for truncated history.
+  Mixed-model cap costs require observed model billing turns and reconciliation with session totals.
+  Missing AIU counts disclose partial totals. Capped medians use the same complete features as current medians.
+  The CLI fetches history without a display-window cutoff; its page limit remains disclosed and prevents unique claims.
+  Final-head checks, independent review, and visible-flow evidence remain pending.
 - Plan created and self-reviewed on 2026-11-26 against `docs/superpowers/specs/2026-11-26-cost-dashboard-m1-design.md` at base `d5335e2293019ae0d36d1d644b83f94c17a65185`.
 - Execution method: Native inline (`executing-plans`) per `dev-loop` Core Rule 7 (`4` tasks, `0` risky areas).
 - Task 1 (`4c4469c`): Implemented `parseCostSession` and `attributeCostChains` with `T1`–`T5` RED -> GREEN.

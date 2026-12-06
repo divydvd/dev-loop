@@ -98,6 +98,7 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . -
 
 Run `node scripts/cost-dashboard.mjs --repo <owner/repo> --format html --out <report.html>` for a read-only cost dashboard.
 It reports observed costs and a monthly budget projection. It does not activate Budget Mode or any service.
+The simulator uses matched feature-chain medians. Unknown billing turns and incomplete PR history remain unavailable.
 
 | Part | Path | Job |
 | --- | --- | --- |

@@ -30,6 +30,114 @@ function writeSession(sessionsDir, id, workspaceFields, events) {
   return { wsPath: join(folder, "workspace.yaml"), evPath: join(folder, "events.jsonl") };
 }
 
+test("T14: unresolved creation starts prevent exclusive parent attribution", (t) => {
+  const dir = makeTempSessionsDir(t), parent = "14141414-1111-1111-1111-111111111111", child = "14141414-2222-2222-2222-222222222222";
+  const complete = { type: "tool.execution_complete", data: { toolCallId: "first", success: true, result: `id: ${child}` } };
+  const p = writeSession(dir, parent, { repository: "org/live", created_at: "2026-11-20T00:00:00Z" }, [
+    { type: "tool.execution_start", data: { toolCallId: "first", toolName: "create_session" } },
+    complete,
+    { type: "tool.execution_start", data: { toolCallId: "second", toolName: "create_session" } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 20 } } },
+  ]);
+  // One successful completion and one pending creation must still count as two starts.
+  assert.equal(parseCostSession(parent, p.wsPath, p.evPath).creationCallCount, 2);
+  writeSession(dir, child, { repository: "org/live", created_at: "2026-11-20T01:00:00Z" }, [
+    { type: "user.message", data: { source: `agent-${parent}`, content: "Build the approved feature" } },
+    { type: "assistant.message", data: { content: "https://github.com/org/live/pull/1" } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 5 } } },
+  ]);
+  const r = buildCostDashboardReport({ sessionsDir: dir, prsByRepo: { "org/live": [{ number: 1, mergedAt: "2026-11-21T00:00:00Z" }] } });
+  assert.equal(r.prRows[0].chainPruCost, 5);
+  assert.equal(r.prRows[0].ideationAttribution, "shared_parent_unallocated");
+  const only = writeSession(dir, "14141414-3333-3333-3333-333333333333", {}, [
+    { type: "tool.execution_start", data: { toolCallId: "first", toolName: "create_session" } }, complete, complete,
+  ]);
+  assert.equal(parseCostSession("only", only.wsPath, only.evPath).creationCallCount, 1);
+});
+
+test("T15: scoped AIU totals preserve unavailable values and observed zero", (t) => {
+  const dir = makeTempSessionsDir(t);
+  const fields = { repository: "org/aiu", created_at: "2026-11-20T00:00:00Z" };
+  writeSession(dir, "missing", fields, [{ type: "assistant.usage", data: { cost: 1 } }]);
+  const report = () => buildCostDashboardReport({ sessionsDir: dir, repos: ["org/aiu"] });
+  const missing = report();
+  assert.equal(missing.totals.scopedNanoAiu, null);
+  assert.match(formatCostMarkdown(missing), /n\/a/);
+  writeSession(dir, "zero", fields, [{ type: "session.shutdown", data: { totalNanoAiu: 0 } }]);
+  assert.equal(report().totals.scopedNanoAiu, 0);
+  writeSession(dir, "known", fields, [{ type: "session.shutdown", data: { totalNanoAiu: 2e9 } }]);
+  assert.equal(report().totals.scopedNanoAiu, 2e9);
+  assert.equal(report().totals.scopedMissingAiuCount, 1);
+});
+
+test("T16: mixed-model cap savings use model turns and reject unknown allocation", (t) => {
+  const dir = makeTempSessionsDir(t);
+  const events = (count) => [{ type: "session.shutdown", data: { accountingSnapshot: {
+    totalPremiumRequestCost: 15, totalUserRequests: 2,
+    modelMetrics: { free: { requests: { count, cost: 0 } }, premium: { requests: { count, cost: 15 } } },
+  } } }];
+  writeSession(dir, "mixed", { repository: "org/mixed", created_at: "2026-11-20T00:00:00Z" }, events(1));
+  const report = () => buildCostDashboardReport({ sessionsDir: dir, repos: ["org/mixed"] });
+  assert.ok(Math.abs(report().simulatorBaseline.observedOneXCapSavingsRate - 14 / 15) < 1e-9);
+  writeSession(dir, "mixed", { repository: "org/mixed", created_at: "2026-11-20T00:00:00Z" }, events(3));
+  const unavailable = report();
+  assert.equal(unavailable.simulatorBaseline.observedOneXCapSavingsRate, null);
+  assert.match(formatCostMarkdown(unavailable), /cap savings: \*\*n\/a\*\*/);
+  assert.doesNotThrow(() => renderCostDashboardHtml(unavailable));
+});
+
+test("T17: simulator takes capped medians from the same feature chains, not WIP spend", async (t) => {
+  const dir = makeTempSessionsDir(t), prs = [];
+  for (const [number, cost, turns] of [[1, 1, 1], [2, 1, 1], [3, 150, 10], [4, 900, 1]]) {
+    const url = `https://github.com/org/median/pull/${number}`;
+    writeSession(dir, `feature-${number}`, { repository: "org/median", created_at: "2026-11-20T00:00:00Z" }, [
+      { type: "assistant.message", data: { content: url } },
+      { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: cost, totalUserRequests: turns, modelMetrics: { model: { requests: { count: turns, cost } } } } } },
+    ]);
+    if (number < 4) prs.push({ number, url, mergedAt: "2026-11-21T00:00:00Z" });
+  }
+  const r = buildCostDashboardReport({ sessionsDir: dir, prsByRepo: { "org/median": prs } });
+  assert.equal(r.simulatorBaseline.medianFeatureChainPru, 1);
+  assert.equal(r.simulatorBaseline.medianCappedFeatureChainPru, 1);
+  const els = { themeBtn: { setAttribute() {} }, turnSlider: { value: "0" }, turnVal: {}, simSummary: {}, customUsd: {}, repoFilter: { value: "" }, routeFilter: { value: "" }, sortBy: { value: "pru" }, prBody: {} };
+  const vm = await import("node:vm");
+  vm.runInNewContext(renderCostDashboardHtml(r).match(/<script>([\s\S]*?)<\/script>/)[1], {
+    window: { matchMedia: () => ({ matches: false }) },
+    document: { documentElement: { dataset: {} }, getElementById: (id) => els[id], querySelectorAll: () => [] },
+  });
+  assert.match(els.simSummary.textContent, /~500\.0 features\/mo.*-> ~500\.0 features\/mo/);
+});
+
+test("T18: CLI fetches pre-window history before classifying shared sessions", (t) => {
+  const dir = makeTempSessionsDir(t), bin = join(dir, "bin");
+  mkdirSync(bin);
+  const recent = { number: 2, url: "https://github.com/org/history/pull/2", mergedAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:00Z" };
+  const older = { number: 1, url: "https://github.com/org/history/pull/1", mergedAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z" };
+  writeSession(dir, "shared", { repository: "org/history", created_at: "2026-09-01T00:00:00Z" }, [
+    { type: "assistant.message", data: { content: `${older.url} ${recent.url}` } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 25 } } },
+  ]);
+  const pages = [
+    { nodes: [recent, { ...older, number: 9, url: "https://github.com/org/history/pull/9" }], pageInfo: { hasNextPage: true, endCursor: "older" } },
+    { nodes: [older], pageInfo: { hasNextPage: false } },
+  ];
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env node\nconst pages=${JSON.stringify(pages)};console.log(JSON.stringify({data:{repository:{pullRequests:pages[process.argv.includes("cursor=older")?1:0]}}}));\n`, { mode: 0o755 });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
+  const out = spawnSync(process.execPath, [resolve("scripts/cost-dashboard.mjs"), "--repo", "org/history", "--sessions-dir", dir, "--from", "2026-11-19", "--to", "2026-11-22", "--format", "json"], { encoding: "utf8", env: { ...env, PATH: `${bin}:${env.PATH}` } });
+  assert.equal(out.status, 0, out.stderr);
+  const r = JSON.parse(out.stdout);
+  assert.equal(r.prRows.length, 1);
+  assert.equal(r.prRows[0].attribution, "ambiguous");
+  assert.equal(r.prRows[0].chainPruCost, null);
+  assert.deepEqual(r.unattributed.sharedPrSessions[0].prKeys.sort(), ["org/history#1", "org/history#2"]);
+  const incomplete = [recent];
+  Object.defineProperty(incomplete, "truncated", { value: true });
+  const truncated = buildCostDashboardReport({ sessionsDir: dir, prsByRepo: { "org/history": incomplete }, from: "2026-11-19", to: "2026-11-22" });
+  assert.equal(truncated.prRows[0].chainPruCost, null);
+  assert.equal(truncated.prRows[0].chainPruStatus, "ambiguous_history_truncated");
+  assert.equal(truncated.totals.scopedTotalPru, 25);
+});
+
 test("T1: parseCostSession keeps latest valid accountingSnapshot and preserves null PRU when snapshot is absent", (t) => {
   const dir = makeTempSessionsDir(t);
   const s1 = writeSession(
@@ -1089,7 +1197,9 @@ test("T12: panel-2 regressions cover prs-file repo isolation, post-to PR parity,
   });
   assert.deepEqual(scopedRep.repos, ["org/target"], "CS-3: mixed-case duplicate repo keys must deduplicate");
   assert.equal(scopedRep.prRows.length, 1);
-  assert.equal(scopedRep.prRows[0].attribution, "unique", "CS-3: duplicate case-variant PR keys must not mark unique PR ambiguous");
+  assert.equal(scopedRep.prRows[0].attribution, "ambiguous", "Incomplete history must not claim exclusive session attribution");
+  const completeRep = buildCostDashboardReport({ sessionsDir: sDir, prsByRepo: { "org/target": [...prsList], "ORG/TARGET": [...prsList] } });
+  assert.equal(completeRep.prRows[0].attribution, "unique", "CS-3: case-variant PR keys do not create ambiguity with complete history");
   assert.equal(scopedRep.unattributed.unmergedSessions.length, 0, "AC-1/SP-1: private-org/secret must not leak into unmergedSessions");
   assert.equal(scopedRep.unattributed.unscopedChatSpend.includedInScopedTotals, false, "AC-1: inferred repo scope must exclude repo-less chats from scoped total");
   assert.equal(scopedRep.totals.scopedTotalPru, 6);
