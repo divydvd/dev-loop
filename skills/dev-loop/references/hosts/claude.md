@@ -2,7 +2,7 @@
 
 ## Abstract
 Claude Code runs the same `dev-loop` rules and skills through `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.claude-plugin/hooks.json`, and `hooks/session-start`.
-This guide lists only the Claude Code host deltas for startup rule loading, fresh-context `Agent` reviews, offline HTML mockups, screenshot privacy, milestone branches, runtime-guard limits, and `gh` PR checks.
+This guide lists only the Claude Code host deltas for startup rule loading, fresh-context `Agent` reviews, offline HTML mockups, happy-flow video and screenshot privacy, milestone branches, runtime-guard limits, and `gh` PR checks.
 Use this guide when your runtime environment is Claude Code, regardless of which language model serves the session.
 
 ## Identify the Claude Code runtime
@@ -22,8 +22,9 @@ Use `claude-code-tools.md` from the Superpowers `using-superpowers` skill to tra
 3. **HTML UI mockups:** Claude Code does not expose Copilot's `open_canvas` (`browser` canvas) tool.
    Save one self-contained HTML file (inline CSS and JavaScript, no network requests) in a local scratch folder outside the repository (such as `$TMPDIR`).
    Give the owner the exact file path and `file://` URL to open in a local browser before design approval, and record that path in the plan and PR body.
-4. **PR screenshots:** Check each screenshot for personal data and secrets and keep image files outside the repository.
-   When `github-pr-media` is unavailable, delete the empty HTML `<table>` in `## Screenshots` inside `assets/pr-body.md`, list each validated screen as `not uploaded: github-pr-media skill is unavailable on this host`, and do not commit screenshots.
+4. **PR media (happy-flow video and screenshots):** Extract and inspect frames across the start, transitions, and end of each happy-flow video, inspect each screenshot for personal data and secrets, and keep all media files outside the repository.
+   When `github-pr-media` is unavailable, delete the empty HTML `<table>` in `## Screenshots` inside `assets/pr-body.md`, and list each happy-flow video and validated screen as `not uploaded: github-pr-media skill is unavailable on this host` (without personal data, secrets, or machine-specific local OS-username paths).
+   Give the exact local happy-flow video path in Step-8 `Please check` so `ready` is preserved, and never commit videos or screenshots.
 5. **Worktrees, milestones, and stacked PRs:** Obey Core Rule 9 and work in the current checkout; do not call `EnterWorktree` or spawn `claude --worktree` sub-worktrees unless the owner explicitly approves worktree isolation.
    Claude Code does not provide Copilot's `orchestrate` or `pr-stack` skills.
    Run independent milestones sequentially in the current checkout (or in owner-approved `git worktree` checkouts), open dependent PRs with `gh pr create --base <parent-branch>`, and record dependencies in `Milestone scope` (`references/milestones.md`).

@@ -48,6 +48,30 @@ The expected result is deterministic zero-credit CI coverage of `O1`–`O11` web
 - Reassessment: Step-5 `panel` review (`arch-correctness`, `concurrency-state`, `security-privacy` -> `skeptic-judge` on `WORKTREE:1cb03269e44b213c07bb260a7d5ca4ce8504edc8b5e323433ec088945a3b2f84`) identified `SJ-1`–`SJ-7`, Copilot PR review Round 1 on `19a33aa` + `rev-single-ccr1` identified `CCR-1`–`CCR-3` and `F-1`–`F-2`, and Copilot PR review Round 2 on `6bfdc02` identified `CCR2-1`–`CCR2-3` (`B7` oracle verification of omitted default `ttlMs = 60_000` and `maxRetries = 2`, concurrent/sequential independent delivery of distinct `eventId`s, and preferring complete per-session `usage.json` `requests.count` independently of `events.jsonl` cost checkpoints). All `15` items are covered with RED->GREEN tests in `T2` and `T4`.
 
 ## Execution ledger
+### Owner-review preparation, 2026-12-06
+- Goal: prepare existing PR #55 without a new feature, duplicate PR, or live A/B rerun.
+- Done when: both sandbox telemetry defects have failing regressions, current main is merged, all required checks pass, and final content has independent review.
+- Scope: telemetry selection, merge conflict resolution, relocated benchmark documentation, and release `0.5.35` allocated by the coordinator.
+- Root cause: `completeSessions` controls request selection; partial session guards suppress valid sandbox totals.
+- Proposed fix: use validated sandbox request counts independently; use validated sandbox cost when the session cost sum is incomplete.
+- Size estimate: fewer than 15 changed production lines for this fix. The existing B7 feature remains below 400 production lines.
+- Required evidence: focused RED/GREEN cases, `node scripts/check.mjs`, all current `.github/workflows/check.yml` suites, final independent review, and remote head checks.
+- Exclusions: no device app, no changed rule or skill, no costly live experiment, no shared plugin or guard install.
+- Stop conditions: preserve the approved scope and all protected actions; report required failures and unavailable review.
+- Main integration: fetched `eb1cc3e` (`0.5.30`); merge conflicts preserve main's README layout, license fields, six-manifest sync, and benchmark docs in `docs/reference/application-checks.md`.
+
+| Case | Required | Input / risk | Expected result | Method / location | Status |
+| --- | --- | --- | --- | --- | --- |
+| T4-root-calls | yes | One logged event turn with complete cost; sandbox usage has 16 requests | Return 16 requests, not one logged turn; do not add cost twice | `scripts/run-benchmark.test.mjs`, root request regression | pending |
+| T4-root-cost | yes | One metered session and one session with missing cost; sandbox cost is complete | Return complete sandbox cost and requests; no partial sum | `scripts/run-benchmark.test.mjs`, root cost regression | pending |
+| T4-root-partial | yes | Sandbox usage omits cost or requests | Preserve available complete session metrics; missing metrics stay null | Existing T4 plus focused controls | pending |
+| T5-current-main | yes | Merge current main and synchronize six manifests at 0.5.35 | Preserve current docs and all CI cases | Plugin check and all CI suites | pending |
+
+- Existing matrix T1–T5 remains required. Its passing records above describe historical evidence, not the resumed head.
+- Inventory remains the existing CI suites; no new inventory is introduced.
+- Review coverage: reuse the saved initial panel and follow-up reviews; require a fresh review of final content and merge interactions.
+- Decisions: release 0.5.35 follows the coordinator's allocation; no source dependency on PR #56.
+
 - [x] Plan and compact test matrix saved before implementation.
 - [x] Task 1 (TDD): Added failing tests (`T1`–`T4`) in `scripts/run-benchmark.test.mjs`, verified RED, implemented `B7-webhook-queue`, `budgetMode` flags, and `usage.json` telemetry in `scripts/run-benchmark.mjs`, and verified GREEN.
 - [x] Task 2 (Docs & release metadata): Wrote sanitized `docs/benchmarks/2026-11-27-budget-mode-ab.md`, updated `README.md`, `CHANGELOG.md`, and `scripts/testing-contract.test.mjs`, bumped `5` manifests to `0.5.25`, and verified report sanitization (`T5`).

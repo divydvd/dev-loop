@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import * as timing from "./collect-metrics.mjs";
 
@@ -1835,3 +1835,141 @@ test("T-M5-1: mixed-host Copilot and non-Copilot PRs preserve Git/GitHub metrics
     rmSync(gitDir, { recursive: true, force: true });
   }
 });
+
+test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and invalid-option handling", () => {
+  const dir = makeTempDir("metrics-symlink");
+  try {
+    assert.equal(typeof timing.runMetricsCli, "function");
+    const helpLines = [];
+    assert.equal(timing.runMetricsCli(["--help"], { stdout: (s) => helpLines.push(s) }), 0);
+    assert.match(helpLines.join("\n"), /Usage:.*metrics/i);
+
+    const errLines = [];
+    const emptyOpts = ["--ledger-dir", join(dir, "no-ledger"), "--sessions-dir", join(dir, "no-sessions")];
+    assert.equal(timing.runMetricsCli(["--unknown-flag"], { stderr: (s) => errLines.push(s) }), 1);
+    assert.match(errLines.join("\n"), /unknown/i);
+    assert.equal(timing.runMetricsCli(["--format", "yaml", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+    assert.equal(timing.runMetricsCli(["--maturity-days", "abc", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+    assert.equal(timing.runMetricsCli(["--maturity-days", "-1", ...emptyOpts], { stderr: (s) => errLines.push(s) }), 1);
+
+    const binDir = join(dir, ".bin");
+    mkdirSync(binDir);
+    const shim = join(binDir, "dev-loop-metrics");
+    symlinkSync(resolve("scripts/collect-metrics.mjs"), shim);
+    const prsPath = join(dir, "prs.json");
+    writeFileSync(prsPath, "[]");
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k]) => k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS" && !k.startsWith("GIT_"),
+      ),
+    );
+
+    const raw = execFileSync(
+      process.execPath,
+      [
+        shim,
+        "--repo",
+        "org/app",
+        "--prs-file",
+        prsPath,
+        "--ledger-dir",
+        join(dir, "no-ledger"),
+        "--sessions-dir",
+        join(dir, "no-sessions"),
+        "--format",
+        "json",
+      ],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.mergedPrCount, 0);
+
+    const rollingPrsPath = join(dir, "rolling-prs.json");
+    writeFileSync(
+      rollingPrsPath,
+      JSON.stringify([
+        { number: 11, title: "Old PR", mergedAt: "2026-11-20T00:00:00Z", createdAt: "2026-11-19T23:00:00Z", body: "", files: [], commits: [] },
+        { number: 12, title: "Recent PR", mergedAt: "2026-12-03T12:00:00Z", createdAt: "2026-12-03T11:00:00Z", body: "", files: [], commits: [] },
+        { number: 13, title: "After-window PR", mergedAt: "2026-12-06T00:00:00Z", createdAt: "2026-12-05T23:00:00Z", body: "", files: [], commits: [] },
+      ]),
+    );
+    const fixedNowMs = Date.parse("2026-12-05T00:00:00Z");
+    const rollingOut = [];
+    assert.equal(
+      timing.runMetricsCli(
+        ["--prs-file", rollingPrsPath, "--days", "7", "--format", "json", ...emptyOpts],
+        { stdout: (s) => rollingOut.push(s), nowMs: fixedNowMs },
+      ),
+      0,
+    );
+    const rollingReport = JSON.parse(rollingOut.join("\n"));
+    assert.equal(rollingReport.window.from, "2026-11-28T00:00:00.000Z");
+    assert.equal(rollingReport.window.to, "2026-12-05T00:00:00.000Z");
+    assert.equal(rollingReport.mergedPrCount, 1);
+
+    const toAnchoredOut = [];
+    assert.equal(
+      timing.runMetricsCli(
+        ["--prs-file", rollingPrsPath, "--days", "7", "--to", "2026-12-04T00:00:00Z", "--format", "json", ...emptyOpts],
+        { stdout: (s) => toAnchoredOut.push(s), nowMs: fixedNowMs },
+      ),
+      0,
+    );
+    assert.equal(JSON.parse(toAnchoredOut.join("\n")).window.from, "2026-11-27T00:00:00.000Z");
+
+    // Verify nowMs forwards into collectMetrics matureCutoffMs so future fixedNowMs (without --to) evaluates 14-day survival deterministically
+    const survivalRepo = initGitRepo();
+    try {
+      writeFileSync(join(survivalRepo, "src/index.js"), "export const x = 1;\n");
+      git(survivalRepo, ["add", "src/index.js"]);
+      git(survivalRepo, ["commit", "-q", "-m", "feat: add index"]);
+      const sha = git(survivalRepo, ["rev-parse", "HEAD"]);
+      const futurePrsPath = join(dir, "future-prs.json");
+      writeFileSync(
+        futurePrsPath,
+        JSON.stringify([
+          {
+            number: 21,
+            title: "Future cohort PR",
+            mergedAt: "2099-01-01T00:00:00Z",
+            createdAt: "2098-12-31T23:00:00Z",
+            mergeCommit: { oid: sha },
+            headRefOid: sha,
+            body: "",
+            files: [{ path: "src/index.js", additions: 1, deletions: 0 }],
+            commits: [{ oid: sha }],
+          },
+        ]),
+      );
+      const futureOut = [];
+      assert.equal(
+        timing.runMetricsCli(
+          ["--prs-file", futurePrsPath, "--checkout", survivalRepo, "--days", "21", "--format", "json", ...emptyOpts],
+          { stdout: (s) => futureOut.push(s), nowMs: Date.parse("2099-01-16T00:00:00Z") },
+        ),
+        0,
+      );
+      const futureReport = JSON.parse(futureOut.join("\n"));
+      assert.equal(futureReport.durability.codeSurvival.status, "ok");
+      assert.equal(futureReport.durability.codeSurvival.survivingLines, 1);
+    } finally {
+      rmSync(survivalRepo, { recursive: true, force: true });
+    }
+
+    for (const [badArgs, pattern] of [
+      [["--days", "0", ...emptyOpts], /--days/i],
+      [["--days=-3", ...emptyOpts], /Invalid --days "-3"/i],
+      [["--days", "abc", ...emptyOpts], /--days/i],
+      [["--days", "7", "--from", "2026-12-01T00:00:00Z", ...emptyOpts], /--days/i],
+      [["--days", "7", "--to", "", ...emptyOpts], /Invalid --to/i],
+      [["--days", "7", "--to", "not-a-date", ...emptyOpts], /Invalid --to/i],
+    ]) {
+      const badErr = [];
+      assert.equal(timing.runMetricsCli(badArgs, { stderr: (s) => badErr.push(s), nowMs: fixedNowMs }), 1);
+      assert.match(badErr.join("\n"), pattern);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
