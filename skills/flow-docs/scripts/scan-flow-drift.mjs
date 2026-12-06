@@ -126,6 +126,13 @@ function extractSectionTokens(secName, line) {
   return scan(line, false);
 }
 
+function verificationDate(value) {
+  const match = value?.match(/^(\d{4}-\d{2}-\d{2})(?:\s+\([^()\r\n]*\)(?:\.\s+[^()\r\n]+)?)?$/);
+  if (!match) return value;
+  const date = new Date(`${match[1]}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === match[1] ? match[1] : value;
+}
+
 function parseDocStructure(markdown) {
   const sections = new Map();
   let current = "";
@@ -250,7 +257,7 @@ export function scanFlowDrift({ repoRoot = ".", flowsDir: flowsDirOption = "docs
     const unverified = !lastVerifiedDoc || lastVerifiedDoc.toLowerCase() === "not yet";
 
     const docIndexIssues = unindexedSet.has(docRelPath) ? ["unindexed_flow_doc"] : [];
-    if (lastVerifiedIndex !== null && lastVerifiedDoc !== lastVerifiedIndex) {
+    if (lastVerifiedIndex !== null && verificationDate(lastVerifiedDoc) !== verificationDate(lastVerifiedIndex)) {
       docIndexIssues.push("verified_date_mismatch");
       indexIssues.push({ kind: "verified_date_mismatch", doc: docRelPath, docValue: lastVerifiedDoc, indexValue: lastVerifiedIndex });
     }

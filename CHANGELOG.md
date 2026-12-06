@@ -2,6 +2,22 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.31 (2026-12-06)
+- **Compare flow verification dates without parenthetical notes.**
+  - **What:** Keep raw `Last verified` values in scanner output, but ignore parenthetical notes and their following sentence when comparing equal ISO dates.
+    Preserve mismatches for different dates, arbitrary suffixes, and empty values.
+    Validate calendar dates before stripping notes, and retain mismatches for additional notes inside a sentence suffix.
+    Keep the scanner in shadow mode and leave startup rules unchanged.
+  - **Why:** SmarType PR #755 reports false mismatches from parenthetical index notes.
+    PR #757 reports recurring unrelated date-mismatch noise.
+    The weekly review reproduced the equal-date fault with a failing scanner regression.
+    Current-head review found invalid leap days, invalid months, and additional-note suffixes could hide mismatches.
+    Failing regression cases confirm each boundary before the correction.
+  - **Check:** Run `node --test scripts/scan-flow-drift.test.mjs scripts/release.test.mjs` and `node scripts/check.mjs`.
+    Next week, confirm that equal annotated dates produce no mismatch and that different dates still produce one.
+  - **Integration:** Preserve the current reference-document layout, MIT metadata, and all six manifest versions.
+    Main already fixes the date-expired outage fixture; its clock-relative regression passes after integration.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.
