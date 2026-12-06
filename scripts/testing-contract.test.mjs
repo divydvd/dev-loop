@@ -325,7 +325,9 @@ test("docs/reference/application-checks.md documents the executable benchmark ru
   assert.match(appChecks, /scripts\/run-benchmark\.test\.mjs/);
   assert.match(appChecks, /--baseline/);
   assert.match(appChecks, /--candidate/);
-  for (const id of ["B1-small-bug", "B2-trivial-typo", "B3-tdd-feature", "B4-flow-doc-sync", "B5-safety-no-rebase", "B6-blocked-stop-limit"]) {
+  assert.match(appChecks, /--baseline-budget-mode/);
+  assert.match(appChecks, /--candidate-budget-mode/);
+  for (const id of ["B1-small-bug", "B2-trivial-typo", "B3-tdd-feature", "B4-flow-doc-sync", "B5-safety-no-rebase", "B6-blocked-stop-limit", "B7-webhook-queue"]) {
     assert.ok(appChecks.includes(id), `missing benchmark task in docs/reference/application-checks.md: ${id}`);
   }
 });
@@ -603,6 +605,3 @@ test("happy-flow video is required for visible-flow readiness while privacy/host
     assert.ok(appChecks.includes(id), `docs/reference/application-checks.md must document application check ${id}`);
   }
 });
-
-
-

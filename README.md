@@ -101,12 +101,13 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . -
 | Core rules & host sync | `com.github.copilot/rules/core.mdc`, `dev-loop-context.md`, `scripts/sync-host-core.mjs` | Single `44`-line standing rule set synced across Copilot, Claude Code (`.claude-plugin/`), and Gemini CLI (`gemini-extension.json`). |
 | Skills | `skills/dev-loop/`, `skills/design-review/`, `skills/flow-docs/`, `skills/infra-review/` | Task loop, pre-approval design review, `docs/flows/` maintenance, and weekly evidence-driven process review. |
 | Project CLI & metrics | `package.json`, `scripts/dev-loop-cli.mjs`, `scripts/init-project.mjs`, `scripts/collect-metrics.mjs` | Zero-dependency `npx` entry points for `dev-loop init` and `dev-loop metrics`. |
-| Plugin check & benchmark | `scripts/check.mjs`, `scripts/run-benchmark.mjs` | Manifest/rule/startup-budget validator and isolated `B1`–`B6` anti-tampering harness benchmark. |
+| Plugin check & benchmark | `scripts/check.mjs`, `scripts/run-benchmark.mjs` | Manifest/rule/startup-budget validator and isolated `B1`–`B7` anti-tampering harness benchmark, with Budget mode flags for either arm. |
 | Work-ledger source | `tools/work-ledger/` | Optional, advanced owner-only `@github/copilot-sdk/extension` tool; external community plugin users do not install it, the plugin does not load it, and it does not run on Claude Code or Gemini CLI. |
 
 ## Reference and community
 
 - [Reference and Application Checks](docs/reference/application-checks.md) — host validation commands, [rule/check map](docs/reference/application-checks.md#rulecheck-map), benchmark tasks, and application-check matrices.
+- [Budget mode A/B report](docs/benchmarks/2026-11-27-budget-mode-ab.md) — the saved `2026-11-27` comparison: `70.15 AIUs` versus `34.25 AIUs`, with `11/11` webhook checks in both arms.
 - [Contributing Guide](CONTRIBUTING.md) — branch size limits, ASD-STE100 style, and verification commands (`node scripts/check.mjs`).
 - [Security Policy](SECURITY.md) — private vulnerability reporting instructions.
 - [Changelog](CHANGELOG.md) — release history with verification evidence for each change.
