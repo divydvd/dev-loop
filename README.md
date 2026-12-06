@@ -1,135 +1,130 @@
 # dev-loop
 
-A Copilot plugin that lets one session run the full development loop from one line of input: plan, build, test, update the docs, review, and open a PR. It works on top of [Superpowers](https://github.com/obra/superpowers) and does not change it. A weekly review improves the plugin from the feedback in each PR.
+[![CI](https://github.com/divydvd/dev-loop/actions/workflows/check.yml/badge.svg)](https://github.com/divydvd/dev-loop/actions/workflows/check.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-339933.svg)](package.json)
+[![Sponsor](https://img.shields.io/badge/Sponsor-divydvd-ea4aaa.svg)](https://github.com/sponsors/divydvd)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)
 
-## What it contains
-| Part | Path | Job |
-| --- | --- | --- |
-| Core rules | `com.github.copilot/rules/core.mdc` | The owner's standing instructions. Always on in a repo that turns on the plugin. |
-| `dev-loop` skill | `skills/dev-loop/` | The loop for one task: route, plan, build, flow docs, self-review, verify, PR, and report. Templates: the acceptance record, the PR body, and the project profile. |
-| `flow-docs` skill | `skills/flow-docs/` | Read, update, and create the flow docs in `docs/flows/`. |
-| `infra-review` skill | `skills/infra-review/` | The weekly review that improves this plugin and the project profiles. |
-| Check script | `scripts/check.mjs` | Exact checks: the rule size, the frontmatter, the links, and the versions. CI runs it on each PR. |
-| Device handoff tests | `scripts/device-handoff.test.mjs` | Regression checks for passing-build retention, monitor grants, and authorized post-merge refresh instructions. |
+Run a complete, evidence-backed software engineering loop from one line of input in GitHub Copilot, Claude Code, and Gemini CLI—built on top of [Superpowers](https://github.com/obra/superpowers) with zero npm dependencies.
 
-## Layers
-1. **Superpowers:** the process skills (brainstorming, plans, TDD, debugging, review).
-2. **dev-loop (this repo):** the generic rules and skills.
-3. **The project:** the profile in `AGENTS.md`, the project skills, and the flow docs.
+![dev-loop terminal demo](docs/assets/demo.gif)
 
-## Install (one time on each computer)
-Run these commands in a terminal:
-```sh
+## Why dev-loop
+
+- **Small startup context (`<= 15 KB`):** Keep loaded instructions and the Superpowers start text at or below `15,000` UTF-8 bytes. Measure actual files; plugin updates do not shrink profiles automatically.
+- **Acceptance records before code:** Every feature or bug fix writes measurable "done when" criteria and a risk-based test matrix before test-driven development (`TDD`) starts.
+- **Proportional independent review:** `prepare-review-panel.mjs` routes each diff deterministically to `exempt`, `single`, or a multi-specialist `panel` plus `skeptic-judge` before opening a pull request.
+- **Living flow documentation:** `flow-docs` and `scan-flow-drift.mjs` keep `docs/flows/` synchronized in the same pull request when code touches an application flow.
+- **Objective 14-day survival metrics:** `collect-metrics.mjs` measures `14`-day post-merge `git blame` line survival, `Durable first-pass yield` (`90.0%` quality floor), and route-level runtime bottlenecks.
+
+## How the loop runs
+
+```mermaid
+flowchart LR
+  Context["1. Context"] --> Route["2. Route"]
+  Route --> Plan["3. Plan + Acceptance Record"]
+  Plan --> Build["4. TDD Build"]
+  Build --> Flows["5. Flow Docs"]
+  Flows --> Review["6. Independent Review"]
+  Review --> Verify["7. Verify"]
+  Verify --> PR["8. Open PR"]
+```
+
+## 2-minute quickstart
+
+### 1. Install the plugins once on your coding host
+
+**GitHub Copilot CLI (`>= 1.0.106-8`):**
+```bash
 copilot plugin marketplace add obra/superpowers-marketplace
 copilot plugin install superpowers@superpowers-marketplace
 copilot plugin disable superpowers@superpowers-marketplace
-
 copilot plugin marketplace add divydvd/dev-loop
 copilot plugin install dev-loop@dev-loop
 copilot plugin disable dev-loop@dev-loop
 ```
-The `disable` commands keep both plugins off in all other folders and chats. Each project turns them on.
 
-## Turn it on in a project
-1. Add `.github/copilot/settings.json`:
-   ```json
-   {
-     "enabledPlugins": {
-       "superpowers@superpowers-marketplace": true,
-       "dev-loop@dev-loop": true
-     },
-     "extraKnownMarketplaces": {
-       "superpowers-marketplace": { "source": { "source": "github", "repo": "obra/superpowers-marketplace" } },
-       "dev-loop": { "source": { "source": "github", "repo": "divydvd/dev-loop" } }
-     }
-   }
-   ```
-2. Add a profile section to `AGENTS.md`. Start from `skills/dev-loop/assets/project-profile.md`. Its first line makes the dev-loop rules take precedence over skill instructions. The whole file must fit 5,500 bytes or the remaining combined instruction allowance, whichever is smaller. Put long references in an on-demand project skill or in `docs/`.
-3. If the project has app flows, add `docs/flows/INDEX.md`. Start from `skills/flow-docs/assets/flow-index.md`.
-4. Trust the project folder. Copilot applies the repo's `enabledPlugins` only in a trusted folder.
-   - CLI: when Copilot asks, choose to trust the folder and remember it. A trusted parent folder (for example the worktrees folder) also trusts the folders in it.
-   - Copilot app: if the app asks you to trust the repository configuration, accept it. Then do the check below.
-   - Copilot app, new project: trust the repository before you start an autopilot session in it. Until you trust it, the app holds most tool calls for approval. Autopilot cannot ask you, so it denies them. Only some read-only calls in the worktree run.
+**Claude Code (`>= 2.1.299`):**
+```bash
+claude plugin marketplace add obra/superpowers-marketplace
+claude plugin install superpowers@superpowers-marketplace
+claude plugin disable superpowers@superpowers-marketplace
+claude plugin marketplace add divydvd/dev-loop
+claude plugin install dev-loop@dev-loop
+claude plugin disable dev-loop@dev-loop
+```
 
-## Check that it works
-In a terminal in the project folder:
-- `copilot instruction list` shows `dev-loop: core` under "Plugin instructions".
-- `copilot skill list` shows `dev-loop`, `flow-docs`, and `infra-review`.
+**Gemini CLI (`>= 0.32.1`):**
+```bash
+gemini extensions install https://github.com/obra/superpowers
+gemini extensions install https://github.com/divydvd/dev-loop
+```
 
-In a new app session in the project, ask: "Which skills and custom instructions do you have?" The answer must include the 3 skills and "Dev-loop core rules".
+The `disable` commands keep both plugins off globally until a project turns them on in Step 2.
 
-In a different folder, or in a folder that is not trusted, they do not show.
+### 2. Initialize your repository with `npx`
 
-### Instruction size
-Keep all loaded instruction files and the installed Superpowers start text at **15,000 bytes or less** (1 KB = 1,000 bytes).
-Use `copilot instruction list` in the project to find the loaded files.
-Add their exact byte sizes and `skills/using-superpowers/SKILL.md` from the installed Superpowers plugin.
-Subtract the other instructions from 15,000 to calculate the profile allowance; do not assume 5.5 KB remains after a plugin update.
-For example, 4,891 core bytes, 2,035 personal bytes, and 3,192 start bytes leave **4,882 bytes** for `AGENTS.md`.
-When a task changes the profile or always-loaded rules, record the before and after totals.
-Keep safety rules and clear routes in the profile when moving detail to on-demand references.
+Run the zero-dependency initializer from your project root (Node.js `>= 20`):
 
-## Optional Graphify support
-[Graphify](https://github.com/Graphify-Labs/graphify) maps code relationships for cross-file discovery. It is not a dev-loop dependency.
-Install and configure it separately in a project that needs it.
+```bash
+# GitHub Copilot
+npx github:divydvd/dev-loop init --host copilot
 
-Copy the optional Graphify section from `skills/dev-loop/assets/project-profile.md` into the project's `AGENTS.md`.
-Supply the graph location, a scoped query command, a reliable freshness check, and a permitted local refresh command.
-The check must cover the current checkout, commit, and working-tree inputs, including added and deleted files.
-Dev-loop does not supply that project-specific check. If it is unavailable, dev-loop uses source search.
+# Claude Code
+npx github:divydvd/dev-loop init --host claude
 
-Keep `graphify-out/` in each project checkout and exclude it from Git.
-Do not place application graphs in this plugin repository.
-The skill uses current graphs for discovery, confirms findings in source, and reports failures before using source search.
-It does not install Graphify or authorize external processing.
-For a local code-only refresh, Graphify documents `GRAPHIFY_BACKEND=none graphify extract . --code-only`.
-This command alone does not establish freshness evidence; the project must supply that check.
-Graphs do not replace flow docs, approval gates, or required tests.
+# Gemini CLI
+npx github:divydvd/dev-loop init --host gemini
+```
 
-## Reuse UI components
-For UI tasks, dev-loop loads `skills/dev-loop/references/ui-reuse.md` before a mockup or implementation.
-For UI projects, add the optional UI reuse section from `skills/dev-loop/assets/project-profile.md` to `AGENTS.md`.
-Point to shared components, design tokens, current examples, and existing UI checks.
-A design token is a named visual value, such as a semantic color or spacing size.
-Keep the actual code and detailed references in the project, not in this plugin or the always-loaded profile.
+For Copilot and Claude Code, `init` merges repository plugin settings additively without overwriting existing keys; for Gemini CLI, `init` prints the `gemini extensions install/enable` commands to run. In all three hosts, `init` creates `docs/flows/INDEX.md` and adds a starter `## Dev-loop profile` in `AGENTS.md`. Keep the whole file within `5,500` bytes or the remaining combined allowance, whichever is smaller. See [Instruction size](docs/reference/application-checks.md#instruction-size) for measurement steps. In Copilot, trust the repository folder before starting a session, and run `copilot instruction list` and `copilot skill list` to confirm plugin discovery. Fill in your build/test commands and risky paths in `AGENTS.md`, then give your agent a task in one line.
 
-For a planned change, the plan records a short reuse decision with source paths, the chosen variant, relevant states, and checks.
-The agent confirms catalog entries against source and reuses suitable components before adding new ones.
-Shared changes preserve existing consumers and update their examples or reference.
-If references are missing, the agent inspects the affected UI and nearby screens.
-It does not build a speculative library, install a catalog tool, or require a design system for a local change.
-Non-UI tasks skip this reference and the UI profile pointers. Existing approval gates and verification requirements still apply.
-Trivial UI text changes need no new plan or mockup.
+> **Note on `tools/work-ledger/`:** `tools/work-ledger/` is an optional, advanced owner-only `@github/copilot-sdk/extension` runtime guard. External community users do not need or install it; the `dev-loop` plugin works across Copilot, Claude Code, and Gemini CLI without it.
 
-## Change the plugin
-1. Open a PR. Bump the version in `plugin.json` and in `.github/plugin/marketplace.json`. Add an entry to `CHANGELOG.md`.
-2. Run `node scripts/check.mjs`.
-3. After the merge, run `copilot plugin update dev-loop@dev-loop` on each computer. The weekly review does this at its start.
+## Standalone PR metrics
 
-To resolve PR conflicts, merge the PR's current base into its working branch.
-Preserve both sets of changes, then rerun the required checks and review before requesting merge approval.
-Do not merge into the default branch locally, rebase, or force push.
+Measure merged-PR durability, verification evidence, and session bottlenecks for any GitHub repository (`gh` CLI authenticated):
 
-## Device build handoff
-After a passing device test, keep the tested build installed.
-Restore test data and device settings through the project procedure, not by reinstalling an old baseline APK.
-Device monitors must use that same procedure. Preserve the owner's keyboard selection and report it separately from the installed test app.
+```bash
+# Rolling 7-day Markdown report
+npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 7
 
-When a session handles an authorized merge of a device-tested app change, it refreshes the device from the latest fetched default branch.
-The project profile supplies safe source-selection, build, install, launch, and exclusive-access procedures.
-Before merge, the PR's "Device handoff" section records the final device-test state.
-After merge, a PR comment and the owner-facing report record the refreshed source commit, artifact identity, installed version, and launch result.
-The session does not edit the merged PR body.
-An unavailable device, unsafe version change, missing procedure, or failed check blocks the refresh. It does not justify a downgrade or uninstall.
-This procedure does not authorize merges, releases, or deployments. It does not start a background merge watcher.
+# Include local 14-day git-blame line survival and JSON output
+npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . --format json
+```
 
-Run `node --test scripts/device-handoff.test.mjs` after changes to these instructions.
-Use skill application scenarios as well: text checks do not prove agent behavior.
-After a plugin update, start a new session or explicitly reload the instructions in an existing session.
-Updating repository instructions alone does not update an installed plugin or replace a monitor's retained context.
+## What is in this repo
 
-## Known limits
-- Copilot loads a plugin rule only from a `.mdc` file in `com.github.copilot/rules/`, with `description` and `alwaysApply: true` in its frontmatter. It ignores `.md` files there. (Tested on Copilot CLI 1.0.94 and 1.0.97.)
-- A repo setting turns on an installed plugin, only in a trusted folder. In our test, it did not install a missing plugin. So each computer needs the install.
-- The CLI keeps its list of installed plugins (`installedPlugins`) in `~/.copilot/config.json`. Do not overwrite that file. Change only one key, or use the CLI.
-- This repo is private. The Copilot cloud agent may not be able to read it.
+| Part | Path | Job |
+| --- | --- | --- |
+| Core rules & host sync | `com.github.copilot/rules/core.mdc`, `dev-loop-context.md`, `scripts/sync-host-core.mjs` | Single `44`-line standing rule set synced across Copilot, Claude Code (`.claude-plugin/`), and Gemini CLI (`gemini-extension.json`). |
+| Skills | `skills/dev-loop/`, `skills/design-review/`, `skills/flow-docs/`, `skills/infra-review/` | Task loop, pre-approval design review, `docs/flows/` maintenance, and weekly evidence-driven process review. |
+| Project CLI & metrics | `package.json`, `scripts/dev-loop-cli.mjs`, `scripts/init-project.mjs`, `scripts/collect-metrics.mjs` | Zero-dependency `npx` entry points for `dev-loop init` and `dev-loop metrics`. |
+| Plugin check & benchmark | `scripts/check.mjs`, `scripts/run-benchmark.mjs` | Manifest/rule/startup-budget validator and isolated `B1`–`B6` anti-tampering harness benchmark. |
+| Work-ledger source | `tools/work-ledger/` | Optional, advanced owner-only `@github/copilot-sdk/extension` tool; external community plugin users do not install it, the plugin does not load it, and it does not run on Claude Code or Gemini CLI. |
+
+## Reference and community
+
+- [Reference and Application Checks](docs/reference/application-checks.md) — host validation commands, [rule/check map](docs/reference/application-checks.md#rulecheck-map), benchmark tasks, and application-check matrices.
+- [Contributing Guide](CONTRIBUTING.md) — branch size limits, ASD-STE100 style, and verification commands (`node scripts/check.mjs`).
+- [Security Policy](SECURITY.md) — private vulnerability reporting instructions.
+- [Changelog](CHANGELOG.md) — release history with verification evidence for each change.
+- [MIT License](LICENSE) — open-source license terms.
+
+## Sponsor
+
+If `dev-loop` saves review rounds or catches regressions in your workflows, you can support the project through GitHub Sponsors or Buy Me a Coffee.
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-divydvd-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/divydvd)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)
+
+| Tier | Price | Channel | What it supports and includes |
+| --- | --- | --- | --- |
+| **Buy me a coffee** | `$5` one-time (`1` coffee) | [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi) or [GitHub Sponsors](https://github.com/sponsors/divydvd) | Funds bug fixes, host updates, and documentation improvements. |
+| **Community Supporter** | `$5 / month` | [GitHub Sponsors](https://github.com/sponsors/divydvd) | Funds ongoing maintenance, CI checks, and host updates for coding agents. |
+| **Featured Backer** | `$15 / month` (or `3` coffees = `$15`) | [GitHub Sponsors](https://github.com/sponsors/divydvd) or [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi) | Lists your name or GitHub handle in `### Supporters` below and gives priority triage on community bug reports. |
+
+### Supporters
+
+This section lists **Featured Backer** supporters (`$15 / month` on [GitHub Sponsors](https://github.com/sponsors/divydvd) or `3` coffees = `$15` on [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi)).

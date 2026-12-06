@@ -1,0 +1,45 @@
+# Render and Embed Terminal Demo GIF (`0.5.29`)
+
+## Abstract
+
+`docs/assets/demo.tape` defines the terminal demo for `dev-loop`, but the rendered `docs/assets/demo.gif` is not yet generated or shown in `README.md`. In addition, `mktemp -d` in `docs/assets/demo.tape` inherits `TMPDIR`, which can expose long or user-specific paths when `init` prints target file paths. This plan hardens `docs/assets/demo.tape` with `TMPDIR=/tmp`, renders and inspects `docs/assets/demo.gif` with `vhs` `2.0.0`, embeds the animation near the top of `README.md`, and bumps the six synchronized manifests and `CHANGELOG.md` to `0.5.29`. As a result, visitors see the `2`-minute workflow immediately on the repository landing page with zero path leaks.
+
+## Acceptance record
+
+- **Goal:** Render a readable, path-clean `docs/assets/demo.gif` from `docs/assets/demo.tape` using `vhs`, embed `![dev-loop terminal demo](docs/assets/demo.gif)` near the top of `README.md`, and release version `0.5.29` across all six manifests and `CHANGELOG.md`.
+- **Done when:**
+  - [x] `docs/assets/demo.tape` uses valid `vhs` `2.0.0` backtick `Type` commands, exports `TMPDIR=/tmp`, passes an explicit `/tmp/demo-app.XXXXXX` template to `mktemp -d` so BSD `mktemp` never prints `/private/var/folders/...` paths, and `vhs docs/assets/demo.tape` produces a non-empty, valid `GIF89a` file (`1100x640`, `79 KB`) at `docs/assets/demo.gif` whose extracted frames are readable and show zero personal or local user paths.
+  - [x] `README.md` stays below `180` lines (`116` lines) in ASD-STE100 and embeds `![dev-loop terminal demo](docs/assets/demo.gif)` directly below the intro paragraph before `## Why dev-loop`, with all relative Markdown links resolving on disk.
+  - [x] All six manifests (`plugin.json`, `.github/plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `gemini-extension.json`, and `package.json`) and `CHANGELOG.md` are synchronized at `0.5.29`, while `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` keep `0` changed lines.
+- **Required evidence:**
+  - `node scripts/check.mjs` -> exit `0` (`check: no faults`) at final `HEAD`
+  - All `14` `.github/workflows/check.yml` test suites (`scripts/*.test.mjs` and `tools/work-ledger/*.test.mjs`) -> exit `0` at final `HEAD`
+  - Multi-frame visual inspection of `docs/assets/demo.gif` (start, `init` output, `ls` output, and `metrics --help` end frame) via `ffmpeg` frame extraction -> readable terminal text and zero personal/private paths
+  - No device test: `divydvd/dev-loop` has no app (`AGENTS.md` `### Device test: Not needed`).
+- **Test matrix:** Saved below in `### Compact test matrix` before implementation (`references/testing.md`).
+- **Regression selection:** No permanent `docs/testing/regression-matrix.md` file exists in this repository (`AGENTS.md` uses `.github/workflows/check.yml` suites as the contract baseline). Selected suites: `scripts/check.mjs`, `scripts/portability-contract.test.mjs` (`T-OSS-M3-1..3`, `T-OSS-DEMO-1`), `scripts/release.test.mjs`, and `tools/work-ledger/package.test.mjs`, plus full `.github/workflows/check.yml` run at `HEAD`.
+- **Size estimate:** `6` changed production lines (version string updates across the `6` JSON manifests; `README.md`, `CHANGELOG.md`, `docs/assets/demo.tape`, `docs/assets/demo.gif`, plan, and test are docs/generated/tests), well below `400` (`Core Rule 11`).
+- **Milestone selection:** Single small proportionate PR targeting `main`.
+- **Out of scope:** Editing `com.github.copilot/rules/core.mdc`, `dev-loop-context.md`, CLI scripts, or skills.
+- **Risky area:** `none` — `com.github.copilot/rules/core.mdc` and approval/finish rules are untouched (`Core Rule 6`: link plan and continue).
+- **Stop conditions:**
+  - Done: each unwaived "done when" item has evidence at the head commit, the PR is open, the checks pass at the head commit, and the review rounds stopped. Independent review coverage accounts for the final substantive content. No confirmed Critical or Important finding remains unresolved. All applicable required cases pass and no unwaived required coverage gaps remain.
+  - Blocked: 3 failed fixes, missing access, or a product decision that the repository does not answer. Stop and report with evidence.
+
+### Compact test matrix
+
+| Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | `docs/assets/demo.gif` exists as a valid, non-empty `1100x640` GIF rendered from `docs/assets/demo.tape` with `TMPDIR=/tmp` hygiene | yes | `docs/assets/demo.tape` and `docs/assets/demo.gif` | `demo.tape` uses valid `vhs` backtick `Type` commands, exports `TMPDIR=/tmp`, and passes `/tmp/demo-app.XXXXXX` to `mktemp -d`; `demo.gif` is a `79 KB` regular file with `GIF89a` header, `1100x640` logical screen dimensions, and `0x3b` trailer | automated | `scripts/portability-contract.test.mjs` (`T-OSS-DEMO-1`) | passed | `env -u NODE_TEST_CONTEXT node --test scripts/portability-contract.test.mjs` -> `19/19` passed | branch `HEAD` (`divydvd-render-embed-dev-loop-demo-gif`; exact SHA recorded in PR body and `work_ledger_record`) |
+| T2 | `README.md` embeds `![dev-loop terminal demo](docs/assets/demo.gif)` below the intro paragraph, stays `< 180` lines, and resolves all relative links | yes | Root `README.md` | Image embed appears after badges/intro and before `## Why dev-loop` (`116` lines); `T-OSS-DEMO-1`, `T-OSS-M3-1`, `T-OSS-M3-2`, and `tools/work-ledger/package.test.mjs` pass | automated | `scripts/portability-contract.test.mjs` (`T-OSS-DEMO-1`, `T-OSS-M3-1..2`), `tools/work-ledger/package.test.mjs` | passed | `env -u NODE_TEST_CONTEXT node --test scripts/portability-contract.test.mjs tools/work-ledger/package.test.mjs` -> `21/21` passed | branch `HEAD` (`divydvd-render-embed-dev-loop-demo-gif`; exact SHA recorded in PR body and `work_ledger_record`) |
+| T3 | Rendered `docs/assets/demo.gif` frames are visually legible, complete (no truncated `npx` run), and free of personal/private paths | yes | `26` `1`-fps PNG frames extracted with `ffmpeg` from `docs/assets/demo.gif` across start, `init`, `ls -1`, and `metrics --help` transitions | `vhs validate docs/assets/demo.tape` exits `0`; inspected `frame_001`, `frame_010`, `frame_015`, `frame_022`, and `frame_026` show complete `/private/tmp/demo-app.*` output, `ls -1` listing, and `Usage: dev-loop metrics` text with zero personal or local user paths | visual frame check | `vhs validate docs/assets/demo.tape` + `ffmpeg` `1`-fps frame extraction + image inspection | passed | `vhs validate` exit `0`; `26` frames extracted and `5` transition/end frames visually verified clean | branch `HEAD` (`divydvd-render-embed-dev-loop-demo-gif`; exact SHA recorded in PR body and `work_ledger_record`) |
+| T4 | All `6` manifests and `CHANGELOG.md` synchronize at `0.5.29` with `0` diff lines on `core.mdc` / `dev-loop-context.md` and full CI suite pass | yes | `6` manifests, `CHANGELOG.md`, full repository | `node scripts/check.mjs` (`check: no faults`) and all `14` `.github/workflows/check.yml` suites (`438` passed, `0` failed, `1` skipped) exit `0` | automated | `scripts/check.mjs`, `.github/workflows/check.yml` suites | passed | `node scripts/check.mjs` -> `check: no faults`; `env -u NODE_TEST_CONTEXT node --test scripts/*.test.mjs tools/work-ledger/*.test.mjs` -> `438` passed, `0` failed | branch `HEAD` (`divydvd-render-embed-dev-loop-demo-gif`; exact SHA recorded in PR body and `work_ledger_record`) |
+
+- Category assessment: `boundaries and invalid input` -> `T1` (`GIF` header and `1100x640` bounds), `T2` (`README.md < 180` lines, `<= 15,000` startup bytes); `permissions and state changes` -> `T1`, `T3` (`TMPDIR=/tmp` prevents host user-path disclosure in GIF frames); `existing consumers` -> `T2`, `T4` (`T-OSS-M3-1..3` link resolver, `tools/work-ledger/package.test.mjs`, `release.mjs` `0.5.29` changelog section); `UI, accessibility, and device` -> `T2`, `T3` (descriptive alt text `![dev-loop terminal demo]` and visual frame readability check; no mobile/desktop app device test per `AGENTS.md`); `concurrency and retries`, `partial failure and recovery`, `migration and compatibility`, `performance` -> not applicable (`AGENTS.md`: static documentation media asset and manifest patch bump with no runtime code changes).
+- Owner waivers: none
+- Required blockers: none
+- Optional limits: none
+
+## Conclusion
+
+This plan links the acceptance criteria to automated contract assertions (`T-OSS-DEMO-1`) and multi-frame visual inspection before any edits to `README.md` or `demo.tape`. Next, execute the `RED -> GREEN` TDD cycle, inspect the rendered frames, run independent Step-5 diff review, verify all `14` CI test suites at `HEAD`, and open the pull request against `main`. No owner decision is required before pull request review; the main risk—`npx` network latency truncating terminal output inside `demo.gif`—is mitigated by pre-checking frame completion and adjusting `Sleep` timing in `demo.tape` if needed.

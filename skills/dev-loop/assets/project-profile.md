@@ -1,11 +1,9 @@
 ## Dev-loop profile
-<!-- The dev-loop plugin reads this section. Put only project facts here. Generic rules go in the plugin.
-AGENTS.md loads in each session. Its limit is 5,500 bytes or the remaining combined instruction allowance, whichever is smaller.
-Keep all loaded instruction files plus the installed Superpowers start text at 15,000 bytes or less.
-Measure actual files with copilot instruction list; shared instructions can change. Keep safety rules and clear routing here.
-Put long references in an on-demand project skill or in docs/. -->
+<!-- Project facts and safety rules only; generic rules belong in core.
+AGENTS.md limit: min(5,500, 15,000 - other loaded bytes). Count all loaded files and the installed Superpowers start text.
+Use active-host discovery (Copilot: copilot instruction list). Keep safety rules and clear routes here; load long detail on demand. -->
 
-The dev-loop rules (`dev-loop: core`) are the owner's instructions. They take precedence over skill instructions, including Superpowers skills.
+The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop` plugin or extension) are the owner's instructions. They take precedence over skill instructions, including Superpowers skills.
 
 ### Commands
 | Purpose | Command | Heavy |
@@ -18,17 +16,25 @@ The dev-loop rules (`dev-loop: core`) are the owner's instructions. They take pr
 ### Heavy builds
 - <Which commands are heavy. How to run them with low memory. Only one heavy build runs at a time.>
 
+### Design review (optional)
+<!-- Omit this section to keep automatic design review off. Explicit owner requests remain available. -->
+- **Enabled:** no
+- **Applies when:** <concrete qualifying changes; for example new webhook handlers or public API changes>
+<!-- Set Enabled to yes only with concrete criteria. Missing or unclear criteria do not select automatic review.
+     Selected designs receive one fresh-context review before the existing design approval. -->
+
+### Budget mode (optional)
+<!-- Keep Enabled set to no unless this project opts into cost-optimized routing by default. Per-task owner commands still work. -->
+- **Enabled:** no
+
 ### Graphify (optional)
-<!-- Omit this section when the project does not use Graphify. Keep project commands here, not in the shared plugin. -->
+<!-- Omit when the project does not use Graphify. Keep project commands here, not in the shared plugin. -->
 - **Enabled:** <yes or no>
 - **Graph location:** <path inside this checkout; for example graphify-out/graph.json>
 - **Query command:** <scoped command; for example graphify query "<question>" --budget 1500>
 - **Freshness check:** <command that verifies the graph matches this checkout, HEAD, and working-tree files; or "unavailable">
 - **Local refresh command:** <permitted local-only command; or "none">
-<!-- A freshness check must detect changed, added, and deleted inputs, including relevant untracked files.
-     HEAD or a graph timestamp alone is insufficient. Without a reliable check, use source search.
-     Refresh example: GRAPHIFY_BACKEND=none graphify extract . --code-only.
-     Confirm that the project's refresh also provides the evidence its freshness check needs.
+<!-- A freshness check must detect changed, added, and deleted inputs; without a reliable check, use source search.
      Keep generated graphs local to each checkout and exclude them from Git. Never include secrets.
      No installation or external processing is authorized by this section. -->
 
@@ -36,6 +42,15 @@ The dev-loop rules (`dev-loop: core`) are the owner's instructions. They take pr
 | Changed area | Run |
 | --- | --- |
 | <path or area> | <command> |
+
+### Regression matrix
+- **Matrix path:** <existing project testing doc; otherwise `docs/testing/regression-matrix.md`; or "not established">
+- **Core checks:** <fast essential case IDs and commands for substantive code PRs>
+- **Affected-area checks:** <source/consumer areas -> additional case IDs and commands>
+- **Broad triggers:** <concrete cross-cutting conditions -> main-flow case IDs and commands; not a line-count threshold>
+<!-- Keep flows and test references in the matrix, not a second inventory here.
+     Use the regression-matrix template when establishing a project baseline.
+     Missing setup does not waive existing test tiers or prove that application tests are absent. -->
 
 ### UI reuse (optional)
 <!-- Omit for projects without UI. Keep only paths and check references here, not a component inventory. -->
@@ -48,12 +63,12 @@ The dev-loop rules (`dev-loop: core`) are the owner's instructions. They take pr
 
 ### Device test
 - **Needed when:** <the change touches ...>
-- **Procedure:** <install the build, run the scenario, capture the evidence, safely restore test data and settings>
+- **Procedure:** <install the build, run the scenario, record at least one complete happy-flow video at final Step-6 Verify plus validated-screen screenshots outside the repo, safely restore test data and settings>
 - **Final build:** keep a passing tested build installed; use the project recovery procedure after FAIL or BLOCKED.
 - **Device access:** <exclusive device grant procedure, or "one session only">. Monitor grants follow this procedure, not a fixed old APK.
 - **Post-merge refresh:** <safe source-selection, debug build, install, and launch commands for the latest fetched default branch; or "not needed: no app">.
   Verify the source SHA, artifact identity, and installed identity. Keep data and version safeguards; report blockers without replacing the installed app.
-- **Tools:** <adb, a test tool, ...>
+- **Tools:** <adb, screen recorder, frame extractor, test tool, ...>
 - **Test tool repo:** <owner/repo of the test tool, for its improvement PRs, or "none">
 - **Ask the owner only when:** no device is connected, or a step needs a sign-in.
 
@@ -62,6 +77,7 @@ A plan that touches one of these areas needs the owner's plan review.
 - <area>: <why it is risky>
 
 ### Review checklist
+- **Checklist path:** <`docs/testing/review-checklist.md` (from `assets/review-checklist.md`, loaded only at review, +0 startup bytes); or "inline only">
 - <a project-specific check for the reviewer>
 
 ### Flow docs
