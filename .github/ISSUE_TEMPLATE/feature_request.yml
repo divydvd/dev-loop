@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a workflow improvement, host integration, or CLI capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem first so we can keep `dev-loop` small and below the 15 KB startup budget.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What recurring agent failure or workflow friction are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the smallest change that solves the problem, and note whether it touches startup rules or on-demand skills/scripts.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Design constraints
+      options:
+        - label: Fits within the 15 KB startup instruction ceiling (or loads on demand)
+        - label: Uses zero new runtime npm dependencies

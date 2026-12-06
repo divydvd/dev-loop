@@ -2,7 +2,7 @@
 
 ## Abstract
 Gemini CLI (`0.32.1` and newer) loads the `dev-loop` extension through root `gemini-extension.json`, auto-loads root `dev-loop-context.md` at session startup, and discovers `skills/*` automatically.
-This guide defines only the `dev-loop` workflow deltas for Gemini CLI: automatic startup context sync, interactive `activate_skill` consent handling, fresh-context `generalist` review dispatch, local UI mockup and screenshot handling, `gh` milestone PR branches, and the absence of `work-ledger` runtime command guards.
+This guide defines only the `dev-loop` workflow deltas for Gemini CLI: automatic startup context sync, interactive `activate_skill` consent handling, fresh-context `generalist` review dispatch, local UI mockup, happy-flow video, and screenshot handling, `gh` milestone PR branches, and the absence of `work-ledger` runtime command guards.
 Use Superpowers `using-superpowers` (`gemini-tools.md`) for generic tool-name mappings so `dev-loop` preserves identical approval, testing, and review standards without duplicating tool tables.
 
 ## Identify the Gemini CLI runtime
@@ -29,8 +29,9 @@ Use Superpowers `using-superpowers` (`gemini-tools.md`) to translate generic fil
    If a code-review subagent fails or is unavailable, start it again once; after two failures, list the task or branch under "Not reviewed", do not substitute your own self-review, and report `"open, not ready: independent review unavailable"`.
 5. **HTML UI mockups:** Gemini CLI has no `browser` side-panel canvas.
    Save one self-contained HTML file (inline CSS and JavaScript, no network dependencies) in a local temp or session folder outside the repository, give the owner its exact file path and `file://` URL to open in a local browser before design approval, and record the path in the plan and PR body.
-6. **PR screenshots:** Inspect each screenshot locally (`read_file`) for personal data or secrets and keep screenshot files outside the repository.
-   Because `github-pr-media` is unavailable in Gemini CLI, delete the empty HTML table under `## Screenshots` in `assets/pr-body.md`, list each validated screen as `not uploaded: github-pr-media skill is unavailable on this host`, and never commit screenshot files into git.
+6. **PR media (happy-flow video and screenshots):** Extract and inspect frames across the start, transitions, and end of each happy-flow video (`read_file`), inspect each screenshot for personal data or secrets, and keep all media files outside the repository.
+   Because `github-pr-media` is unavailable in Gemini CLI, delete the empty HTML table under `## Screenshots` in `assets/pr-body.md`, and list each happy-flow video and validated screen as `not uploaded: github-pr-media skill is unavailable on this host` (without personal data, secrets, or machine-specific local OS-username paths).
+   Give the exact local happy-flow video path in Step-8 `Please check` so `ready` is preserved, and never commit video or screenshot files into git.
 7. **Milestone branches and dependent PRs:** Gemini CLI has no `orchestrate` or `pr-stack` tools.
    Execute independent milestones sequentially in the current checkout (or in owner-approved `git worktree` checkouts) under `references/milestones.md`.
    Open dependent milestone PRs with `gh pr create --base <parent-branch>` and record dependencies in `Milestone scope`.

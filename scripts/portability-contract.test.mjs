@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -599,10 +599,10 @@ test("T-M1-3: host capability contract, Copilot adapter, SKILL.md routing, PR te
   assert.match(shipSection, /delete the empty.*table/i);
   assert.match(section(prBody, "### GitHub Copilot review"), /repository.*automatic review|regardless of.*coding host/i);
 
-  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
-  const ruleMap = section(readme, "## Rule/check map");
-  assert.match(ruleMap, /\[Plugin check\]\(scripts\/check\.mjs\)/);
-  assert.match(ruleMap, /\[Portability contract suite\]\(scripts\/portability-contract\.test\.mjs\)/);
+  const appChecks = readFileSync(join(REPO_ROOT, "docs/reference/application-checks.md"), "utf8");
+  const ruleMap = section(appChecks, "## Rule/check map");
+  assert.match(ruleMap, /\[Plugin check\]\(\.\.\/\.\.\/scripts\/check\.mjs\)/);
+  assert.match(ruleMap, /\[Portability contract suite\]\(\.\.\/\.\.\/scripts\/portability-contract\.test\.mjs\)/);
 
   const coreMdc = readFileSync(join(REPO_ROOT, "com.github.copilot/rules/core.mdc"), "utf8");
   assert.ok(coreMdc.trimEnd().split(/\r?\n/).length <= 60, "core.mdc must remain <= 60 lines");
@@ -1535,6 +1535,7 @@ test("T-M5: multi-host README matrix, T-IR8, rule/check map, CHANGELOG, and mani
   assert.match(changelog, /^## 0\.5\.16\b/m);
 
   const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  const appChecks = readFileSync(join(REPO_ROOT, "docs/reference/application-checks.md"), "utf8");
   // Multi-host install / enable / verify / uninstall + runtime work-ledger guard matrix
   for (const hostToken of [
     "GitHub Copilot",
@@ -1554,12 +1555,12 @@ test("T-M5: multi-host README matrix, T-IR8, rule/check map, CHANGELOG, and mani
     "scripts/sync-host-core.mjs",
     "scripts/portability-contract.test.mjs",
   ]) {
-    assert.ok(readme.includes(hostToken), `README.md missing expected M5 token: ${hostToken}`);
+    assert.ok(appChecks.includes(hostToken), `docs/reference/application-checks.md missing expected M5 token: ${hostToken}`);
   }
 
   // Supported hosts separates installed verification from <dev-loop-checkout> source validation,
   // and distinguishes CI structural checks from local isolated temporary-home CLI runs
-  const supportedHosts = section(readme, "## Supported hosts");
+  const supportedHosts = section(appChecks, "## Supported hosts");
   assert.doesNotMatch(supportedHosts, /claude plugin validate --strict \./);
   assert.doesNotMatch(supportedHosts, /gemini extensions validate \./);
   assert.match(supportedHosts, /claude plugin validate --strict <dev-loop-checkout>/);
@@ -1568,15 +1569,17 @@ test("T-M5: multi-host README matrix, T-IR8, rule/check map, CHANGELOG, and mani
   assert.match(supportedHosts, /CI runs structural/i);
 
   // Objective infra-review telemetry distinguishes available ~/.copilot/session-state with unmatched PRs from absent session-state (unavailable / sessions_unavailable)
-  const telemetrySection = section(readme, "## Objective infra-review telemetry");
+  const telemetrySection = section(appChecks, "## Objective infra-review telemetry");
   assert.match(telemetrySection, /unmatched_non_copilot_or_missing_session/);
   assert.match(telemetrySection, /unavailable/);
   assert.match(telemetrySection, /sessions_unavailable/);
 
-  // Only one Rule/check map table exists (no second rule inventory), and it covers M2/M3/M5 limits
-  const mapHeadings = [...readme.matchAll(/^## Rule\/check map$/gm)];
-  assert.equal(mapHeadings.length, 1, "README.md must have exactly one ## Rule/check map section");
-  const ruleMap = readme.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+  // Only one Rule/check map table exists across README.md and docs/reference/application-checks.md
+  const readmeMapHeadings = [...readme.matchAll(/^## Rule\/check map$/gm)];
+  const refMapHeadings = [...appChecks.matchAll(/^## Rule\/check map$/gm)];
+  assert.equal(readmeMapHeadings.length + refMapHeadings.length, 1, "expected exactly one ## Rule/check map section across README.md and docs/reference/application-checks.md");
+  assert.equal(refMapHeadings.length, 1, "docs/reference/application-checks.md must have ## Rule/check map");
+  const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
   assert.ok(ruleMap.includes(".claude-plugin/hooks.json"));
   assert.ok(ruleMap.includes("gemini-extension.json"));
   assert.ok(ruleMap.includes("dev-loop-context.md"));
@@ -1584,3 +1587,529 @@ test("T-M5: multi-host README matrix, T-IR8, rule/check map, CHANGELOG, and mani
 
   assert.deepEqual(checkMod.checkRepo(REPO_ROOT), []);
 });
+
+test("host capability matrix and copilot/claude/gemini guides synchronize happy-flow video privacy, standalone URL, and local chat fallbacks", () => {
+  const hostsReadme = readFileSync(join(REPO_ROOT, "skills/dev-loop/references/hosts/README.md"), "utf8");
+  const copilotHost = readFileSync(join(REPO_ROOT, "skills/dev-loop/references/hosts/copilot.md"), "utf8");
+  const claudeHost = readFileSync(join(REPO_ROOT, "skills/dev-loop/references/hosts/claude.md"), "utf8");
+  const geminiHost = readFileSync(join(REPO_ROOT, "skills/dev-loop/references/hosts/gemini.md"), "utf8");
+
+  for (const [name, doc] of [
+    ["hosts/README.md", hostsReadme],
+    ["copilot.md", copilotHost],
+    ["claude.md", claudeHost],
+    ["gemini.md", geminiHost],
+  ]) {
+    assert.match(doc, /happy-flow video/i, `${name} must cover happy-flow video evidence`);
+    assert.match(doc, /start.*transition.*end|frames across/i, `${name} must require multi-frame video privacy inspection`);
+    assert.match(doc, /personal data.*secret|personal-data.*secret/is, `${name} must inspect for personal data and secrets`);
+    assert.match(doc, /Please check/i, `${name} must require the local video path in Step-8 Please check when unuploaded`);
+    assert.match(
+      doc,
+      /personal data, secrets?, or machine-specific local OS-username paths/i,
+      `${name} must forbid personal data, secrets, and local OS-username paths in ## Screenshots reasons`,
+    );
+  }
+
+  for (const [name, doc] of [
+    ["hosts/README.md", hostsReadme],
+    ["copilot.md", copilotHost],
+  ]) {
+    assert.match(doc, /user-attachments\/assets\//, `${name} must document standalone user-attachments/assets/ video URLs`);
+    assert.match(doc, /alone on its own.*line|own paragraph line/i, `${name} must place video URLs alone on their own paragraph line`);
+    assert.match(doc, /!\[\.\.\.\]|<img/, `${name} must forbid wrapping video URLs in ![...] or <img>`);
+  }
+
+  assert.match(
+    hostsReadme,
+    /uninspectable|cannot inspect/i,
+    "hosts/README.md must block uninspectable media uploads",
+  );
+  assert.match(
+    copilotHost,
+    /publish_chat_update.*only when.*passed.*inspection|passed.*inspection.*publish_chat_update/is,
+    "copilot.md must restrict publish_chat_update to privacy-cleared videos",
+  );
+  assert.match(
+    copilotHost,
+    /never.*publish_chat_update.*personal data, secrets?, or uninspectable|do not.*publish_chat_update.*privacy|never attach privacy-blocked or uninspectable/is,
+    "copilot.md must forbid publish_chat_update on privacy-blocked or uninspectable videos",
+  );
+  assert.match(
+    copilotHost,
+    /always.*Please check|and give the exact local.*Please check/is,
+    "copilot.md must always require the local video path in Step-8 Please check when PR upload is skipped",
+  );
+
+  for (const [name, doc] of [
+    ["hosts/README.md", hostsReadme],
+    ["claude.md", claudeHost],
+    ["gemini.md", geminiHost],
+  ]) {
+    assert.match(doc, /delete the empty.*table/i, `${name} must delete the empty HTML table when no screenshot is uploaded`);
+    assert.match(doc, /not uploaded: github-pr-media skill is unavailable on this host/, `${name} must preserve the exact unavailable-skill fallback text`);
+    assert.match(doc, /ready/i, `${name} must preserve readiness when the local happy-flow video exists`);
+  }
+});
+
+test("T-OSS-M1-1: checkRepo enforces manifest license validation and parity across all host and marketplace manifests", () => {
+  // 1. Minimal fixtures omitting license still pass, while child-only license without plugin.json license faults
+  withFixtureRepo((dir) => {
+    assert.deepEqual(checkMod.checkRepo(dir), []);
+
+    mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+    writeFileSync(
+      join(dir, ".claude-plugin/plugin.json"),
+      JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+    );
+    const childOnlyFaults = checkMod.checkRepo(dir);
+    assert.ok(
+      childOnlyFaults.some((f) => f.includes(".claude-plugin/plugin.json") && f.includes("license")),
+      `expected fault when child manifest sets license without plugin.json license, got: ${childOnlyFaults.join("; ")}`,
+    );
+  });
+
+  // 2. Blank, whitespace-padded, or non-string plugin.json license faults
+  for (const badLicense of ["", "   ", " MIT ", 123, null]) {
+    withFixtureRepo((dir) => {
+      writeFileSync(
+        join(dir, "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "dev-loop",
+          version: "0.5.13",
+          license: badLicense,
+        }),
+      );
+      const faults = checkMod.checkRepo(dir);
+      assert.ok(
+        faults.some((f) => f.startsWith("plugin.json:") && f.includes("license")),
+        `expected plugin.json license fault for ${JSON.stringify(badLicense)}, got: ${faults.join("; ")}`,
+      );
+    });
+  }
+
+  // 3. When plugin.json sets "MIT", all present host and marketplace manifests must match "MIT"
+  withFixtureRepo((dir) => {
+    mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+    mkdirSync(join(dir, ".codex-plugin"), { recursive: true });
+    writeFileSync(join(dir, "dev-loop-context.md"), CORE_BODY);
+
+    const writeAligned = () => {
+      writeFileSync(
+        join(dir, "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "dev-loop",
+          version: "0.5.13",
+          license: "MIT",
+        }),
+      );
+      writeFileSync(
+        join(dir, ".github/plugin/marketplace.json"),
+        JSON.stringify({
+          name: "dev-loop",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        }),
+      );
+      writeFileSync(
+        join(dir, ".claude-plugin/plugin.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+      );
+      writeFileSync(
+        join(dir, ".claude-plugin/marketplace.json"),
+        JSON.stringify({
+          name: "dev-loop",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        }),
+      );
+      writeFileSync(
+        join(dir, ".codex-plugin/plugin.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", license: "MIT" }),
+      );
+      writeFileSync(
+        join(dir, "gemini-extension.json"),
+        JSON.stringify({ name: "dev-loop", version: "0.5.13", contextFileName: "dev-loop-context.md", license: "MIT" }),
+      );
+    };
+
+    writeAligned();
+    assert.deepEqual(checkMod.checkRepo(dir), []);
+
+    for (const [relPath, driftedContent] of [
+      [
+        ".github/plugin/marketplace.json",
+        { name: "dev-loop", metadata: { version: "0.5.13" }, plugins: [{ name: "dev-loop", version: "0.5.13" }] },
+      ],
+      [
+        ".github/plugin/marketplace.json",
+        {
+          name: "dev-loop",
+          license: "MIT",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        },
+      ],
+      [".claude-plugin/plugin.json", { name: "dev-loop", version: "0.5.13", license: "Apache-2.0" }],
+      [
+        ".claude-plugin/marketplace.json",
+        { name: "dev-loop", metadata: { version: "0.5.13" }, plugins: [{ name: "dev-loop", version: "0.5.13", license: "BSD-3-Clause" }] },
+      ],
+      [
+        ".claude-plugin/marketplace.json",
+        {
+          name: "dev-loop",
+          license: "MIT",
+          metadata: { version: "0.5.13" },
+          plugins: [{ name: "dev-loop", version: "0.5.13", license: "MIT" }],
+        },
+      ],
+      [".codex-plugin/plugin.json", { name: "dev-loop", version: "0.5.13" }],
+      ["gemini-extension.json", { name: "dev-loop", version: "0.5.13", contextFileName: "dev-loop-context.md" }],
+    ]) {
+      writeAligned();
+      writeFileSync(join(dir, relPath), JSON.stringify(driftedContent));
+      const faults = checkMod.checkRepo(dir);
+      assert.ok(
+        faults.some((f) => f.startsWith(`${relPath}:`) && f.includes("license")),
+        `expected license drift fault on ${relPath}, got: ${faults.join("; ")}`,
+      );
+    }
+  });
+
+  // 4. Real repository manifests all declare "MIT" at >= 0.5.26 and CHANGELOG.md documents 0.5.26
+  const rootPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugin.json"), "utf8"));
+  const ghMarket = JSON.parse(readFileSync(join(REPO_ROOT, ".github/plugin/marketplace.json"), "utf8"));
+  const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin/plugin.json"), "utf8"));
+  const claudeMarket = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin/marketplace.json"), "utf8"));
+  const geminiExt = JSON.parse(readFileSync(join(REPO_ROOT, "gemini-extension.json"), "utf8"));
+
+  assert.equal(rootPlugin.license, "MIT");
+  assert.equal(ghMarket.plugins[0]?.license, "MIT");
+  assert.equal(claudePlugin.license, "MIT");
+  assert.equal(claudeMarket.plugins[0]?.license, "MIT");
+  assert.equal(geminiExt.license, "MIT");
+  assert.equal(ghMarket.license, undefined, "top-level .github/plugin/marketplace.json should keep license inside plugins[0]");
+  assert.equal(claudeMarket.license, undefined, "top-level .claude-plugin/marketplace.json must not set license (claude --strict)");
+
+  const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8");
+  assert.match(changelog, /^## 0\.5\.26\b/m);
+});
+
+test("T-OSS-M1-2: repository includes MIT LICENSE, scoped .gitignore, community guides, FUNDING.yml, and valid GitHub issue/PR templates", () => {
+  const license = readFileSync(join(REPO_ROOT, "LICENSE"), "utf8");
+  assert.match(license, /^MIT License\b/m);
+  assert.match(license, /Copyright \(c\) 2026 Divy Dwivedi/);
+  assert.match(license, /Permission is hereby granted, free of charge/);
+
+  assert.equal(existsSync(join(REPO_ROOT, ".gitignore")), true, ".gitignore must exist at repo root");
+  for (const ignoredPath of [
+    ".DS_Store",
+    "nested/.DS_Store",
+    "node_modules/pkg/index.js",
+    ".superpowers/sdd/plan/progress.md",
+    ".env",
+    ".env.local",
+    "nested/.env.production",
+    "debug.log",
+    "logs/run.log",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "--no-index", "-q", ignoredPath], {
+      cwd: REPO_ROOT,
+      env: sanitizedEnv(),
+    });
+    assert.equal(res.status, 0, `expected .gitignore to ignore ${ignoredPath}`);
+  }
+  for (const trackedPath of [
+    "docs/superpowers/plans/example.md",
+    "docs/superpowers/specs/example-design.md",
+    ".github/workflows/check.yml",
+    "plugin.json",
+  ]) {
+    const res = spawnSync("git", ["check-ignore", "--no-index", "-q", trackedPath], {
+      cwd: REPO_ROOT,
+      env: sanitizedEnv(),
+    });
+    assert.equal(res.status, 1, `expected .gitignore NOT to ignore ${trackedPath}`);
+  }
+
+  const contributing = readFileSync(join(REPO_ROOT, "CONTRIBUTING.md"), "utf8");
+  assert.match(contributing, /node scripts\/check\.mjs/);
+  assert.match(contributing, /CHANGELOG\.md/);
+  assert.match(contributing, /\b400\b/);
+  assert.match(contributing, /com\.github\.copilot\/rules\/core\.mdc/);
+  assert.doesNotMatch(contributing, /\/Users\/|\/home\//);
+
+  const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8");
+  assert.match(security, /https:\/\/github\.com\/divydvd\/dev-loop\/security\/advisories\/new/);
+  assert.match(security, /instructions?.*not.*sandbox|not a runtime sandbox|instruction-only/is);
+  assert.doesNotMatch(security, /\/Users\/|\/home\//);
+
+  const funding = readFileSync(join(REPO_ROOT, ".github/FUNDING.yml"), "utf8");
+  assert.match(funding, /^github:\s*\[divydvd\]\s*$/m);
+  assert.match(funding, /^buy_me_a_coffee:\s*divydwivedi\s*$/m);
+
+  for (const formName of ["bug_report.yml", "feature_request.yml"]) {
+    const raw = readFileSync(join(REPO_ROOT, ".github/ISSUE_TEMPLATE", formName), "utf8");
+    assert.doesNotMatch(raw, /\t/, `${formName} must use spaces, not tabs`);
+    assert.match(raw, /^name:\s+\S+/m, `${formName} missing name`);
+    assert.match(raw, /^description:\s+\S+/m, `${formName} missing description`);
+    assert.match(raw, /^title:\s+\S+/m, `${formName} missing title`);
+    assert.match(raw, /^body:\s*$/m, `${formName} missing body array`);
+    const ids = [...raw.matchAll(/^\s+id:\s+([a-z0-9_-]+)\s*$/gm)].map((m) => m[1]);
+    assert.ok(ids.length >= 2, `${formName} must declare at least 2 input field ids`);
+    assert.equal(new Set(ids).size, ids.length, `${formName} has duplicate input field ids`);
+    const labels = [...raw.matchAll(/^\s+label:\s+\S+/gm)];
+    assert.equal(labels.length, ids.length, `${formName} must pair each input id with an attributes.label`);
+  }
+
+  const issueConfig = readFileSync(join(REPO_ROOT, ".github/ISSUE_TEMPLATE/config.yml"), "utf8");
+  assert.doesNotMatch(issueConfig, /\t/);
+  assert.match(issueConfig, /^blank_issues_enabled:\s+(true|false)\s*$/m);
+
+  const prTemplate = readFileSync(join(REPO_ROOT, ".github/PULL_REQUEST_TEMPLATE.md"), "utf8");
+  assert.match(prTemplate, /node scripts\/check\.mjs/);
+  assert.match(prTemplate, /CHANGELOG\.md/);
+  assert.match(prTemplate, /skills\/dev-loop\/assets\/pr-body\.md/);
+
+  for (const m1RelPath of [
+    "LICENSE",
+    ".gitignore",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    ".github/FUNDING.yml",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "docs/superpowers/specs/2026-12-05-oss-community-launch-m1-design.md",
+    "docs/superpowers/plans/2026-12-05-oss-hygiene-m1.md",
+    "docs/superpowers/plans/2026-12-06-buy-me-a-coffee-sponsor-tiers.md",
+  ]) {
+    const content = readFileSync(join(REPO_ROOT, m1RelPath), "utf8");
+    assert.doesNotMatch(
+      content,
+      /\/Users\/|\/home\/|\/Volumes\/|C:\\Users\\/,
+      `${m1RelPath} must not contain machine-specific local user paths`,
+    );
+  }
+});
+
+test("T-OSS-M1-3: git index tracks zero .superpowers files and README.md omits stale private-repo claim", () => {
+  const trackedSuperpowers = spawnSync("git", ["ls-files", ".superpowers"], {
+    cwd: REPO_ROOT,
+    env: sanitizedEnv(),
+    encoding: "utf8",
+  });
+  assert.equal(trackedSuperpowers.status, 0);
+  assert.equal(
+    trackedSuperpowers.stdout.trim(),
+    "",
+    `expected zero tracked .superpowers files, got: ${trackedSuperpowers.stdout.trim()}`,
+  );
+
+  // Verify non-no-index git check-ignore also ignores the formerly tracked file now that it is untracked
+  const realIgnoreCheck = spawnSync(
+    "git",
+    ["check-ignore", "-q", ".superpowers/sdd/2026-10-30-local-maven-recovery/progress.md"],
+    { cwd: REPO_ROOT, env: sanitizedEnv() },
+  );
+  assert.equal(
+    realIgnoreCheck.status,
+    0,
+    "expected git check-ignore (with index) to ignore untracked .superpowers ledger",
+  );
+
+  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  assert.doesNotMatch(readme, /This repo is private/i);
+});
+
+test("T-OSS-M3-1: concise conversion README.md (< 180 lines) covers badges, Mermaid diagram, npx init/metrics, owner-only work-ledger, and Sponsors", () => {
+  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  const lineCount = readme.split(/\r?\n/).length;
+  assert.ok(lineCount < 180, `expected README.md < 180 lines, got ${lineCount}`);
+  assert.match(readme, /actions\/workflows\/check\.yml/);
+  assert.match(readme, /\(LICENSE\)/);
+  assert.match(readme, /node.*20|>=.*20/i);
+  const topSponsorBadge = "[![Sponsor](https://img.shields.io/badge/Sponsor-divydvd-ea4aaa.svg)](https://github.com/sponsors/divydvd)";
+  const topBmacBadge =
+    "[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)";
+  const topSponsorIdx = readme.indexOf(topSponsorBadge);
+  const topBmacIdx = readme.indexOf(topBmacBadge);
+  const demoIdx = readme.indexOf("![dev-loop terminal demo](docs/assets/demo.gif)");
+  assert.ok(topSponsorIdx !== -1, "README.md missing top Sponsor badge");
+  assert.ok(
+    topBmacIdx > topSponsorIdx && topBmacIdx < demoIdx,
+    "README.md must place the Buy Me a Coffee badge right after the top Sponsor badge and before demo.gif",
+  );
+  const sponsorSection = section(readme, "## Sponsor");
+  assert.match(sponsorSection, /https:\/\/github\.com\/sponsors\/divydvd/);
+  assert.match(sponsorSection, /https:\/\/buymeacoffee\.com\/divydwivedi/);
+  assert.match(sponsorSection, /Buy me a coffee/i);
+  assert.match(sponsorSection, /\$5.*one-time|one-time.*\$5/i);
+  assert.match(sponsorSection, /Community Supporter/);
+  assert.match(sponsorSection, /\$5\s*\/\s*month/);
+  assert.match(sponsorSection, /Featured Backer/);
+  assert.match(sponsorSection, /\$15\s*\/\s*month/);
+  assert.match(sponsorSection, /3`?\s*coffees.*\$15|\$15.*3`?\s*coffees/i);
+  assert.match(sponsorSection, /Supporters/);
+  assert.match(sponsorSection, /priority triage/i);
+  assert.match(readme, /```mermaid\r?\n/);
+  assert.match(readme, /copilot plugin disable superpowers@superpowers-marketplace/);
+  assert.match(readme, /copilot plugin disable dev-loop@dev-loop/);
+  assert.match(readme, /claude plugin disable superpowers@superpowers-marketplace/);
+  assert.match(readme, /claude plugin disable dev-loop@dev-loop/);
+  assert.match(readme, /npx github:divydvd\/dev-loop init --host copilot/);
+  assert.match(readme, /npx github:divydvd\/dev-loop init --host claude/);
+  assert.match(readme, /npx github:divydvd\/dev-loop init --host gemini/);
+  assert.match(readme, /trust/i);
+  assert.match(readme, /copilot instruction list/);
+  assert.match(readme, /copilot skill list/);
+  assert.match(readme, /npx github:divydvd\/dev-loop metrics --repo <owner\/repo> --days 7/);
+  assert.match(readme, /\| Work-ledger source \| `tools\/work-ledger\/` \|/);
+  assert.match(readme, /optional,\s*advanced\s+owner-only/i);
+  assert.match(readme, /@github\/copilot-sdk\/extension/);
+  for (const ref of ["docs/reference/application-checks.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"]) {
+    assert.ok(readme.includes(ref), `README.md must link ${ref}`);
+  }
+});
+
+test("T-OSS-M3-2: every relative Markdown link and anchor in README.md, reference docs, community docs, and skills resolves on disk within startup budget", () => {
+  const stripFencedCode = (md) => md.replace(/```[\s\S]*?```/g, "");
+  const githubSlug = (heading) =>
+    heading
+      .trim()
+      .toLowerCase()
+      .replace(/[`*_~]/g, "")
+      .replace(/[^\w\s-]/g, "")
+      .replace(/\s+/g, "-");
+  const extractHeadingSlugs = (md) =>
+    new Set([...stripFencedCode(md).matchAll(/^#{1,6}\s+(.+)$/gm)].map((m) => githubSlug(m[1])));
+
+  for (const relDoc of [
+    "README.md",
+    "docs/reference/application-checks.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "docs/launch/show-hn.md",
+    "skills/infra-review/SKILL.md",
+  ]) {
+    const absDoc = join(REPO_ROOT, relDoc);
+    assert.ok(existsSync(absDoc), `missing required documentation file: ${relDoc}`);
+    const rawDoc = readFileSync(absDoc, "utf8");
+    const body = stripFencedCode(rawDoc);
+    for (const [, rawTarget] of body.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+      const target = rawTarget.trim().split(/\s+/)[0];
+      if (!target || /^(?:https?:|mailto:)/i.test(target)) continue;
+      const [relPath, anchor] = target.split("#");
+      const resolved = relPath ? resolve(dirname(absDoc), relPath) : absDoc;
+      assert.ok(existsSync(resolved), `${relDoc} has broken relative link "${rawTarget}" -> ${resolved}`);
+      if (anchor) {
+        const slugs = extractHeadingSlugs(readFileSync(resolved, "utf8"));
+        assert.ok(slugs.has(anchor.toLowerCase()), `${relDoc} has broken heading anchor "#${anchor}" in ${resolved}`);
+      }
+    }
+  }
+
+  for (const relManifestDoc of ["docs/reference/application-checks.md", "CONTRIBUTING.md", "skills/infra-review/SKILL.md"]) {
+    const text = readFileSync(join(REPO_ROOT, relManifestDoc), "utf8");
+    for (const manifest of [
+      "plugin.json",
+      ".github/plugin/marketplace.json",
+      ".claude-plugin/plugin.json",
+      ".claude-plugin/marketplace.json",
+      "gemini-extension.json",
+      "package.json",
+    ]) {
+      assert.ok(text.includes(manifest), `${relManifestDoc} must list synchronized manifest ${manifest}`);
+    }
+  }
+  const changeSection = section(readFileSync(join(REPO_ROOT, "docs/reference/application-checks.md"), "utf8"), "## Change the plugin");
+  assert.ok(changeSection.includes("package.json"), "docs/reference/application-checks.md ## Change the plugin must include package.json");
+
+  const agentsMd = readFileSync(join(REPO_ROOT, "AGENTS.md"), "utf8");
+  const coreMdc = readFileSync(join(REPO_ROOT, "com.github.copilot/rules/core.mdc"), "utf8");
+  assert.match(agentsMd, /docs\/reference\/application-checks\.md/);
+  const startupBytes = Buffer.byteLength(agentsMd, "utf8") + Buffer.byteLength(coreMdc, "utf8");
+  assert.ok(startupBytes <= 15_000, `AGENTS.md + core.mdc (${startupBytes} B) must stay <= 15,000 B`);
+});
+
+test("T-OSS-M3-3: launch kit (demo.tape and show-hn.md) has verified repo facts, zero local machine paths, and 0.5.28 manifest/changelog parity", () => {
+  const tapePath = join(REPO_ROOT, "docs/assets/demo.tape");
+  const showHnPath = join(REPO_ROOT, "docs/launch/show-hn.md");
+  assert.ok(existsSync(tapePath), "missing docs/assets/demo.tape");
+  assert.ok(existsSync(showHnPath), "missing docs/launch/show-hn.md");
+
+  const tape = readFileSync(tapePath, "utf8");
+  assert.match(tape, /^Output\s+/m);
+  assert.match(tape, /npm_config_yes=true/);
+  assert.match(tape, /PS1=/);
+  assert.match(tape, /trap\s+/);
+  assert.doesNotMatch(tape, /\bls\s+-[a-z]*l/i, "demo.tape must not use ls -l / ls -la which prints host usernames");
+  assert.match(tape, /npx github:divydvd\/dev-loop init --host copilot/);
+  assert.match(tape, /npx github:divydvd\/dev-loop metrics/);
+
+  const showHn = readFileSync(showHnPath, "utf8");
+  assert.match(showHn, /Show HN:/);
+  assert.match(showHn, /gh repo edit divydvd\/dev-loop/);
+  assert.match(showHn, /--add-topic/);
+  assert.match(showHn, /repos\/divydvd\/dev-loop\/private-vulnerability-reporting/);
+  for (const fact of ["44", "7,798", "15,000", "1.0.106-8", "2.1.299", "0.32.1", "14", "90.0%", "skeptic-judge"]) {
+    assert.ok(showHn.includes(fact), `docs/launch/show-hn.md missing verified fact: ${fact}`);
+  }
+
+  const localPathPattern = new RegExp(["/(?:Users|home|Volumes)/", "C:\\\\Users\\\\"].join("|"));
+  for (const relPath of ["README.md", "docs/reference/application-checks.md", "docs/assets/demo.tape", "docs/launch/show-hn.md"]) {
+    const content = readFileSync(join(REPO_ROOT, relPath), "utf8");
+    assert.doesNotMatch(content, localPathPattern, `${relPath} must not contain local machine paths`);
+  }
+
+  const pluginJson = JSON.parse(readFileSync(join(REPO_ROOT, "plugin.json"), "utf8"));
+  const pkgJson = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+  assert.match(pluginJson.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(pkgJson.version, pluginJson.version);
+
+  const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8");
+  assert.match(changelog, new RegExp(`^## ${pluginJson.version.replaceAll(".", "\\.")} \\(`, "m"));
+  assert.match(changelog, /^## 0\.5\.30 \(2026-12-06\)$/m);
+  assert.match(changelog, /^## 0\.5\.29 \(2026-12-06\)$/m);
+  assert.match(changelog, /^## 0\.5\.28 \(2026-12-05\)$/m);
+  assert.match(changelog, /^## 0\.5\.27 \(2026-12-05\)$/m);
+  assert.match(changelog, /^## 0\.5\.26 \(2026-12-05\)$/m);
+  assert.deepEqual(checkMod.checkRepo(REPO_ROOT), []);
+});
+
+test("T-OSS-DEMO-1: rendered docs/assets/demo.gif is a valid 1100x640 GIF with TMPDIR=/tmp tape hygiene and top-of-README embed", () => {
+  const tape = readFileSync(join(REPO_ROOT, "docs/assets/demo.tape"), "utf8");
+  assert.match(tape, /\bTMPDIR=\/tmp\b/, "demo.tape must force TMPDIR=/tmp so mktemp never prints host user paths");
+  assert.match(tape, /\bmktemp\s+-d\s+\/tmp\//, "demo.tape must pass an explicit /tmp/ template to mktemp -d on macOS/BSD");
+  assert.doesNotMatch(tape, /^Type\s+"[^"]*\\"/m, "demo.tape must use backtick Type strings instead of backslash-escaped quotes");
+
+  const gifPath = join(REPO_ROOT, "docs/assets/demo.gif");
+  assert.ok(existsSync(gifPath), "missing rendered docs/assets/demo.gif");
+  const gifStat = lstatSync(gifPath);
+  assert.ok(gifStat.isFile() && !gifStat.isSymbolicLink(), "docs/assets/demo.gif must be a regular file");
+  assert.ok(gifStat.size > 10_240, `expected docs/assets/demo.gif > 10 KB, got ${gifStat.size} B`);
+
+  const gifBuf = readFileSync(gifPath);
+  const magic = gifBuf.subarray(0, 6).toString("ascii");
+  assert.ok(magic === "GIF89a" || magic === "GIF87a", `expected GIF87a/GIF89a header, got ${JSON.stringify(magic)}`);
+  assert.equal(gifBuf.readUInt16LE(6), 1100, "expected demo.gif logical width 1100");
+  assert.equal(gifBuf.readUInt16LE(8), 640, "expected demo.gif logical height 640");
+  assert.equal(gifBuf[gifBuf.length - 1], 0x3b, "expected GIF trailer byte 0x3b");
+
+  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  const embedIdx = readme.indexOf("![dev-loop terminal demo](docs/assets/demo.gif)");
+  const sponsorBadgeIdx = readme.indexOf("https://github.com/sponsors/divydvd");
+  const whyIdx = readme.indexOf("## Why dev-loop");
+  assert.ok(embedIdx !== -1, "README.md must embed ![dev-loop terminal demo](docs/assets/demo.gif)");
+  assert.ok(embedIdx > sponsorBadgeIdx && embedIdx < whyIdx, "demo.gif embed must appear below badges/intro and before ## Why dev-loop");
+});
+
+
+
+
+

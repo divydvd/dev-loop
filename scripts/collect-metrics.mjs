@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Read-only objective metrics collector for dev-loop weekly infra-review.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
 
 const DAY_MS = 86_400_000;
@@ -533,11 +533,11 @@ export function analyzeSessions(prs, { sessionsDir = null, repo = "", windowPrNu
 const exactMedian = (values) => (!values.length || values.some((v) => !Number.isFinite(v)) ? null : median(values));
 const readJsonSafe = (p) => { try { return p && existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null; } catch { return null; } };
 
-export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from = null, to = null, maturityDays = 14, checkoutDir = null, ledgerDir = null, sessionsDir = null, targetRef = "HEAD" } = {}) {
+export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from = null, to = null, maturityDays = 14, checkoutDir = null, ledgerDir = null, sessionsDir = null, targetRef = "HEAD", nowMs = Date.now() } = {}) {
   const truncated = Boolean(prsTruncated || prs?.truncated), fromMs = from ? Date.parse(from) : -Infinity, toMs = to ? Date.parse(to) : Infinity;
   const prsUpToEnd = prs.filter((pr) => { const m = Date.parse(pr.mergedAt || pr.createdAt || ""); return !Number.isFinite(toMs) || !Number.isFinite(m) || m < toMs; });
   const windowPrs = prsUpToEnd.filter((pr) => { const m = Date.parse(pr.mergedAt || pr.createdAt || ""); return !Number.isFinite(m) || m >= fromMs; });
-  const matureLowerMs = Number.isFinite(fromMs) ? fromMs - maturityDays * DAY_MS : -Infinity, matureCutoffMs = (Number.isFinite(toMs) ? toMs : Date.now()) - maturityDays * DAY_MS;
+  const matureLowerMs = Number.isFinite(fromMs) ? fromMs - maturityDays * DAY_MS : -Infinity, matureCutoffMs = (Number.isFinite(toMs) ? toMs : nowMs) - maturityDays * DAY_MS;
   const maturePrs = prsUpToEnd.filter((pr) => { const m = Date.parse(pr.mergedAt || ""); return Number.isFinite(m) && m >= matureLowerMs && m <= matureCutoffMs; });
   const fixupCohort = prsUpToEnd.filter((pr) => { const m = Date.parse(pr.mergedAt || pr.createdAt || ""); return !Number.isFinite(m) || m >= matureLowerMs; });
   const codeSurvival = truncated ? { status: "prs_truncated", addedLines: 0, survivingLines: 0, rate: null, perPr: [] }
@@ -667,17 +667,48 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
   return out;
 }
 
-function main() {
-  const { values: v } = parseArgs({ options: {
-    repo: { type: "string", default: "" }, "prs-file": { type: "string" }, checkout: { type: "string" },
-    "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
-    from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
-  } });
-  const maturityDays = Number(v["maturity-days"] || 14);
-  const cutoffMs = v.from ? Date.parse(v.from) - maturityDays * DAY_MS * 2 : -Infinity;
-  const prs = v["prs-file"] ? JSON.parse(readFileSync(resolve(v["prs-file"]), "utf8")) : v.repo ? fetchMergedPrs(v.repo, { cutoffMs }) : [];
-  const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: v.from || null, to: v.to || null, maturityDays, checkoutDir: v.checkout ? resolve(v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD" });
-  console.log(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now() } = {}) {
+  const args = argv[0] === "metrics" ? argv.slice(1) : argv;
+  if (args.includes("-h") || args.includes("--help")) {
+    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json]");
+    return 0;
+  }
+  try {
+    const { values: v } = parseArgs({ args, options: {
+      repo: { type: "string", default: "" }, days: { type: "string" }, "prs-file": { type: "string" }, checkout: { type: "string" },
+      "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
+      from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
+    } });
+    if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
+    const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
+    if (!Number.isFinite(maturityDays) || maturityDays < 0) throw new Error(`Invalid --maturity-days "${v["maturity-days"]}". Expected a number >= 0.`);
+    let fromIso = v.from || null;
+    let toIso = v.to || null;
+    if (v.to !== undefined && (v.to === "" || !Number.isFinite(Date.parse(v.to)))) {
+      throw new Error(`Invalid --to "${v.to}". Expected an ISO-8601 timestamp.`);
+    }
+    if (v.days !== undefined) {
+      if (v.from !== undefined) throw new Error("Cannot combine --days with --from; pass one window start.");
+      const days = v.days === "" ? Number.NaN : Number(v.days);
+      if (!Number.isFinite(days) || days <= 0) throw new Error(`Invalid --days "${v.days}". Expected a number > 0.`);
+      const anchorMs = v.to !== undefined ? Date.parse(v.to) : nowMs;
+      if (!Number.isFinite(anchorMs)) throw new Error(`Invalid nowMs "${nowMs}". Expected a finite epoch timestamp.`);
+      fromIso = new Date(anchorMs - days * DAY_MS).toISOString();
+      if (v.to === undefined) toIso = new Date(anchorMs).toISOString();
+    }
+    const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
+    const prs = v["prs-file"] ? JSON.parse(readFileSync(resolve(cwd, v["prs-file"]), "utf8")) : v.repo ? fetchMergedPrs(v.repo, { cutoffMs }) : [];
+    const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: fromIso, to: toIso, maturityDays, checkoutDir: v.checkout ? resolve(cwd, v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(cwd, v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(cwd, v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD", nowMs });
+    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+    return 0;
+  } catch (err) {
+    stderr(`dev-loop metrics error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main();
+function isDirectMain(metaUrl, argv1) {
+  try { return Boolean(argv1) && realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return false; }
+}
+
+if (isDirectMain(import.meta.url, process.argv[1])) process.exitCode = runMetricsCli();
