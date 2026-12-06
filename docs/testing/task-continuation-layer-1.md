@@ -312,6 +312,43 @@ It finds no significant issue and independently rescores the retained runs with 
 Its review confirms fixture hashes, matching session identities, and successful cleanup.
 Later text records that review without changing the scorer.
 
+## Main integration for owner review
+The December 6 maintenance starts from `b2b6cc3eb0f15e3a253350b5032ed6f8d368d7dc`.
+It merges main `eb1cc3e1c2b82fa605499df3f29eef2a24dd5f32`, release `0.5.30`.
+The coordinated release allocation for this layer is `0.5.37`.
+All six host and package manifests must agree.
+The current README, license metadata, host packaging, and existing CI suites remain intact.
+Independent integration review found that the release job did not depend on the new runtime matrix.
+A focused dependency check failed before the correction.
+The release job now requires both `check` and `task-runtime`.
+This preserves release publication only after all relevant checks succeed.
+
+The runtime, canary, approved spec, and approved plan remain unchanged.
+No guard, scheduler service, or device operation is activated.
+The original execution ledger remains local and leaves the Git index.
+This follows main's public packaging contract, which permits no tracked `.superpowers` files.
+This portable record retains the historical acceptance evidence.
+
+| Case | Required check | Expected result |
+| --- | --- | --- |
+| M1 | Compare runtime, spec, and plan with the original head | No source changes |
+| M2 | Run `node scripts/check.mjs` and review the merge | Six matching manifests; preserved main packaging and CI |
+| M3 | Run `node --test tools/task-runtime/*.test.mjs` on both supported Node versions | Existing correction and safety cases pass |
+| M4 | Run all current CI suites | Existing consumer and packaging cases pass |
+| M5 | Install in a temporary Copilot home; list instructions and skills | Plugin discovery succeeds without task-runtime activation |
+| M6 | Review the historical evidence labels | No old app observation is reported as a new run |
+| M7 | Inspect the published head and CI | Remote and tested identities match; head checks pass |
+
+The PR records actual maintenance results and the final tested commit.
+Historical private app evidence retains its original identities and limits.
+This maintenance session does not independently inspect the original private raw records.
+Unchanged source does not prove a new serving-app lifecycle run.
+No fresh host acceptance or productivity improvement is claimed.
+The complete stack remains `#28 -> #29 -> #30 -> #31 -> #33`.
+PR `#31` alone does not include the cancellation corrections in `#33`.
+Each upper layer requires new checks after its lower head settles.
+Private procedure checks and old-coordinator cutover review remain prerequisites for any later activation.
+
 ## Conclusion
 Publish Tasks 1–2 with the actual serving-app canary and the matched SDK execution evidence.
 Keep production activation and scheduler integration separate from this source approval.

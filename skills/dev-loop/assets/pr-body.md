@@ -2,13 +2,20 @@
 <2–4 sentences. Link the issue or the owner's request.>
 
 ## Acceptance record
-<Copy it from the plan. For a trivial change, write "none: trivial change". Check each "done when" item that has evidence.>
+<Copy it from the plan. For a trivial change, write "none: trivial change". Check each "done when" item that has head-commit evidence and whose applicable required cases all passed; leave any item that depends on a waived required case unchecked ([ ]) and note the owner waiver.>
+
+### Milestone scope (optional)
+<Use for a PR in a multi-milestone assignment. Otherwise write "not applicable: one focused PR".>
+- Milestone ID: <stable plan ID>
+- Delivered scope: <complete useful result and compatibility limits>
+- Remaining scope: <unavailable behavior and assignment-level required gaps; not hidden by this PR's readiness>
+- Dependencies: <real prerequisites, evidence, branch/base reason; or independence evidence>
 
 ## Evidence
 | Check | Command or scenario | Result | Commit |
 | --- | --- | --- | --- |
 | Unit tests | `<command>` | <N passed> | `<sha7>` |
-| Device test | <scenario, or "not needed: reason"> | <pass or fail, and a note> | `<sha7>` |
+| Device test | <scenario, or "not needed: reason"> | <pass, fail, or waived (<raw status>), and a note> | `<sha7>` |
 
 ## Test coverage
 <Link or include the saved matrix. Use portable paths or evidence links, not machine-specific session paths.
@@ -16,7 +23,8 @@ For a harmless spelling or formatting change, write "not applicable: harmless ed
 - Acceptance mapping: <each acceptance condition -> case IDs and actual evidence; include important risks>
 - Regression selection: <inventory path; selected permanent case IDs and levels -> current evidence; triggers/exclusions; inventory updates or reason unchanged; missing setup/coverage gaps>
 - Category assessment: <relevant case IDs and exclusions with reasons>
-- Required blockers: <failed, blocked, not run, or required coverage gaps; actual dependents, or none>
+- Owner waivers: <none | waived case IDs, direct owner chat quote/reference, raw status, and unverified behavior (`waived` is not `passed`)>
+- Required blockers: <unwaived failed, blocked, not run, or required coverage gaps; actual dependents, or none>
 - Optional limits: <unexecuted optional checks, reasons, and remaining risks, or none>
 - Reassessment: <affected cases after changes; retain original tested identities for historical evidence>
 
@@ -30,7 +38,16 @@ For a harmless spelling or formatting change, write "not applicable: harmless ed
 After merge, post the refresh result as a PR comment and in the owner-facing report. Leave this pre-merge evidence intact.
 
 ## Screenshots
-<For a UI change: one cell for each validated screen, with 4 cells in each row. Use this HTML table, because Markdown images in a table show at full size. Name each screenshot that you did not upload, and the reason. For other changes, or when the device test validated no screen, delete the table. Then write "none: <reason>".>
+<When Step 6 tested a visible flow or UI screen, fill in `### Happy-flow video` and the validated-screen HTML table below. When no visible flow or UI screen was tested, delete `### Happy-flow video` and the table, and write "none: <reason>". Never write personal data, secrets, or machine-specific local OS-username paths (`/Users/...`, `/home/...`, `C:\Users\...`) here.>
+
+### Happy-flow video
+<Required for each unwaived visible-flow device test or UI test (features and bug fixes). If only a static single-screen UI check ran and no unwaived visible flow ran, delete `### Happy-flow video` (or write `waived (<raw status>): <reason>` for an owner-waived flow or video check; never leave `<asset-id>` in the body). After multi-frame privacy inspection, upload with `github-pr-media` (`--attach <video>` without `#alt`, or manual asset upload with `video/mp4`) and place the bare `https://github.com/user-attachments/assets/...` URL alone on its own paragraph line below (moving any URL appended by `--attach`) so GitHub renders a video player. Never wrap a video URL in `![...](...)` or `<img>`. When not uploaded (personal data/secret, uninspectable frames, the `github-pr-media` upload skill is unavailable on your coding host, or upload error), write `<filename> (<scenario>) — not uploaded: <exact reason>` without personal data, secrets, or machine-specific local OS-username paths, and give the local file path in the Step-8 chat report.>
+
+**<scenario>:** <what the complete happy flow proves>
+
+https://github.com/user-attachments/assets/<asset-id>
+
+<For validated static screens: 4 cells per row in this HTML table so screenshots do not render at full width. If no screenshot was uploaded (including video-only flow fixes or when `github-pr-media` is unavailable), delete the empty table and list any unuploaded screenshot with its reason.>
 <table>
 <tr>
 <td align="center" valign="top"><img src="<URL from github-pr-media>" width="180" alt="<scenario>: <what the screen shows>"><br><sub><b><scenario></b> <caption></sub></td>
@@ -49,15 +66,16 @@ Record elapsed review time and host-provided usage, or "unavailable". This does 
 ### Independent agent review
 | Item | Evidence |
 | --- | --- |
-| Reviewer | <agent identity; not the implementer or GitHub Copilot reviewer> |
-| Reviewed commit | <SHA or exact working-tree snapshot and its committed content> |
-| Scope | <complete PR diff and interactions; or existing coverage plus focused review> |
+| Reviewer | <`single (<agent>)` or `panel (<roles> -> skeptic-judge)` (append `; dispatch: sequential` on single-subagent hosts); never the implementer or GitHub Copilot reviewer> |
+| Budget mode | <`off`, `off (task-switch)`, `on (agents-profile)`, or `on (task-switch)`> |
+| Reviewed commit | <SHA or exact `WORKTREE:<sha256>` snapshot and its committed content> |
+| Scope | <complete PR diff and interactions (`single` or `panel` roles); or existing coverage plus focused review> |
 | Verdict | <findings addressed, unresolved findings, or unavailable; not a test result> |
-| Changes after review | <changes and their focused review evidence; harmless edits; or none> |
-| Exemption | <none; or harmless spelling/formatting edits and why they cannot affect behavior, safety, or validation> |
+| Changes after review | <changes and their focused `single` review evidence; harmless edits; or none> |
+| Exemption | <none; or `exempt` harmless spelling/formatting edits and why they cannot affect behavior, safety, or validation> |
 
 ### GitHub Copilot review
-<Head commit, result, and any availability limitation. This does not replace independent agent review.>
+<Head commit, result, and any availability limitation (for example "none configured on repository: no copilot-pull-request-reviewer check-run within 2 minutes"). Check the repository's automatic review on GitHub regardless of your local coding host. This does not replace independent agent review.>
 
 - Fixed findings: <list, or "none">
 - Findings that are not fixed: <each with the reason, or "none">

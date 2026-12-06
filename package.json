@@ -1,0 +1,16 @@
+{
+  "name": "dev-loop",
+  "version": "0.5.37",
+  "description": "One-prompt software engineering workflow plugin and setup CLI for GitHub Copilot, Claude Code, and Gemini CLI.",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "dev-loop": "./scripts/dev-loop-cli.mjs",
+    "dev-loop-init": "./scripts/init-project.mjs",
+    "dev-loop-metrics": "./scripts/collect-metrics.mjs"
+  }
+}
