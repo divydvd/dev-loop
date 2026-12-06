@@ -6,10 +6,13 @@ Each entry says what changed, why (the evidence), and how the next weekly review
 - **Compare flow verification dates without parenthetical notes.**
   - **What:** Keep raw `Last verified` values in scanner output, but ignore parenthetical notes and their following sentence when comparing equal ISO dates.
     Preserve mismatches for different dates, arbitrary suffixes, and empty values.
+    Validate calendar dates before stripping notes, and retain mismatches for additional notes inside a sentence suffix.
     Keep the scanner in shadow mode and leave startup rules unchanged.
   - **Why:** SmarType PR #755 reports false mismatches from parenthetical index notes.
     PR #757 reports recurring unrelated date-mismatch noise.
     The weekly review reproduced the equal-date fault with a failing scanner regression.
+    Current-head review found invalid leap days, invalid months, and additional-note suffixes could hide mismatches.
+    Failing regression cases confirm each boundary before the correction.
   - **Check:** Run `node --test scripts/scan-flow-drift.test.mjs scripts/release.test.mjs` and `node scripts/check.mjs`.
     Next week, confirm that equal annotated dates produce no mismatch and that different dates still produce one.
   - **Integration:** Preserve the current reference-document layout, MIT metadata, and all six manifest versions.

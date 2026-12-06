@@ -127,7 +127,10 @@ function extractSectionTokens(secName, line) {
 }
 
 function verificationDate(value) {
-  return value?.match(/^(\d{4}-\d{2}-\d{2})(?:\s+\([^()\r\n]*\)(?:\.\s+[^\r\n]+)?)?$/)?.[1] ?? value;
+  const match = value?.match(/^(\d{4}-\d{2}-\d{2})(?:\s+\([^()\r\n]*\)(?:\.\s+[^()\r\n]+)?)?$/);
+  if (!match) return value;
+  const date = new Date(`${match[1]}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === match[1] ? match[1] : value;
 }
 
 function parseDocStructure(markdown) {
