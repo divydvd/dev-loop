@@ -274,6 +274,25 @@ git commit -m "docs: register cost-dashboard suite in CI and update 0.5.24 relea
   Missing AIU counts disclose partial totals. Capped medians use the same complete features as current medians.
   The CLI fetches history without a display-window cutoff; its page limit remains disclosed and prevents unique claims.
   Final-head checks, independent review, and visible-flow evidence remain pending.
+- Resume verification at `ca11e02e437d208d46d0b672dac5c0f1d3eee573`:
+  `node scripts/check.mjs` passed (`check: no faults`).
+  `node --test scripts/*.test.mjs tools/work-ledger/*.test.mjs` passed 455/456, failed 0, skipped 1.
+  T14-T18 passed; all 17 dashboard tests passed.
+  `node scripts/cost-dashboard.mjs --repo divydvd/dev-loop --format html --out <temporary-report>` passed against real local sessions.
+  The real report remains local and is not published.
+- Independent review: `dashboard-follow-up-reviewer` (`single`) reviewed `ca11e02` and the merge resolution in `b11b38d`.
+  It checked all five corrections, their source interactions, current collector exports, manifests, README, reference row, and CI registration.
+  Verdict: no verified Important or Critical bugs.
+  Historical panels cover the original content through `b6fb2e7`; this focused review extends that coverage.
+  Optional regression additions remain for explicit model-cost reconciliation and shared-spend simulation; the reviewer checked both with probes.
+- Visible-flow evidence at `ca11e02`: a dedicated headless Chrome session passed matched medians, presets, custom budget, slider, theme, filters, and zero budget.
+  The 8.8-second recording uses synthetic data only. Start, transition, and end frames passed privacy inspection.
+  Video: https://github.com/user-attachments/assets/73c1331c-ffb8-4757-8606-4ce374ba3dd6
+  Light screenshot: https://github.com/user-attachments/assets/a63ccce7-382c-4eac-b6e0-65f39fec1053
+  Dark screenshot: https://github.com/user-attachments/assets/3de18822-79d8-4c33-8a28-20fab29c0036
+  Tool recovery: the initial recording stopped because Playwright's FFmpeg binary was missing.
+  Installing that prerequisite in a temporary cache restored recording; no installed plugin or guard changed.
+  Remaining gate: publish the final head and inspect its GitHub checks and automatic review.
 - Plan created and self-reviewed on 2026-11-26 against `docs/superpowers/specs/2026-11-26-cost-dashboard-m1-design.md` at base `d5335e2293019ae0d36d1d644b83f94c17a65185`.
 - Execution method: Native inline (`executing-plans`) per `dev-loop` Core Rule 7 (`4` tasks, `0` risky areas).
 - Task 1 (`4c4469c`): Implemented `parseCostSession` and `attributeCostChains` with `T1`–`T5` RED -> GREEN.
