@@ -2,14 +2,23 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
-## 0.5.30 (2026-12-06)
+## 0.5.34 (2026-12-06)
 - **Add `--output <path>` / `-o <path>` to `dev-loop metrics` for silent, symlink-safe, atomic file output.**
   - **What:** Add `output` (`short: "o"`) parsing, early path/symlink validation (`resolveSafeOutputTarget`), and atomic staged file replacement with missing parent-directory creation and failure cleanup (`writeOutputFileAtomic`) to `runMetricsCli` in `scripts/collect-metrics.mjs` while keeping `stdout` silent when writing to a file and preserving existing `stdout` behavior otherwise.
-    Update `USAGE` in `scripts/collect-metrics.mjs` and `scripts/dev-loop-cli.mjs`, add a concise `--output` example in `README.md` (`119 < 180` lines), add unit/CLI tests in `scripts/collect-metrics.test.mjs` covering Markdown/JSON output, nested parent directories, atomic overwrites, symlink traversal/target rejection, and error cleanup, and bump all `6` synchronized manifests (`plugin.json`, `.github/plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `gemini-extension.json`, and `package.json`) to `0.5.30` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines).
+    Update `USAGE` in `scripts/collect-metrics.mjs` and `scripts/dev-loop-cli.mjs`, add a concise `--output` example in `README.md`, add unit/CLI tests in `scripts/collect-metrics.test.mjs` covering Markdown/JSON output, nested parent directories, atomic overwrites, symlink traversal/target rejection, and error cleanup, and bump all `6` synchronized manifests to the reserved `0.5.34`.
   - **Why:** Previously `dev-loop metrics` only wrote to `stdout`, forcing users to create parent directories manually and rely on shell redirection (`>`), which risks overwriting symlink targets or leaving partial files if a run fails.
     Pre-flight path validation catches invalid or symlink-traversing paths before running GitHub GraphQL or `git blame` queries, and sibling temp-file staging (`O_CREAT | O_EXCL | O_WRONLY`) plus `renameSync` cleans up staging files and newly created directories on failure.
   - **Check:** Run `node scripts/check.mjs`, `node --test scripts/collect-metrics.test.mjs`, and the relevant CI test suites (`scripts/init-project.test.mjs`, `scripts/portability-contract.test.mjs`, `scripts/release.test.mjs`, `scripts/testing-contract.test.mjs`).
     During the next weekly `infra-review`, verify that `collect-metrics.mjs --output` / `-o` generates `metrics.json` cleanly without shell redirection.
+
+## 0.5.30 (2026-12-06)
+- **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
+  - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.
+    Extend `T-OSS-M1-2`, `T-OSS-M3-1`, and `T-OSS-M3-3` in `scripts/portability-contract.test.mjs` and bump all `6` synchronized manifests (`plugin.json`, `.github/plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `gemini-extension.json`, and `package.json`) to `0.5.30` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines).
+  - **Why:** `.github/FUNDING.yml` and `README.md` on `0.5.29` listed only GitHub Sponsors (`divydvd`), omitting the live Buy Me a Coffee account (`https://buymeacoffee.com/divydwivedi`) and the concrete `$5` one-time, `$5 / month`, and `$15 / month` (`3` coffees) sponsorship tiers.
+    TDD contract checks (`T-OSS-M1-2` and `T-OSS-M3-1`, verified failing on `0.5.29` before implementation) confirm that both funding channels, badge ordering above `docs/assets/demo.gif`, tier prices, and `README.md < 180` lines hold with zero broken links or local machine paths.
+  - **Check:** Run `node scripts/check.mjs` and all `14` `.github/workflows/check.yml` test suites (`scripts/portability-contract.test.mjs` `T-OSS-M1-2`, `T-OSS-M3-1..3`, `T-OSS-DEMO-1`, `scripts/release.test.mjs`, and `tools/work-ledger/*.test.mjs`).
+    During the next weekly `infra-review`, confirm that GitHub's repository Sponsor modal shows both `github.com/sponsors/divydvd` and `buymeacoffee.com/divydwivedi` and that `README.md` stays `< 180` lines.
 
 ## 0.5.29 (2026-12-06)
 - **Render the terminal demo GIF (`docs/assets/demo.gif`), fix `vhs` tape quoting and `/tmp` path hygiene, and embed the demo near the top of `README.md`.**

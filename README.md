@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-339933.svg)](package.json)
 [![Sponsor](https://img.shields.io/badge/Sponsor-divydvd-ea4aaa.svg)](https://github.com/sponsors/divydvd)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)
 
 Run a complete, evidence-backed software engineering loop from one line of input in GitHub Copilot, Claude Code, and Gemini CLI—built on top of [Superpowers](https://github.com/obra/superpowers) with zero npm dependencies.
 
@@ -116,4 +117,17 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 7 --format json -
 
 ## Sponsor
 
-If `dev-loop` saves review rounds or catches regressions in your team's agent workflows, support ongoing maintenance via [GitHub Sponsors](https://github.com/sponsors/divydvd).
+If `dev-loop` saves review rounds or catches regressions in your workflows, you can support the project through GitHub Sponsors or Buy Me a Coffee.
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-divydvd-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/divydvd)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)
+
+| Tier | Price | Channel | What it supports and includes |
+| --- | --- | --- | --- |
+| **Buy me a coffee** | `$5` one-time (`1` coffee) | [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi) or [GitHub Sponsors](https://github.com/sponsors/divydvd) | Funds bug fixes, host updates, and documentation improvements. |
+| **Community Supporter** | `$5 / month` | [GitHub Sponsors](https://github.com/sponsors/divydvd) | Funds ongoing maintenance, CI checks, and host updates for coding agents. |
+| **Featured Backer** | `$15 / month` (or `3` coffees = `$15`) | [GitHub Sponsors](https://github.com/sponsors/divydvd) or [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi) | Lists your name or GitHub handle in `### Supporters` below and gives priority triage on community bug reports. |
+
+### Supporters
+
+This section lists **Featured Backer** supporters (`$15 / month` on [GitHub Sponsors](https://github.com/sponsors/divydvd) or `3` coffees = `$15` on [Buy Me a Coffee](https://buymeacoffee.com/divydwivedi)).

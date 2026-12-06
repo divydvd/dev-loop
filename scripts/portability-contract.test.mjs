@@ -1849,6 +1849,7 @@ test("T-OSS-M1-2: repository includes MIT LICENSE, scoped .gitignore, community 
 
   const funding = readFileSync(join(REPO_ROOT, ".github/FUNDING.yml"), "utf8");
   assert.match(funding, /^github:\s*\[divydvd\]\s*$/m);
+  assert.match(funding, /^buy_me_a_coffee:\s*divydwivedi\s*$/m);
 
   for (const formName of ["bug_report.yml", "feature_request.yml"]) {
     const raw = readFileSync(join(REPO_ROOT, ".github/ISSUE_TEMPLATE", formName), "utf8");
@@ -1885,6 +1886,7 @@ test("T-OSS-M1-2: repository includes MIT LICENSE, scoped .gitignore, community 
     ".github/PULL_REQUEST_TEMPLATE.md",
     "docs/superpowers/specs/2026-12-05-oss-community-launch-m1-design.md",
     "docs/superpowers/plans/2026-12-05-oss-hygiene-m1.md",
+    "docs/superpowers/plans/2026-12-06-buy-me-a-coffee-sponsor-tiers.md",
   ]) {
     const content = readFileSync(join(REPO_ROOT, m1RelPath), "utf8");
     assert.doesNotMatch(
@@ -1931,7 +1933,29 @@ test("T-OSS-M3-1: concise conversion README.md (< 180 lines) covers badges, Merm
   assert.match(readme, /actions\/workflows\/check\.yml/);
   assert.match(readme, /\(LICENSE\)/);
   assert.match(readme, /node.*20|>=.*20/i);
-  assert.match(readme, /https:\/\/github\.com\/sponsors\/divydvd/);
+  const topSponsorBadge = "[![Sponsor](https://img.shields.io/badge/Sponsor-divydvd-ea4aaa.svg)](https://github.com/sponsors/divydvd)";
+  const topBmacBadge =
+    "[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%245-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/divydwivedi)";
+  const topSponsorIdx = readme.indexOf(topSponsorBadge);
+  const topBmacIdx = readme.indexOf(topBmacBadge);
+  const demoIdx = readme.indexOf("![dev-loop terminal demo](docs/assets/demo.gif)");
+  assert.ok(topSponsorIdx !== -1, "README.md missing top Sponsor badge");
+  assert.ok(
+    topBmacIdx > topSponsorIdx && topBmacIdx < demoIdx,
+    "README.md must place the Buy Me a Coffee badge right after the top Sponsor badge and before demo.gif",
+  );
+  const sponsorSection = section(readme, "## Sponsor");
+  assert.match(sponsorSection, /https:\/\/github\.com\/sponsors\/divydvd/);
+  assert.match(sponsorSection, /https:\/\/buymeacoffee\.com\/divydwivedi/);
+  assert.match(sponsorSection, /Buy me a coffee/i);
+  assert.match(sponsorSection, /\$5.*one-time|one-time.*\$5/i);
+  assert.match(sponsorSection, /Community Supporter/);
+  assert.match(sponsorSection, /\$5\s*\/\s*month/);
+  assert.match(sponsorSection, /Featured Backer/);
+  assert.match(sponsorSection, /\$15\s*\/\s*month/);
+  assert.match(sponsorSection, /3`?\s*coffees.*\$15|\$15.*3`?\s*coffees/i);
+  assert.match(sponsorSection, /Supporters/);
+  assert.match(sponsorSection, /priority triage/i);
   assert.match(readme, /```mermaid\r?\n/);
   assert.match(readme, /copilot plugin disable superpowers@superpowers-marketplace/);
   assert.match(readme, /copilot plugin disable dev-loop@dev-loop/);
@@ -2050,6 +2074,8 @@ test("T-OSS-M3-3: launch kit (demo.tape and show-hn.md) has verified repo facts,
 
   const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8");
   assert.match(changelog, new RegExp(`^## ${pluginJson.version.replaceAll(".", "\\.")} \\(`, "m"));
+  assert.match(changelog, /^## 0\.5\.30 \(2026-12-06\)$/m);
+  assert.match(changelog, /^## 0\.5\.29 \(2026-12-06\)$/m);
   assert.match(changelog, /^## 0\.5\.28 \(2026-12-05\)$/m);
   assert.match(changelog, /^## 0\.5\.27 \(2026-12-05\)$/m);
   assert.match(changelog, /^## 0\.5\.26 \(2026-12-05\)$/m);
