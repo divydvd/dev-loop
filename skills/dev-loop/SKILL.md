@@ -65,15 +65,17 @@ For UI work, read `references/ui-reuse.md` before the mockup or implementation.
 For non-UI tasks, skip that reference and the profile's UI reuse pointers.
 
 ### Instruction budget
-If the task changes `AGENTS.md` or always-loaded plugin rules, measure the combined instruction size before and after the change.
+If the task changes any always-loaded instruction source, measure the combined instruction size before and after the change.
+This includes `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, personal instructions, and plugin rules.
 Use the active host's instruction discovery in each affected project to find all loaded instruction files.
 For Copilot, use `copilot instruction list`; for other hosts, follow `references/hosts/README.md` and the selected host guide.
+If discovery omits host-injected instructions, include their source files or report incomplete discovery.
 Add their exact byte sizes and the installed Superpowers `skills/using-superpowers/SKILL.md` start text.
 Use 1 KB = 1,000 bytes. Keep the total at 15,000 bytes or less; a rounded 15.0 KB is not proof.
 The profile allowance is the smaller of 5,500 bytes and the bytes left after the other loaded instructions.
 Move long detail to an on-demand project skill or reference. Keep safety rules and clear routing in the profile.
 Record the paths, before and after byte totals, and remaining allowance in the evidence.
-If a loaded file is unavailable, report the missing measurement; do not claim budget compliance.
+If a loaded file is unavailable or discovery is incomplete, report the missing measurement; do not claim budget compliance.
 For other tasks, skip this measurement.
 
 ## 1. Route

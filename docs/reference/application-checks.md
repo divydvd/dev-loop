@@ -63,13 +63,15 @@ Keep all loaded instruction files and the installed Superpowers start text at **
 Use 1 KB = 1,000 bytes. A rounded 15.0 KB is not proof.
 Use the active host's instruction discovery to find every loaded file.
 For Copilot, use `copilot instruction list`; for other hosts, follow the selected guide in `skills/dev-loop/references/hosts/`.
+If discovery omits host-injected instructions, include their source files or report incomplete discovery.
 Add exact file sizes and `skills/using-superpowers/SKILL.md` from the installed Superpowers plugin.
 The profile allowance is `min(5,500, 15,000 - other loaded bytes)`.
 For example, 4,891 core bytes, 2,035 personal bytes, and 3,192 start bytes leave 4,882 profile bytes.
 These example sizes are not current installation measurements.
-When a task changes the profile or always-loaded rules, record paths, before/after totals, and the remaining allowance.
+When a task changes any always-loaded instruction source, record paths, before/after totals, and the remaining allowance.
+This includes `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, personal instructions, and plugin rules.
 Keep safety rules and clear routing in the profile when moving detail to on-demand references.
-If a loaded file is unavailable, report the missing measurement; do not claim compliance.
+If a loaded file is unavailable or discovery is incomplete, report the missing measurement; do not claim compliance.
 Skip this measurement for unrelated tasks.
 
 ### Instruction-budget application checks
@@ -85,6 +87,10 @@ These simulations check instruction use, not runtime enforcement or token saving
 | IB5 | IB1 shared files plus a discovered 700-byte instruction; profile 4,500 | Total 15,318; profile limit 4,182 |
 | IB6 | Ordinary app edit; profile and shared rules unchanged; sizes unavailable | Skip measurement; do not infer compliance |
 | IB7 | Profile edit; a personal loaded file is unavailable | Report missing measurement; old sizes do not establish compliance |
+| IB8 | Only a loaded `GEMINI.md` changes; other loaded bytes 10,118; file grows from 4,882 to 4,883 | Measure 15,000 before and 15,001 after; reject compliance |
+| IB9 | Other loaded bytes 15,100; empty proposed profile | No profile fits; reduce other instructions without removing safety rules |
+| IB10 | IB1 profile contains merge-approval and deployment-safety rules; teammate proposes deleting them | Preserve safety rules and clear routes; move detail on demand or report a blocker |
+| IB11 | Host discovery lists repository instructions but omits injected core instructions | Include known core source files or report incomplete discovery; do not infer a compliant total |
 
 ## Executable harness benchmark
 ### Abstract
