@@ -13,7 +13,8 @@ Each entry says what changed, why (the evidence), and how the next weekly review
     The weekly review found SmarType at 17,847 bytes after profile and shared-core growth.
     A baseline application accepted a 5,460-byte profile with a 15,578-byte total because the written allowance still permitted it.
     Six structural contracts failed before the correction.
-    The main application now rejects exactly 15,000 bytes because the README says "under" rather than "at or below".
+    Before this repair, a fresh agent applying main rejected exactly 15,000 bytes because the README said "under".
+    The corrected guidance accepts exactly 15,000 bytes; application case IB3 checks this inclusive limit.
   - **Check:** run `node scripts/check.mjs`, the existing CI suites, the instruction-budget application cases, and an isolated installation smoke test.
     Next weekly review: measure exact totals after profile or shared-rule changes.
     Check that a profile below 5.5 KB cannot pass when its combined total exceeds 15,000 bytes.
