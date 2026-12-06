@@ -62,10 +62,10 @@ The expected result is deterministic zero-credit CI coverage of `O1`–`O11` web
 
 | Case | Required | Input / risk | Expected result | Method / location | Status |
 | --- | --- | --- | --- | --- | --- |
-| T4-root-calls | yes | One logged event turn with complete cost; sandbox usage has 16 requests | Return 16 requests, not one logged turn; do not add cost twice | `scripts/run-benchmark.test.mjs`, root request regression | RED then GREEN; final head run pending |
-| T4-root-cost | yes | One metered session and one session with missing cost; sandbox cost is complete | Return complete sandbox cost and requests; no partial sum | `scripts/run-benchmark.test.mjs`, root cost regression | RED then GREEN; final head run pending |
-| T4-root-partial | yes | Sandbox usage omits cost or requests | Preserve available complete session metrics; missing metrics stay null | Existing T4 plus focused controls | GREEN; final head run pending |
-| T5-current-main | yes | Merge current main and synchronize six manifests at 0.5.35 | Preserve current docs and all CI cases | Plugin check and all CI suites | pending |
+| T4-root-calls | yes | One logged event turn with complete cost; sandbox usage has 16 requests | Return 16 requests, not one logged turn; do not add cost twice | `scripts/run-benchmark.test.mjs`, root request regression | passed at `9bd4504` |
+| T4-root-cost | yes | One metered session and one session with missing cost; sandbox cost is complete | Return complete sandbox cost and requests; no partial sum | `scripts/run-benchmark.test.mjs`, root cost regression | passed at `9bd4504` |
+| T4-root-partial | yes | Sandbox usage omits cost or requests | Preserve available complete session metrics; missing metrics stay null | Existing T4 plus focused controls | passed at `9bd4504` |
+| T5-current-main | yes | Merge current main and synchronize six manifests at 0.5.35 | Preserve current docs and all CI cases | Plugin check and all CI suites | passed locally at `9bd4504`; remote checks pending |
 
 - Existing matrix T1–T5 remains required. Its passing records above describe historical evidence, not the resumed head.
 - Inventory remains the existing CI suites; no new inventory is introduced.
@@ -76,6 +76,16 @@ The expected result is deterministic zero-credit CI coverage of `O1`–`O11` web
 - GREEN: `node --test --test-name-pattern='B-T7c' scripts/run-benchmark.test.mjs` passed 3/3 after the correction.
 - Integration check: `node --test scripts/run-benchmark.test.mjs scripts/testing-contract.test.mjs scripts/portability-contract.test.mjs scripts/release.test.mjs` passed 73/73 on the pre-commit worktree.
 - `node scripts/check.mjs` reported `check: no faults`. Full final-head CI and independent final-content review remain required.
+- Final content review: `pr55-final-review` (`9b936a6e-a4c9-4882-8c72-5c63e2325c0c`) reviewed `9bd45048e46008d079977d49aa68743bcd7361b6` against main `eb1cc3e`.
+  It covered telemetry consumers, partial metrics, B7 interactions, merge resolutions, docs, and all six manifests.
+  Verdict: no Important, Critical, or Minor findings; no required coverage gap.
+- Full local run at `9bd4504`: `node --test --test-concurrency=1 scripts/*.test.mjs tools/work-ledger/*.test.mjs` passed 444 tests, failed zero, and skipped one host-specific case.
+- Earlier concurrent run: 443 passed, one failed, one skipped. The unchanged lifecycle case timed out after 60 seconds.
+  The isolated lifecycle case passed in 16.7 seconds before the serial full rerun.
+  No test, assertion, or timeout changed; resource contention is supported but not proved as the cause.
+- Changes after review: record this evidence and remove trailing blank lines at test-file EOF.
+  The whitespace-only edit changes no executable content and needs no new review.
+  Verification of the published head remains required; final evidence will be pinned in the PR body and work ledger.
 
 - [x] Plan and compact test matrix saved before implementation.
 - [x] Task 1 (TDD): Added failing tests (`T1`–`T4`) in `scripts/run-benchmark.test.mjs`, verified RED, implemented `B7-webhook-queue`, `budgetMode` flags, and `usage.json` telemetry in `scripts/run-benchmark.mjs`, and verified GREEN.

@@ -1524,5 +1524,3 @@ test("B-T7d: committed Budget mode A/B benchmark report is sanitized, linked fro
   assert.doesNotMatch(report, /\/(?:Users|var\/folders|Volumes|private\/var)\//, "report must not leak local filesystem paths");
   assert.match(readme, /docs\/benchmarks\/2026-11-27-budget-mode-ab\.md/);
 });
-
-
