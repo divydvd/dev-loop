@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
@@ -685,7 +685,7 @@ const defaultOutputFsOps = {
 
 function isInsidePath(baseDir, targetPath) {
   const rel = relative(baseDir, targetPath);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function isAllowedOsRootSymlink(absPath, ops = defaultOutputFsOps) {
@@ -704,15 +704,10 @@ function resolveSafeOutputTarget(rawOutput, cwd, fsOps = {}) {
   if (rawOutput.includes("\0")) {
     throw new Error("Invalid --output path: null byte is not allowed.");
   }
-  if (/[\\/]$/.test(rawOutput)) {
+  if (rawOutput.endsWith("/") || rawOutput.endsWith(sep)) {
     throw new Error(`Invalid --output "${rawOutput}". Expected a file path, not a directory.`);
   }
   const resolvedTarget = resolve(cwd, rawOutput);
-  const directStat = ops.lstatSync(resolvedTarget, { throwIfNoEntry: false });
-  if (directStat) {
-    if (directStat.isSymbolicLink()) throw new Error(`Refusing to write output through symlink: ${rawOutput}`);
-    if (!directStat.isFile()) throw new Error(`Invalid --output "${rawOutput}": path is not a regular file.`);
-  }
   const fsRoot = parse(resolvedTarget).root;
   let anchor = fsRoot;
   let realAnchor = fsRoot;
@@ -727,7 +722,7 @@ function resolveSafeOutputTarget(rawOutput, cwd, fsOps = {}) {
     }
   }
   const rel = anchor === fsRoot ? resolvedTarget.slice(fsRoot.length) : relative(anchor, resolvedTarget);
-  const segments = rel.split(/[\\/]+/).filter(Boolean);
+  const segments = rel.split(sep).filter(Boolean);
   if (segments.length === 0) {
     throw new Error(`Invalid --output "${rawOutput}": path is not a regular file.`);
   }
@@ -791,19 +786,29 @@ function writeOutputFileAtomic(rawOutput, cwd, content, fsOps = {}) {
     stagedPath = tmpPath;
     ops.writeFileSync(fd, Buffer.from(`${content}\n`, "utf8"));
     if (mode !== null) ops.fchmodSync(fd, mode);
-    closed = true;
     ops.closeSync(fd);
+    closed = true;
     ops.renameSync(tmpPath, plan.targetPath);
     stagedPath = null;
   } catch (err) {
+    const cleanupErrors = [];
     if (!closed && fd !== null) {
-      try { ops.closeSync(fd); } catch { /* ignore */ }
+      try { ops.closeSync(fd); } catch (cleanupErr) {
+        cleanupErrors.push(`close staging file: ${cleanupErr.message}`);
+      }
     }
     if (stagedPath) {
-      try { ops.rmSync(stagedPath, { force: true }); } catch { /* ignore */ }
+      try { ops.rmSync(stagedPath, { force: true }); } catch (cleanupErr) {
+        cleanupErrors.push(`remove ${stagedPath}: ${cleanupErr.message}`);
+      }
     }
     for (const dir of createdDirs.reverse()) {
-      try { ops.rmdirSync(dir); } catch { /* ignore */ }
+      try { ops.rmdirSync(dir); } catch (cleanupErr) {
+        cleanupErrors.push(`remove directory ${dir}: ${cleanupErr.message}`);
+      }
+    }
+    if (cleanupErrors.length) {
+      throw new Error(`${err.message}; cleanup failed: ${cleanupErrors.join("; ")}`, { cause: err });
     }
     throw err;
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -2141,7 +2141,7 @@ test("metrics CLI --output and -o write Markdown/JSON silently to nested paths, 
   }
 });
 
-test("metrics CLI --output rejects symlink traversal and symlink targets across platforms", async (t) => {
+test("metrics CLI --output validates paths, symlinks, and failure recovery across platforms", async (t) => {
   const root = makeTempDir("metrics-out-symlink");
   try {
     const workDir = join(root, "work");
@@ -2161,7 +2161,7 @@ test("metrics CLI --output rejects symlink traversal and symlink targets across 
     // 1. Deterministic lstatSync symlink-guard checks run on all platforms regardless of Windows symlink privileges
     await t.test("enforces symlink traversal and symlink target guards deterministically", () => {
       const symlinkStat = { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false };
-      const realLinkParent = join(workDir, "sim-link");
+      const realLinkParent = join(realpathSync(workDir), "sim-link");
       let writeAttempted = false;
       const errParent = [];
       assert.equal(
@@ -2183,7 +2183,7 @@ test("metrics CLI --output rejects symlink traversal and symlink targets across 
       assert.match(errParent.join("\n"), /symlink/i);
       assert.equal(writeAttempted, false);
 
-      const simTargetFile = join(workDir, "sim-target.md");
+      const simTargetFile = join(realpathSync(workDir), "sim-target.md");
       const errTarget = [];
       assert.equal(
         timing.runMetricsCli([...baseOpts, "-o", "sim-target.md"], {
@@ -2202,6 +2202,106 @@ test("metrics CLI --output rejects symlink traversal and symlink targets across 
       );
       assert.match(errTarget.join("\n"), /symlink/i);
       assert.equal(writeAttempted, false);
+    });
+
+    await t.test("metrics output preserves literal POSIX backslashes without overwriting a different path", { skip: process.platform === "win32" }, () => {
+      const root = makeTempDir("output-native-path");
+      try {
+        mkdirSync(join(root, "reports"));
+        const otherPath = join(root, "reports", "metrics.json");
+        writeFileSync(otherPath, "keep this file\n");
+        for (const name of ["reports\\metrics.json", "report\\"]) {
+          const errors = [];
+          assert.equal(timing.runMetricsCli(["--format", "json", "--output", name, "--ledger-dir", "", "--sessions-dir", ""], {
+            cwd: root,
+            stdout: () => assert.fail("file output must not write stdout"),
+            stderr: (s) => errors.push(s),
+          }), 0, errors.join("\n"));
+          assert.equal(JSON.parse(readFileSync(join(root, name), "utf8")).mergedPrCount, 0);
+          assert.equal(readFileSync(otherPath, "utf8"), "keep this file\n");
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await t.test("metrics output preserves existing content and mode after partial-write and close failures", () => {
+      const root = makeTempDir("output-partial-failure");
+      try {
+        const output = join(root, "report.json");
+        writeFileSync(output, "original report\n");
+        if (process.platform !== "win32") chmodSync(output, 0o600);
+        for (const failure of ["partial write", "close"]) {
+          let failedCloseFd;
+          const errors = [];
+          const fsOps = failure === "partial write" ? {
+            writeFileSync(fd) {
+              writeFileSync(fd, "partial report");
+              throw new Error("partial write failed");
+            },
+          } : {
+            closeSync(fd) {
+              if (failedCloseFd === undefined) {
+                failedCloseFd = fd;
+                throw new Error("close failed");
+              }
+              closeSync(fd);
+            },
+          };
+          try {
+            assert.equal(timing.runMetricsCli(["--format", "json", "-o", output, "--ledger-dir", "", "--sessions-dir", ""], {
+              cwd: root,
+              stdout: () => assert.fail("failed output must not write stdout"),
+              stderr: (s) => errors.push(s),
+              fsOps,
+            }), 1);
+            assert.match(errors.join("\n"), new RegExp(`${failure} failed`));
+            assert.equal(readFileSync(output, "utf8"), "original report\n");
+            if (process.platform !== "win32") assert.equal(statSync(output).mode & 0o777, 0o600);
+            assert.deepEqual(readdirSync(root), ["report.json"]);
+            if (failedCloseFd !== undefined) {
+              assert.throws(() => closeSync(failedCloseFd), { code: "EBADF" });
+              failedCloseFd = undefined;
+            }
+          } finally {
+            if (failedCloseFd !== undefined) {
+              try { closeSync(failedCloseFd); } catch (err) {
+                if (err.code !== "EBADF") throw err;
+              }
+            }
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await t.test("metrics output reports staging cleanup errors without changing the original file", () => {
+      const root = makeTempDir("output-cleanup-error");
+      try {
+        const output = join(root, "report.json");
+        writeFileSync(output, "original report\n");
+        const errors = [];
+        assert.equal(timing.runMetricsCli(["-o", output, "--ledger-dir", "", "--sessions-dir", ""], {
+          cwd: root,
+          stdout: () => assert.fail("failed output must not write stdout"),
+          stderr: (s) => errors.push(s),
+          fsOps: {
+            writeFileSync(fd) {
+              writeFileSync(fd, "partial report");
+              throw new Error("write failed");
+            },
+            rmSync() { throw new Error("cleanup denied"); },
+          },
+        }), 1);
+        assert.match(errors.join("\n"), /write failed/);
+        assert.match(errors.join("\n"), /cleanup denied/);
+        assert.match(errors.join("\n"), /dev-loop-tmp-/);
+        assert.equal(readFileSync(output, "utf8"), "original report\n");
+        assert.equal(readdirSync(root).filter((name) => name.includes(".dev-loop-tmp-")).length, 1);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     });
 
     // 2. Real OS directory symlinks / NTFS junctions
