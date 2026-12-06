@@ -144,6 +144,107 @@ test("init --host gemini leaves repository settings untouched and prints exact g
   });
 });
 
+test("init --host all configures every host and reports the shared files once", () => {
+  withTempDir("dev-loop-init-all-", (dir) => {
+    const res = captureCli(["init", "--host", "all", "--dir", dir]);
+    assert.equal(res.code, 0, res.stderr);
+
+    for (const path of [".github/copilot/settings.json", ".claude/settings.json"]) {
+      const settings = JSON.parse(readFileSync(join(dir, path), "utf8"));
+      assert.equal(settings.enabledPlugins["superpowers@superpowers-marketplace"], true);
+      assert.equal(settings.enabledPlugins["dev-loop@dev-loop"], true);
+    }
+    assert.match(res.stdout, /^copilot settings \(created\): /m);
+    assert.match(res.stdout, /^claude settings \(created\): /m);
+    assert.match(res.stdout, /gemini extensions enable dev-loop/);
+    assert.equal(res.stdout.match(/^flow index /gm)?.length, 1);
+    assert.equal(res.stdout.match(/^AGENTS\.md /gm)?.length, 1);
+    assert.equal(readFileSync(join(dir, "docs/flows/INDEX.md"), "utf8"), FLOW_INDEX_TEMPLATE);
+    assert.equal(readFileSync(join(dir, "AGENTS.md"), "utf8"), PROFILE_TEMPLATE);
+  });
+});
+
+test("init --host copilot,claude configures only the requested hosts", () => {
+  withTempDir("dev-loop-init-host-list-", (dir) => {
+    const claudePath = join(dir, ".claude/settings.json");
+    mkdirSync(dirname(claudePath));
+    writeFileSync(claudePath, '{"permissions":{"allow":["Read"]}}\n');
+
+    const res = captureCli(["init", "--host", "copilot,claude", "--dir", dir]);
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(existsSync(join(dir, ".github/copilot/settings.json")));
+    const claudeSettings = JSON.parse(readFileSync(claudePath, "utf8"));
+    assert.deepEqual(claudeSettings.permissions, { allow: ["Read"] });
+    assert.equal(claudeSettings.enabledPlugins["dev-loop@dev-loop"], true);
+    assert.match(res.stdout, /^claude settings \(merged\): /m);
+    assert.doesNotMatch(res.stdout, /gemini extensions/);
+  });
+});
+
+test("init trims and deduplicates hosts in first-seen order and writes each file once", () => {
+  withTempDir("dev-loop-init-duplicate-hosts-", (dir) => {
+    const destinations = [];
+    const res = initProject({
+      host: " claude, copilot ,claude, gemini,copilot ",
+      dir,
+      fsOps: {
+        renameSync(from, to) {
+          destinations.push(to);
+          renameSync(from, to);
+        },
+      },
+    });
+    assert.deepEqual(res.hosts, ["claude", "copilot", "gemini"]);
+    assert.deepEqual(res.settingsPaths, {
+      claude: join(res.dir, ".claude/settings.json"),
+      copilot: join(res.dir, ".github/copilot/settings.json"),
+      gemini: null,
+    });
+    assert.deepEqual(res.actions.settings, { claude: "created", copilot: "created", gemini: "none" });
+    assert.deepEqual(destinations, [
+      res.settingsPaths.claude,
+      res.settingsPaths.copilot,
+      join(res.dir, "docs/flows/INDEX.md"),
+      join(res.dir, "AGENTS.md"),
+    ]);
+  });
+});
+
+test("init rejects unknown and empty host tokens before writing any files", () => {
+  withTempDir("dev-loop-init-invalid-hosts-", (dir) => {
+    for (const [value, token] of [["copilot,cursor", "cursor"], ["copilot, ", ""], ["all,claude", "all"]]) {
+      const res = captureCli(["init", "--host", value, "--dir", dir]);
+      assert.equal(res.code, 1);
+      assert.ok(res.stderr.includes(`--host ${JSON.stringify(token)}`), res.stderr);
+      assert.match(res.stderr, /copilot, claude, gemini/);
+      assert.deepEqual(readdirSync(dir), []);
+    }
+  });
+});
+
+test("init rolls back earlier host settings when a later host write fails", () => {
+  withTempDir("dev-loop-init-host-rollback-", (dir) => {
+    const settingsPath = join(dir, ".github/copilot/settings.json");
+    const existingSettings = '{"custom":true}\n';
+    mkdirSync(dirname(settingsPath), { recursive: true });
+    writeFileSync(settingsPath, existingSettings);
+
+    assert.throws(() => initProject({
+      host: "copilot,claude",
+      dir,
+      fsOps: {
+        renameSync(from, to) {
+          if (to.endsWith(join(".claude", "settings.json"))) throw new Error("Claude settings rename failed");
+          renameSync(from, to);
+        },
+      },
+    }), /Claude settings rename failed/);
+    assert.equal(readFileSync(settingsPath, "utf8"), existingSettings);
+    assert.deepEqual(readdirSync(dirname(settingsPath)), ["settings.json"]);
+    assert.deepEqual(readdirSync(dir), [".github"]);
+  });
+});
+
 test("refuses to overwrite existing ## Dev-loop profile without --force and performs zero disk writes", () => {
   withTempDir("dev-loop-init-existing-profile-", (dir) => {
     const existingAgents = "# Repo\n\n## Dev-loop profile\nCustom rule.\n";
@@ -691,16 +792,23 @@ test("symlinked .bin shims and real npx --yes file:<checkout> execute init and m
     mkdirSync(npxCache);
     mkdirSync(npxTarget);
     const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
-    const pkgSpec = `file:${REPO_ROOT}`;
+    const npxArgs = ["--yes", "--package", `file:${REPO_ROOT}`, "dev-loop"];
+    const npxOptions = {
+      cwd: npxTarget,
+      encoding: "utf8",
+      env: sanitizedEnv({
+        npm_config_cache: npxCache,
+        NPM_CONFIG_CACHE: npxCache,
+        npm_config_userconfig: join(dir, "user.npmrc"),
+        npm_config_globalconfig: join(dir, "global.npmrc"),
+      }),
+    };
 
+    assert.equal(existsSync(join(npxTarget, "node_modules")), false, "npx must install the package into an empty target");
     const npxInit = spawnSync(
       npxCmd,
-      ["--yes", pkgSpec, "init", "--host", "copilot", "--dir", npxTarget],
-      {
-        cwd: npxTarget,
-        encoding: "utf8",
-        env: sanitizedEnv({ npm_config_cache: npxCache, NPM_CONFIG_CACHE: npxCache }),
-      },
+      [...npxArgs, "init", "--host", "copilot", "--dir", npxTarget],
+      npxOptions,
     );
     assert.equal(npxInit.status, 0, npxInit.stderr);
     assert.equal(existsSync(join(npxTarget, ".github/copilot/settings.json")), true);
@@ -710,8 +818,7 @@ test("symlinked .bin shims and real npx --yes file:<checkout> execute init and m
     const npxMetrics = spawnSync(
       npxCmd,
       [
-        "--yes",
-        pkgSpec,
+        ...npxArgs,
         "metrics",
         "--repo",
         "org/app",
@@ -724,11 +831,7 @@ test("symlinked .bin shims and real npx --yes file:<checkout> execute init and m
         "--format",
         "json",
       ],
-      {
-        cwd: npxTarget,
-        encoding: "utf8",
-        env: sanitizedEnv({ npm_config_cache: npxCache, NPM_CONFIG_CACHE: npxCache }),
-      },
+      npxOptions,
     );
     assert.equal(npxMetrics.status, 0, npxMetrics.stderr);
     assert.equal(JSON.parse(npxMetrics.stdout).mergedPrCount, 0);

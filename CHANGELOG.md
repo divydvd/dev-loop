@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.33 (2026-12-06)
+- **Support multiple hosts in `dev-loop init`.**
+  - **What:** Accept `--host all` or a comma-separated list. Trim and deduplicate host names. Write selected host settings and shared files in one transaction. Restore real `npx --yes --package file:<checkout> dev-loop` integration coverage. Merge main and bump all six manifests to reserved version `0.5.33`.
+  - **Why:** Separate init runs encountered the existing Dev-loop profile after the first run (#62). The replaced integration test used manual shims and could not prove package installation. Its empty-target assertion failed before the correction and passed with real npx installation.
+  - **Check:** Run `node scripts/check.mjs`, `node --test scripts/*.test.mjs`, and `node --test tools/work-ledger/*.test.mjs`. Check host selection, invalid input, compatibility, rollback, and real npx execution of init and metrics.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.

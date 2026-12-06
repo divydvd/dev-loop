@@ -1,6 +1,6 @@
 {
   "name": "dev-loop",
-  "version": "0.5.30",
+  "version": "0.5.33",
   "description": "One-prompt software engineering workflow plugin and setup CLI for GitHub Copilot, Claude Code, and Gemini CLI.",
   "private": false,
   "license": "MIT",

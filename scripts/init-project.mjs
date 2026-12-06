@@ -14,9 +14,24 @@ const GEMINI_COMMANDS = [
   "gemini extensions install https://github.com/obra/superpowers", "gemini extensions install https://github.com/divydvd/dev-loop",
   "gemini extensions enable superpowers", "gemini extensions enable dev-loop",
 ];
-const USAGE = "Usage: dev-loop init --host <copilot|claude|gemini> [--dir <path>] [--force] [-h|--help]";
+const USAGE = "Usage: dev-loop init --host <copilot|claude|gemini|all|host,host,...> [--dir <path>] [--force] [-h|--help]";
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const defaultFsOps = { openSync, writeFileSync, fchmodSync, closeSync, linkSync, renameSync, rmSync, nonce: () => randomBytes(8).toString("hex") };
+
+function resolveHosts(value) {
+  const selection = typeof value === "string" ? value.trim() : "";
+  if (selection === "all") return [...VALID_HOSTS];
+
+  const hosts = new Set();
+  for (const token of selection.split(",")) {
+    const host = token.trim();
+    if (!VALID_HOSTS.has(host)) {
+      throw new Error(`Invalid or missing --host ${JSON.stringify(host)}. Expected ${[...VALID_HOSTS].join(", ")} or "all" on its own.`);
+    }
+    hosts.add(host);
+  }
+  return [...hosts];
+}
 
 function assertSafeTargetSegments(realRoot, segments) {
   let current = realRoot;
@@ -190,22 +205,42 @@ function commitPlannedWrites(writes, fsOps = {}) {
 }
 
 export function initProject({ host, dir = process.cwd(), force = false, fsOps } = {}) {
-  if (!VALID_HOSTS.has(host)) throw new Error(`Invalid or missing --host "${host ?? ""}". Expected copilot, claude, or gemini.`);
+  const hosts = resolveHosts(host);
   const resolvedDir = resolve(dir), dirStat = statSync(resolvedDir, { throwIfNoEntry: false });
   if (!dirStat?.isDirectory()) throw new Error(`Target directory does not exist or is not a directory: ${resolvedDir}`);
-  const realRoot = realpathSync(resolvedDir), settingsPlan = planSettingsContent(realRoot, host);
+  const realRoot = realpathSync(resolvedDir);
+  const settingsPlans = hosts.map((selectedHost) => [selectedHost, planSettingsContent(realRoot, selectedHost)]);
   const flowIndexPath = assertSafeTargetSegments(realRoot, ["docs", "flows", "INDEX.md"]), agentsPath = assertSafeTargetSegments(realRoot, ["AGENTS.md"]);
   const flowTemplate = `${readFileSync(FLOW_INDEX_ASSET, "utf8").replace(/\r\n/g, "\n").trimEnd()}\n`;
   const agentsPlan = planAgentsContent(agentsPath, readFileSync(PROJECT_PROFILE_ASSET, "utf8"), Boolean(force)), flowExists = existsSync(flowIndexPath);
   commitPlannedWrites([
-    ...(settingsPlan ? [{ path: settingsPlan.path, content: settingsPlan.content }] : []),
+    ...settingsPlans.map(([, plan]) => plan).filter(Boolean),
     ...(!flowExists || force ? [{ path: flowIndexPath, content: flowTemplate }] : []),
     { path: agentsPath, content: agentsPlan.content },
   ], fsOps);
+
+  const result = {
+    dir: realRoot, flowIndexPath, agentsPath, agentsBytes: agentsPlan.bytes,
+    actions: { flowIndex: !flowExists ? "created" : force ? "overwritten" : "preserved", agents: agentsPlan.action },
+    instructions: hosts.includes("gemini") ? [...GEMINI_COMMANDS] : [],
+  };
+  if (hosts.length === 1) {
+    const [[selectedHost, plan]] = settingsPlans;
+    return {
+      ...result,
+      host: selectedHost,
+      settingsPath: plan?.path ?? null,
+      actions: { ...result.actions, settings: plan?.action ?? "none" },
+    };
+  }
   return {
-    host, dir: realRoot, settingsPath: settingsPlan ? settingsPlan.path : null, flowIndexPath, agentsPath, agentsBytes: agentsPlan.bytes,
-    actions: { settings: settingsPlan ? settingsPlan.action : "none", flowIndex: !flowExists ? "created" : force ? "overwritten" : "preserved", agents: agentsPlan.action },
-    instructions: host === "gemini" ? [...GEMINI_COMMANDS] : [],
+    ...result,
+    hosts,
+    settingsPaths: Object.fromEntries(settingsPlans.map(([selectedHost, plan]) => [selectedHost, plan?.path ?? null])),
+    actions: {
+      ...result.actions,
+      settings: Object.fromEntries(settingsPlans.map(([selectedHost, plan]) => [selectedHost, plan?.action ?? "none"])),
+    },
   };
 }
 
@@ -224,7 +259,11 @@ export function runInitCli(argv, { cwd = process.cwd(), stdout = (s) => console.
     const parsed = parseInitArgs(argv, cwd);
     if (parsed.help) return (stdout(USAGE), 0);
     const res = initProject(parsed);
-    if (res.settingsPath) stdout(`settings (${res.actions.settings}): ${res.settingsPath}`);
+    if (res.settingsPaths) {
+      for (const [host, path] of Object.entries(res.settingsPaths)) {
+        if (path) stdout(`${host} settings (${res.actions.settings[host]}): ${path}`);
+      }
+    } else if (res.settingsPath) stdout(`settings (${res.actions.settings}): ${res.settingsPath}`);
     stdout(`flow index (${res.actions.flowIndex}): ${res.flowIndexPath}`);
     stdout(`AGENTS.md (${res.actions.agents}, ${res.agentsBytes} B): ${res.agentsPath}`);
     if (res.instructions.length > 0) {
