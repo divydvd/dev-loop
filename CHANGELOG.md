@@ -17,6 +17,8 @@ Each entry says what changed, why (the evidence), and how the next weekly review
     The five automatic findings at `b6fb2e7` exposed pending creation calls, missing AIU totals, mixed-model cap errors, incorrect capped medians, and incomplete PR history.
     Focused regressions T14-T18 failed before the corrections and passed afterward.
     Unknown billing turns and incomplete history now remain unavailable instead of producing exact-looking estimates.
+    The next automatic review found missing agent breakdowns, filtered cross-repo history, missing ancestors, partial Actions labels, and invalid session paths.
+    T19-T23 failed before correction and passed afterward. Unknown agent metrics and missing chains remain unavailable.
   - **Check:** Run `node scripts/check.mjs`, `node --test scripts/cost-dashboard.test.mjs`, all CI suites, and a read-only `/tmp` smoke report on `~/.copilot/session-state`.
     In the next weekly review, compare attributed chain medians and unattributed session buckets before enabling Milestone 2 Budget Mode.
 

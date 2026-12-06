@@ -293,6 +293,19 @@ git commit -m "docs: register cost-dashboard suite in CI and update 0.5.24 relea
   Tool recovery: the initial recording stopped because Playwright's FFmpeg binary was missing.
   Installing that prerequisite in a temporary cache restored recording; no installed plugin or guard changed.
   Remaining gate: publish the final head and inspect its GitHub checks and automatic review.
+- Round 1 head `7ec70d1`: GitHub CI passed. Automatic review confirmed the original five fixes and found five new faults.
+  Round 2 required cases: T19 missing agent breakdown and observed zero; T20 supplied cross-repo history before scope filtering;
+  T21 missing parent and missing ancestor above a resolved parent; T22 partial Actions warning in HTML and Markdown;
+  T23 nonexistent explicit session directory rejects the CLI request.
+  These cases are unrun before implementation. All remain within M1 data-honesty requirements.
+  Round 2 is the final fix round. Read its resulting review, but do not start a third fix round.
+- Round 2 RED: T19-T23 all failed against `7ec70d1` for the reported faults.
+  GREEN: all 22 dashboard tests passed; `node scripts/check.mjs` reported no faults.
+  Agent fields propagate null when coverage is missing. Supplied history remains available before row and total filtering.
+  Missing parent links retain direct costs but exclude incomplete chains from medians. Actions subtotals disclose partial data.
+  An invalid explicit session directory rejects the CLI request.
+  The dashboard is 403 source lines, plus one CI step and release metadata, within the core rule's approximate 400-line concern limit.
+  Required remaining work: focused review, final-head suite, fresh visible-flow recording, and one final publication/review.
 - Plan created and self-reviewed on 2026-11-26 against `docs/superpowers/specs/2026-11-26-cost-dashboard-m1-design.md` at base `d5335e2293019ae0d36d1d644b83f94c17a65185`.
 - Execution method: Native inline (`executing-plans`) per `dev-loop` Core Rule 7 (`4` tasks, `0` risky areas).
 - Task 1 (`4c4469c`): Implemented `parseCostSession` and `attributeCostChains` with `T1`–`T5` RED -> GREEN.

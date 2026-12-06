@@ -138,6 +138,97 @@ test("T18: CLI fetches pre-window history before classifying shared sessions", (
   assert.equal(truncated.totals.scopedTotalPru, 25);
 });
 
+test("T19: absent agent breakdowns remain unavailable rather than zero", (t) => {
+  const dir = makeTempSessionsDir(t), fields = { repository: "org/agents", created_at: "2026-11-20T00:00:00Z" };
+  const report = () => buildCostDashboardReport({ sessionsDir: dir, repos: ["org/agents"] });
+  writeSession(dir, "agent-session", fields, [{ type: "assistant.usage", data: { cost: 1 } }]);
+  for (const key of ["main", "review", "otherSubagents"]) {
+    assert.equal(report().agentBreakdown[key].pruCost, null);
+    assert.equal(report().agentBreakdown[key].nanoAiu, null);
+  }
+  writeSession(dir, "agent-session", fields, [{ type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 2 } } }]);
+  assert.equal(report().agentBreakdown.main.requests, null);
+  const unavailableHtml = renderCostDashboardHtml(report());
+  assert.match(unavailableHtml, /main<\/strong> \(n\/a reqs · n\/a · n\/a\)/);
+  writeSession(dir, "agent-session", fields, [{ type: "session.shutdown", data: { accountingSnapshot: {
+    totalPremiumRequestCost: 0, agentMetrics: { main: { totalNanoAiu: 0, requests: { count: 0, cost: 0 } } },
+  } } }]);
+  assert.equal(report().agentBreakdown.main.pruCost, 0);
+  assert.equal(report().agentBreakdown.main.nanoAiu, 0);
+  writeSession(dir, "unknown-extra", fields, [{ type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 3 } } }]);
+  assert.equal(report().agentBreakdown.main.pruCost, null, "Mixed coverage must not imply a complete agent breakdown");
+});
+
+test("T20: supplied out-of-scope PR history prevents false exclusive parent chains", (t) => {
+  const dir = makeTempSessionsDir(t), parent = "20202020-1111-1111-1111-111111111111", child = "20202020-2222-2222-2222-222222222222";
+  writeSession(dir, parent, { repository: "org/a", created_at: "2026-11-20T00:00:00Z" }, [
+    { type: "assistant.message", data: { content: "https://github.com/org/a/pull/1" } },
+    { type: "tool.execution_start", data: { toolCallId: "child", toolName: "create_session" } },
+    { type: "tool.execution_complete", data: { toolCallId: "child", success: true, result: `id: ${child}` } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 20 } } },
+  ]);
+  writeSession(dir, child, { repository: "org/b", created_at: "2026-11-20T01:00:00Z" }, [
+    { type: "user.message", data: { source: `agent-${parent}`, content: "Build the approved child" } },
+    { type: "assistant.message", data: { content: "https://github.com/org/b/pull/2" } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 5 } } },
+  ]);
+  const r = buildCostDashboardReport({ sessionsDir: dir, repos: ["org/b"], prsByRepo: {
+    "org/a": [{ number: 1, mergedAt: "2026-11-21T00:00:00Z" }],
+    "org/b": [{ number: 2, mergedAt: "2026-11-21T00:00:00Z" }],
+  } });
+  assert.equal(r.prRows.length, 1);
+  assert.equal(r.prRows[0].chainPruCost, 5);
+  assert.equal(r.prRows[0].ideationAttribution, "shared_parent_unallocated");
+  assert.equal(r.totals.scopedTotalPru, 5);
+});
+
+test("T21: missing parent sessions keep direct cost but exclude incomplete chain medians", (t) => {
+  const dir = makeTempSessionsDir(t), missing = "21212121-1111-1111-1111-111111111111", parent = "21212121-2222-2222-2222-222222222222";
+  const child = "21212121-3333-3333-3333-333333333333", fields = { repository: "org/missing", created_at: "2026-11-20T00:00:00Z" };
+  const writeChild = (parentId) => writeSession(dir, child, fields, [
+    { type: "user.message", data: { source: `agent-${parentId}`, content: "Build the child" } },
+    { type: "assistant.message", data: { content: "https://github.com/org/missing/pull/1" } },
+    { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 5, totalUserRequests: 1, totalNanoAiu: 5e9, modelMetrics: { model: { requests: { count: 1, cost: 5 } } } } } },
+  ]);
+  const report = () => buildCostDashboardReport({ sessionsDir: dir, prsByRepo: { "org/missing": [{ number: 1, mergedAt: "2026-11-21T00:00:00Z" }] } });
+  writeChild(missing);
+  for (const level of ["direct parent", "ancestor"]) {
+    if (level === "ancestor") {
+      writeChild(parent);
+      writeSession(dir, parent, fields, [
+        { type: "user.message", data: { source: `agent-${missing}`, content: "Plan the feature" } },
+        { type: "tool.execution_start", data: { toolCallId: "child", toolName: "create_session" } },
+        { type: "tool.execution_complete", data: { toolCallId: "child", success: true, result: `id: ${child}` } },
+        { type: "session.shutdown", data: { accountingSnapshot: { totalPremiumRequestCost: 20 } } },
+      ]);
+    }
+    const r = report(), row = r.prRows[0];
+    assert.equal(row.directPruCost, 5, level);
+    assert.equal(row.chainPruCost, null, level);
+    assert.equal(row.chainOneXCapPru, null, level);
+    assert.equal(row.chainNanoAiu, null, level);
+    assert.equal(row.chainPruStatus, "partial_parent_session_unavailable", level);
+    assert.equal(r.simulatorBaseline.medianFeatureChainPru, null, level);
+  }
+});
+
+test("T22: partial Actions spend is visibly labeled in both renderers", (t) => {
+  const r = buildCostDashboardReport({ repos: ["org/ok", "org/unavailable"], includeActions: true, execFn: (_bin, args) => {
+    if (args[1].includes("org/unavailable")) throw new Error("Fixture: timing unavailable");
+    return args[1].includes("/timing") ? JSON.stringify({ billable: { UBUNTU: { total_ms: 60_000 } } }) : JSON.stringify({ workflow_runs: [{ id: 1 }] });
+  } });
+  assert.equal(r.actionsCost.status, "partial");
+  assert.equal(r.actionsCost.ubuntuMinutes, 1);
+  assert.match(formatCostMarkdown(r), /1\.0 min \(\$0\.01, partial/);
+  assert.match(renderCostDashboardHtml(r), /1\.0m \(\$0\.01, partial/);
+});
+
+test("T23: an explicit missing sessions directory rejects the report request", (t) => {
+  const dir = makeTempSessionsDir(t), fixture = join(dir, "prs.json");
+  writeFileSync(fixture, "{}");
+  assert.throws(() => runCli(["--prs-file", fixture, "--sessions-dir", join(dir, "typo"), "--format", "json"]), /sessions-dir.*directory/i);
+});
+
 test("T1: parseCostSession keeps latest valid accountingSnapshot and preserves null PRU when snapshot is absent", (t) => {
   const dir = makeTempSessionsDir(t);
   const s1 = writeSession(

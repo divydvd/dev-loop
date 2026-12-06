@@ -19,6 +19,7 @@ const uniqRepos = (list) => { const s = new Set(); return (list || []).map((r) =
 const fmtUsd = (n) => (Number.isFinite(n) ? `$${n.toFixed(2)}` : "n/a"), fmtPru = (n) => (Number.isFinite(n) ? `${n.toFixed(1)} PRU` : "n/a"), fmtAiu = (n) => (Number.isFinite(n) ? `${(n / 1e9).toFixed(2)} AIU` : "n/a");
 const median = (vals) => { const n = vals.filter((v) => Number.isFinite(v)).sort((a, b) => a - b); if (!n.length) return null; const m = Math.floor(n.length / 2); return n.length % 2 ? n[m] : (n[m - 1] + n[m]) / 2; };
 const mean = (vals) => { const n = vals.filter((v) => Number.isFinite(v)); return n.length ? n.reduce((a, b) => a + b, 0) / n.length : null; };
+const sumObserved = (vals) => vals.length && vals.every(Number.isFinite) ? vals.reduce((a, b) => a + b, 0) : null;
 
 function oneXCapPru(s) {
   if (s.pruCost === 0) return 0;
@@ -78,13 +79,13 @@ export function parseCostSession(sessionId, wsPath, eventsPath, { pruUsd = 0.04,
     const userTurns = userRequests !== null && userRequests > 0 ? (mEntries.length === 1 ? userRequests : sumApiReqs === userRequests ? requests : null) : null;
     models[modelName] = { requests, userTurns, pruCost: mCost, nanoAiu, multiplier: userTurns ? mCost / userTurns : null, usage: { inputTokens: Number(u.inputTokens || 0), outputTokens: Number(u.outputTokens || 0), cacheReadTokens: Number(u.cacheReadTokens || 0), cacheWriteTokens: Number(u.cacheWriteTokens || 0) } };
   }
-  const agentBuckets = { main: { requests: 0, pruCost: 0, nanoAiu: 0 }, review: { requests: 0, pruCost: 0, nanoAiu: 0 }, otherSubagents: { requests: 0, pruCost: 0, nanoAiu: 0 } };
+  const agZero = Object.keys(latestSnap?.agentMetrics || {}).length ? 0 : null;
+  const agentBuckets = Object.fromEntries(["main", "review", "otherSubagents"].map((k) => [k, { requests: agZero, pruCost: agZero, nanoAiu: agZero }]));
   for (const [key, ag] of Object.entries(latestSnap?.agentMetrics || {})) {
     const bucket = key === "main" || /^main$/i.test(String(ag?.agentName || "")) ? "main" : REVIEW_AGENT_RE.test(`${ag?.agentName || ""} ${ag?.agentDisplayName || ""}`) ? "review" : "otherSubagents";
     const mList = Object.values(ag?.modelMetrics || {});
-    agentBuckets[bucket].requests += mList.length ? mList.reduce((a, x) => a + Number(x?.requests?.count || 0), 0) : Number(ag?.requests?.count || 0);
-    agentBuckets[bucket].pruCost += mList.length ? mList.reduce((a, x) => a + Number(x?.requests?.cost || 0), 0) : Number(ag?.requests?.cost || 0);
-    agentBuckets[bucket].nanoAiu += Number(ag?.totalNanoAiu ?? ag?.requests?.nanoAiu ?? 0);
+    const observed = { requests: mList.length ? sumObserved(mList.map((x) => finiteOrNull(x?.requests?.count))) : finiteOrNull(ag?.requests?.count), pruCost: mList.length ? sumObserved(mList.map((x) => finiteOrNull(x?.requests?.cost))) : finiteOrNull(ag?.requests?.cost), nanoAiu: finiteOrNull(ag?.totalNanoAiu ?? ag?.requests?.nanoAiu) ?? sumObserved(mList.map((x) => finiteOrNull(x?.totalNanoAiu ?? x?.requests?.nanoAiu))) };
+    for (const f of ["requests", "pruCost", "nanoAiu"]) agentBuckets[bucket][f] = sumObserved([agentBuckets[bucket][f], observed[f]]);
   }
   const td = latestSnap?.tokenDetails, idStr = String(ws.id || sessionId), idKey = idStr.toLowerCase();
   if (prHitsOut && prHits.size) prHitsOut.set(idKey, prHits);
@@ -110,7 +111,7 @@ export function attributeCostChains({ prsByRepo = {}, repos = [], sessionsDir = 
   const canonRepo = new Map(); for (const r of [...(repos || []), ...Object.keys(prsByRepo || {})]) if (r && !canonRepo.has(r.toLowerCase())) canonRepo.set(r.toLowerCase(), r);
   const allPrEntries = [], seenPrKeys = new Set(), needlesByRepo = new Map();
   for (const [repo, prs] of Object.entries(prsByRepo || {})) {
-    const rLow = repo.toLowerCase(), cRepo = canonRepo.get(rLow) || repo, historyTruncated = Object.entries(prsByRepo).some(([r, ps]) => r.toLowerCase() === rLow && ps?.truncated); if (repoFilter.size > 0 && !repoFilter.has(rLow)) continue;
+    const rLow = repo.toLowerCase(), cRepo = canonRepo.get(rLow) || repo, historyTruncated = Object.entries(prsByRepo).some(([r, ps]) => r.toLowerCase() === rLow && ps?.truncated);
     for (const pr of prs || []) {
       const lowKey = `${rLow}#${pr.number}`; if (seenPrKeys.has(lowKey)) continue; seenPrKeys.add(lowKey);
       const mMs = Date.parse(pr.mergedAt || pr.createdAt || ""), inWin = (!Number.isFinite(fromMs) || !Number.isFinite(mMs) || mMs >= fromMs) && (!Number.isFinite(toMs) || !Number.isFinite(mMs) || mMs < toMs);
@@ -128,8 +129,8 @@ export function attributeCostChains({ prsByRepo = {}, repos = [], sessionsDir = 
       catch (err) { if (err?.code !== "ENOENT") throw err; }
     }
   } catch (err) { if (err?.code !== "ENOENT") throw err; }
-  for (const s of sessionsById.values()) if (s.kickoffParentId && s.kickoffParentId !== s.idKey && sessionsById.has(s.kickoffParentId)) {
-    s.parentId = s.kickoffParentId; sessionsById.get(s.kickoffParentId).resolvedChildIds.add(s.idKey);
+  for (const s of sessionsById.values()) if (s.kickoffParentId && s.kickoffParentId !== s.idKey) {
+    s.parentId = s.kickoffParentId; sessionsById.get(s.kickoffParentId)?.resolvedChildIds.add(s.idKey);
   }
   for (const p of sessionsById.values()) {
     for (const tid of p.spawnedTargetIds) if (tid !== p.idKey && sessionsById.has(tid)) {
@@ -157,16 +158,17 @@ export function attributeCostChains({ prsByRepo = {}, repos = [], sessionsDir = 
   const prRows = [], unmatchedPrKeys = [], countedSessionIds = new Set();
   for (const item of allPrEntries) {
     const s = chosenByPrKey.get(item.prKey), ancestors = [];
+    let missingParent = Boolean(s?.parentId && !sessionsById.has(s.parentId));
     let hadSharedParent = Boolean(s && cycleNodeIds.has(s.idKey));
     if (s && s.directPrKeys.length === 1 && !s.historyTruncated && !cycleNodeIds.has(s.idKey)) {
       const visited = new Set([s.idKey]); let curr = s.parentId ? sessionsById.get(s.parentId) : null;
       while (curr && !visited.has(curr.idKey)) {
         visited.add(curr.idKey);
         if (cycleNodeIds.has(curr.idKey) || curr.spawnedChildCount !== 1 || curr.directPrKeys.length > 0) { hadSharedParent = true; break; }
-        ancestors.push(curr); curr.consumedByPrKey = item.prKey; curr = curr.parentId ? sessionsById.get(curr.parentId) : null;
+        ancestors.push(curr); curr.consumedByPrKey = item.prKey; if (curr.parentId && !sessionsById.has(curr.parentId)) missingParent = true; curr = curr.parentId ? sessionsById.get(curr.parentId) : null;
       }
     }
-    if (!item.inWin) continue;
+    if (!item.inWin || !inRepoScope(item.repo)) continue;
     const coDir = coMap.get(item.repo.toLowerCase()) || null;
     const route = classifyRoute(item.pr, { checkoutDir: coDir }), prodLines = productionLinesChanged(item.pr);
     if (!s) { unmatchedPrKeys.push(item.prKey); prRows.push(makePrRow(item, route, prodLines, { attribution: "unmatched_non_copilot_or_missing_session", chainPruStatus: "unmatched" })); continue; }
@@ -174,16 +176,16 @@ export function attributeCostChains({ prsByRepo = {}, repos = [], sessionsDir = 
     const chainNodes = [s, ...ancestors];
     const capCosts = chainNodes.map(oneXCapPru);
     for (const n of chainNodes) countedSessionIds.add(n.idKey);
-    const allPru = chainNodes.every((n) => n.pruCost !== null), chainPruCost = allPru ? chainNodes.reduce((a, n) => a + n.pruCost, 0) : null;
+    const allPru = !missingParent && chainNodes.every((n) => n.pruCost !== null), chainPruCost = allPru ? chainNodes.reduce((a, n) => a + n.pruCost, 0) : null;
     prRows.push(makePrRow(item, route, prodLines, {
-      attribution: "unique", ideationAttribution: ancestors.length > 0 ? "exclusive_parent" : hadSharedParent ? "shared_parent_unallocated" : "none",
+      attribution: "unique", ideationAttribution: missingParent ? "unresolved_parent" : ancestors.length > 0 ? "exclusive_parent" : hadSharedParent ? "shared_parent_unallocated" : "none",
       sessionId: s.sessionId, exclusiveAncestorIds: ancestors.map((a) => a.sessionId), directPruCost: s.pruCost, directUsdCost: s.usdCost,
       chainPruCost, chainUsdCost: chainPruCost !== null ? chainPruCost * pruUsd : null,
-      chainOneXCapPru: capCosts.every(Number.isFinite) ? capCosts.reduce((a, n) => a + n, 0) : null,
-      chainPruStatus: allPru ? "exact" : s.pruCost !== null && ancestors.some((a) => a.pruCost === null) ? "partial_parent_snapshot_unavailable" : "snapshot_unavailable",
-      chainNanoAiu: chainNodes.every((n) => n.totalNanoAiu !== null) ? chainNodes.reduce((a, n) => a + n.totalNanoAiu, 0) : null,
-      chainUserRequests: chainNodes.every((n) => n.userRequests !== null) ? chainNodes.reduce((a, n) => a + n.userRequests, 0) : null,
-      chainActiveSec: chainNodes.every((n) => Number.isFinite(n.activeSec)) ? chainNodes.reduce((a, n) => a + n.activeSec, 0) : null,
+      chainOneXCapPru: !missingParent && capCosts.every(Number.isFinite) ? capCosts.reduce((a, n) => a + n, 0) : null,
+      chainPruStatus: missingParent ? "partial_parent_session_unavailable" : allPru ? "exact" : s.pruCost !== null && ancestors.some((a) => a.pruCost === null) ? "partial_parent_snapshot_unavailable" : "snapshot_unavailable",
+      chainNanoAiu: !missingParent && chainNodes.every((n) => n.totalNanoAiu !== null) ? chainNodes.reduce((a, n) => a + n.totalNanoAiu, 0) : null,
+      chainUserRequests: !missingParent && chainNodes.every((n) => n.userRequests !== null) ? chainNodes.reduce((a, n) => a + n.userRequests, 0) : null,
+      chainActiveSec: !missingParent && chainNodes.every((n) => Number.isFinite(n.activeSec)) ? chainNodes.reduce((a, n) => a + n.activeSec, 0) : null,
     }));
   }
   const inWinPrKeySet = new Set(prRows.map((r) => r.prKey)), sharedPrSessions = [], sharedCoordinators = [], unmergedSessions = [], unscopedChats = [], coordIds = new Set();
@@ -270,11 +272,11 @@ export function buildCostDashboardReport({ prsByRepo = {}, repos = [], sessionsD
       if (m.userTurns) { cur.observedTurns += m.userTurns; cur.observedTurnPru += m.pruCost; }
       modelMap.set(mName, cur);
     }
-    for (const k of ["main", "review", "otherSubagents"]) { agentTotals[k].requests += s.agentBuckets[k].requests; agentTotals[k].pruCost += s.agentBuckets[k].pruCost; agentTotals[k].nanoAiu += s.agentBuckets[k].nanoAiu; }
+    for (const k of ["main", "review", "otherSubagents"]) for (const f of ["requests", "pruCost", "nanoAiu"]) agentTotals[k][f] = sumObserved([agentTotals[k][f], s.agentBuckets[k][f]]);
   }
   const modelBreakdown = [...modelMap.values()].map(({ observedTurns, observedTurnPru, ...m }) => ({ ...m, multiplier: observedTurns > 0 ? observedTurnPru / observedTurns : null, usdCost: m.pruCost * pruUsd })).sort((a, b) => b.pruCost - a.pruCost || b.requests - a.requests);
-  const totalAgentPru = agentTotals.main.pruCost + agentTotals.review.pruCost + agentTotals.otherSubagents.pruCost, totalAgentNano = agentTotals.main.nanoAiu + agentTotals.review.nanoAiu + agentTotals.otherSubagents.nanoAiu;
-  const agentBreakdown = Object.fromEntries(Object.entries(agentTotals).map(([k, v]) => [k, { ...v, usdCost: v.pruCost * pruUsd, share: totalAgentNano > 0 ? v.nanoAiu / totalAgentNano : totalAgentPru > 0 ? v.pruCost / totalAgentPru : null }]));
+  const totalAgentPru = sumObserved(Object.values(agentTotals).map((b) => b.pruCost)), totalAgentNano = sumObserved(Object.values(agentTotals).map((b) => b.nanoAiu));
+  const agentBreakdown = Object.fromEntries(Object.entries(agentTotals).map(([k, v]) => [k, { ...v, usdCost: v.pruCost !== null ? v.pruCost * pruUsd : null, share: totalAgentNano > 0 ? v.nanoAiu / totalAgentNano : totalAgentPru > 0 ? v.pruCost / totalAgentPru : null }]));
   const uniqueChains = attr.prRows.filter((r) => r.attribution === "unique" && r.chainPruCost !== null), prsTruncatedRepos = targetRepos.filter((tr) => Object.entries(prsByRepo || {}).some(([k, v]) => k.toLowerCase() === tr.toLowerCase() && Boolean(v?.truncated)));
   let actionsCost = { status: "disabled", runsCounted: 0, truncated: false, ubuntuMinutes: null, usdCost: null, perRepo: {} };
   if (includeActions) {
@@ -296,7 +298,7 @@ export function buildCostDashboardReport({ prsByRepo = {}, repos = [], sessionsD
 export function formatCostMarkdown(r) {
   const routeLines = ["trivial", "small", "multi-task"].map((k) => { const b = r.routeBuckets[k]; return `| ${k} | ${b.count} | ${b.uniqueCount} | ${b.medianProdLines ?? "n/a"} | ${fmtPru(b.medianDirectPru)} | ${fmtPru(b.medianChainPru)} | ${fmtUsd(b.medianChainUsd)} | ${fmtAiu(b.medianChainNanoAiu)} |`; });
   const prLines = r.prRows.map((p) => `| ${p.prKey} | ${p.route} | ${p.attribution} (${p.ideationAttribution}) | ${fmtPru(p.directPruCost)} | ${fmtPru(p.chainPruCost)} | ${fmtUsd(p.chainUsdCost)} |`);
-  const actLine = r.actionsCost.status === "disabled" ? "disabled" : r.actionsCost.ubuntuMinutes !== null ? `${r.actionsCost.ubuntuMinutes.toFixed(1)} min (${fmtUsd(r.actionsCost.usdCost)}${r.actionsCost.truncated ? ", truncated" : ""})` : r.actionsCost.status;
+  const actLine = r.actionsCost.status === "disabled" ? "disabled" : r.actionsCost.ubuntuMinutes !== null ? `${r.actionsCost.ubuntuMinutes.toFixed(1)} min (${fmtUsd(r.actionsCost.usdCost)}${r.actionsCost.status === "partial" ? ", partial" : ""}${r.actionsCost.truncated ? ", truncated" : ""})` : r.actionsCost.status;
   const savMd = r.simulatorBaseline.observedOneXCapSavingsRate !== null ? `${(r.simulatorBaseline.observedOneXCapSavingsRate * 100).toFixed(1)}%` : "n/a";
   return [
     `# Dev-loop Cost Dashboard (${r.repos.join(", ") || "workspace"})`, "",
@@ -314,11 +316,11 @@ export function renderCostDashboardHtml(r) {
   const attrCount = r.prRows.filter((p) => p.attribution === "unique" && p.chainPruCost !== null).length;
   const unattrList = [...r.unattributed.sharedPrSessions, ...r.unattributed.sharedCoordinators, ...r.unattributed.unmergedSessions];
   const unattrPru = unattrList.length > 0 && !unattrList.some((s) => s.pruCost !== null) ? null : unattrList.reduce((a, s) => a + (s.pruCost ?? 0), 0);
-  const actText = r.actionsCost.status === "disabled" ? "Off (--include-actions)" : r.actionsCost.ubuntuMinutes !== null ? `${r.actionsCost.ubuntuMinutes.toFixed(1)}m (${fmtUsd(r.actionsCost.usdCost)}${r.actionsCost.truncated ? ", truncated" : ""})` : esc(r.actionsCost.status);
+  const actText = r.actionsCost.status === "disabled" ? "Off (--include-actions)" : r.actionsCost.ubuntuMinutes !== null ? `${r.actionsCost.ubuntuMinutes.toFixed(1)}m (${fmtUsd(r.actionsCost.usdCost)}${r.actionsCost.status === "partial" ? ", partial" : ""}${r.actionsCost.truncated ? ", truncated" : ""})` : esc(r.actionsCost.status);
   const savHtml = r.simulatorBaseline.observedOneXCapSavingsRate !== null ? `${(r.simulatorBaseline.observedOneXCapSavingsRate * 100).toFixed(1)}%` : "n/a";
   const routeRowsHtml = ["trivial", "small", "multi-task"].map((k) => { const b = r.routeBuckets[k]; return `<tr><td><span class="badge">${esc(k)}</span></td><td>${b.count}</td><td>${b.uniqueCount}</td><td>${b.medianProdLines ?? "n/a"}</td><td>${fmtPru(b.medianDirectPru)}</td><td>${fmtPru(b.medianChainPru)}</td><td>${fmtUsd(b.medianChainUsd)}</td><td>${fmtAiu(b.medianChainNanoAiu)}</td><td>${b.medianActiveSec !== null ? `${b.medianActiveSec.toFixed(0)}s` : "n/a"}</td></tr>`; }).join("");
   const modelRowsHtml = r.modelBreakdown.length ? r.modelBreakdown.map((m) => `<tr><td><code>${esc(m.model)}</code></td><td>${m.multiplier !== null ? `${m.multiplier.toFixed(2)}x` : "n/a"}</td><td>${m.requests}</td><td>${fmtPru(m.pruCost)}</td><td>${fmtUsd(m.usdCost)}</td><td>${m.inputTokens.toLocaleString()} / ${m.outputTokens.toLocaleString()}</td></tr>`).join("") : `<tr><td colspan="6">No snapshot model metrics in window.</td></tr>`;
-  const agentHtml = ["main", "review", "otherSubagents"].map((k) => { const b = r.agentBreakdown[k], w = b.share !== null ? (b.share * 100).toFixed(1) : "0", lbl = b.share !== null ? `${w}%` : "n/a"; return `<div class="bar-row"><div><strong>${esc(k)}</strong> (${b.requests} reqs · ${fmtPru(b.pruCost)} · ${fmtAiu(b.nanoAiu)})</div><div class="track"><div class="fill" style="width:${w}%"></div></div><span>${lbl}</span></div>`; }).join("");
+  const agentHtml = ["main", "review", "otherSubagents"].map((k) => { const b = r.agentBreakdown[k], w = b.share !== null ? (b.share * 100).toFixed(1) : "0", lbl = b.share !== null ? `${w}%` : "n/a"; return `<div class="bar-row"><div><strong>${esc(k)}</strong> (${b.requests ?? "n/a"} reqs · ${fmtPru(b.pruCost)} · ${fmtAiu(b.nanoAiu)})</div><div class="track"><div class="fill" style="width:${w}%"></div></div><span>${lbl}</span></div>`; }).join("");
   const repoOpts = uniqRepos(r.prRows.map((p) => p.repo)).map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("");
   const planBtns = r.simulatorBaseline.plans.map((p, idx) => `<button type="button" class="plan-btn${idx === 1 ? " active" : ""}" aria-pressed="${idx === 1 ? "true" : "false"}" data-pru="${p.includedPru}" data-usd="${p.monthlyUsd}">${esc(p.label)} (${p.includedPru} PRUs)</button>`).join("");
   return `<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dev-loop Ideation-to-Merge Cost Dashboard</title><style>
@@ -384,6 +386,7 @@ export function runCli(argv = process.argv.slice(2)) {
   const nowMs = Date.now(), to = values.to || new Date(nowMs).toISOString(), from = values.from || new Date(nowMs - 30 * DAY_MS).toISOString();
   if (!Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(to)) || Date.parse(from) >= Date.parse(to)) throw new Error(`Invalid date window: --from (${from}) must be earlier than --to (${to})`);
   const repos = uniqRepos((values.repo || []).flatMap((r) => r.split(","))), prsByRepo = Object.create(null), sessionsDir = values["sessions-dir"] ? resolve(values["sessions-dir"]) : join(homedir(), ".copilot", "session-state");
+  if (values["sessions-dir"] && (!existsSync(sessionsDir) || !statSync(sessionsDir).isDirectory())) throw new Error("Invalid --sessions-dir: expected an existing directory");
   if (values["prs-file"]) { const raw = JSON.parse(readFileSync(resolve(values["prs-file"]), "utf8")); if (Array.isArray(raw)) for (const pr of raw) (prsByRepo[String(pr?.url || "").match(/github\.com\/([^/]+\/[^/]+)\/pull\//i)?.[1] || repos[0] || "local/repo"] ||= []).push(pr); else Object.assign(prsByRepo, raw); }
   else for (const r of repos) prsByRepo[r] = fetchMergedPrs(r, { maxPages: 10 });
   const effRepos = uniqRepos(repos.length ? repos : Object.keys(prsByRepo)), checkoutByRepo = values["checkout-dir"] && effRepos.length === 1 ? { [effRepos[0]]: resolve(values["checkout-dir"]) } : {};
