@@ -311,6 +311,19 @@ git commit -m "docs: register cost-dashboard suite in CI and update 0.5.24 relea
   Parent consumption now requires an in-window, in-scope report row. Empty explicit directories reject the request.
   T19 also checks partial agent fields. All 22 dashboard tests and the plugin check pass after these corrections.
   The focused reviewer must check these final corrections before publication.
+- Final Round 2 source: `50b35c5e06fe9987b7a6baea7efefc224a1e9bdd`.
+  `dashboard-corrections-reviewer` independently checked the two corrections and their scope/window interactions.
+  Verdict: PASS, no verified bugs. It ran all 22 dashboard tests and the plugin check successfully.
+  Earlier Round 2 review covered `803930c`; this focused recheck completes the changed-source coverage.
+  The sync reviewer could not receive a follow-up message, so a fresh reviewer checked only the correction diff.
+- Fresh visible-flow and real local telemetry smoke passed at `50b35c5`.
+  The 6.48-second synthetic recording shows missing agent fields as n/a and passes all budget, theme, filter, and zero-budget controls.
+  Start, transition, and end frames passed privacy inspection.
+  Final video: https://github.com/user-attachments/assets/a69b80eb-fa39-4084-b359-a6db55fc689a
+  Final light screenshot: https://github.com/user-attachments/assets/9f8da7c5-b76f-464e-9f28-8c4c873f1a50
+  Final dark screenshot: https://github.com/user-attachments/assets/4db8e8c2-1806-4a49-a86f-d1d0ace72fa0
+  These replace the earlier `ca11e02` media for current-flow evidence.
+  Remaining gates: final committed-head full CI tier, final publication, and inspection of the final automatic review.
 - Plan created and self-reviewed on 2026-11-26 against `docs/superpowers/specs/2026-11-26-cost-dashboard-m1-design.md` at base `d5335e2293019ae0d36d1d644b83f94c17a65185`.
 - Execution method: Native inline (`executing-plans`) per `dev-loop` Core Rule 7 (`4` tasks, `0` risky areas).
 - Task 1 (`4c4469c`): Implemented `parseCostSession` and `attributeCostChains` with `T1`–`T5` RED -> GREEN.
