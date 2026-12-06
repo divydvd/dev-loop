@@ -173,14 +173,36 @@ function checkManifest() {
   if (!PLUGIN_NAME.test(plugin.name ?? "")) fault(pluginPath, `name "${plugin.name}" is not valid`);
   const version = typeof plugin.version === "string" ? plugin.version : "";
   if (!version) fault(pluginPath, "version is missing or is not a string");
+  const hasPluginLicense =
+    typeof plugin.license === "string" &&
+    plugin.license.trim().length > 0 &&
+    plugin.license.trim() === plugin.license;
+  if (plugin.license !== undefined && !hasPluginLicense) {
+    fault(pluginPath, "license must be a trimmed non-empty string when specified");
+  }
+  const checkChildLicense = (targetPath, childObj) => {
+    if (hasPluginLicense) {
+      if (childObj.license !== plugin.license) {
+        fault(targetPath, `license "${childObj.license}" differs from plugin.json license "${plugin.license}"`);
+      }
+    } else if (plugin.license === undefined && childObj.license !== undefined) {
+      fault(targetPath, `license "${childObj.license}" is set while plugin.json has no license`);
+    }
+  };
 
+  if (market.license !== undefined) {
+    fault(marketPath, "license must be set on plugins[0].license, not at marketplace.json root");
+  }
   if (!Array.isArray(market.plugins)) {
     fault(marketPath, "plugins must be an array");
   } else {
     const entry = market.plugins.find((p) => p?.name === plugin.name);
     if (!entry) fault(marketPath, `no plugin entry named "${plugin.name}"`);
-    else if (entry.version !== plugin.version) {
-      fault(marketPath, `version ${entry.version} differs from plugin.json version ${plugin.version}`);
+    else {
+      if (entry.version !== plugin.version) {
+        fault(marketPath, `version ${entry.version} differs from plugin.json version ${plugin.version}`);
+      }
+      checkChildLicense(marketPath, entry);
     }
   }
   if (market.metadata?.version !== plugin.version) {
@@ -199,6 +221,7 @@ function checkManifest() {
     if (!host) continue;
     if (host.name !== plugin.name) fault(hostPath, `name "${host.name}" differs from plugin.json name "${plugin.name}"`);
     if (host.version !== plugin.version) fault(hostPath, `version ${host.version} differs from plugin.json version ${plugin.version}`);
+    checkChildLicense(hostPath, host);
     if (relManifest === "gemini-extension.json") {
       if (typeof plugin.description === "string" && host.description !== plugin.description) {
         fault(hostPath, "description differs from plugin.json description");
@@ -218,13 +241,19 @@ function checkManifest() {
         if (claudeMarket.name !== plugin.name) {
           fault(claudeMarketPath, `name "${claudeMarket.name}" differs from plugin.json name "${plugin.name}"`);
         }
+        if (claudeMarket.license !== undefined) {
+          fault(claudeMarketPath, "license must be set on plugins[0].license, not at marketplace.json root");
+        }
         if (!Array.isArray(claudeMarket.plugins)) {
           fault(claudeMarketPath, "plugins must be an array");
         } else {
           const claudeEntry = claudeMarket.plugins.find((p) => p?.name === plugin.name);
           if (!claudeEntry) fault(claudeMarketPath, `no plugin entry named "${plugin.name}"`);
-          else if (claudeEntry.version !== plugin.version) {
-            fault(claudeMarketPath, `version ${claudeEntry.version} differs from plugin.json version ${plugin.version}`);
+          else {
+            if (claudeEntry.version !== plugin.version) {
+              fault(claudeMarketPath, `version ${claudeEntry.version} differs from plugin.json version ${plugin.version}`);
+            }
+            checkChildLicense(claudeMarketPath, claudeEntry);
           }
         }
         if (claudeMarket.metadata?.version !== undefined && claudeMarket.metadata.version !== plugin.version) {
@@ -539,6 +568,52 @@ function checkSkills() {
   }
 }
 
+function checkPackageJson() {
+  const pkgPath = join(root, "package.json");
+  if (!pathOrLinkExists(pkgPath)) {
+    if (pathOrLinkExists(join(root, "scripts/dev-loop-cli.mjs"))) fault(pkgPath, "package.json: missing root package.json");
+    return;
+  }
+  if (lstatSync(pkgPath).isSymbolicLink() || !checkExistingFileInsideDir(root, "package.json")) {
+    fault(pkgPath, "package.json: must be a regular file inside repo root");
+    return;
+  }
+  const pkg = readJson(pkgPath);
+  const pluginPath = join(root, "plugin.json");
+  const plugin = existsSync(pluginPath) ? readJson(pluginPath) : null;
+  if (!pkg) return;
+  if (plugin && pkg.name !== plugin.name) fault(pkgPath, `package.json: name "${pkg.name}" !== plugin.json "${plugin.name}"`);
+  if (plugin && pkg.version !== plugin.version) fault(pkgPath, `package.json: version "${pkg.version}" !== plugin.json "${plugin.version}"`);
+  if (pkg.private !== false) fault(pkgPath, "package.json: private must be false for npx execution");
+  if (pkg.license !== "MIT") fault(pkgPath, 'package.json: license must be "MIT"');
+  if (plugin && typeof plugin.license === "string" && pkg.license !== plugin.license) {
+    fault(pkgPath, `package.json: license "${pkg.license}" !== plugin.json "${plugin.license}"`);
+  }
+  if (pkg.type !== "module") fault(pkgPath, 'package.json: type must be "module"');
+  if (typeof pkg.engines?.node !== "string" || !pkg.engines.node.trim()) fault(pkgPath, "package.json: engines.node is required");
+  for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies"]) {
+    if (pkg[field] !== undefined && (!isPlainObject(pkg[field]) || Object.keys(pkg[field]).length > 0)) fault(pkgPath, `package.json: ${field} must be empty`);
+  }
+  for (const hook of ["preinstall", "install", "postinstall", "prepare"]) {
+    if (pkg.scripts?.[hook] !== undefined) fault(pkgPath, `package.json: lifecycle install script "${hook}" is forbidden`);
+  }
+  const requiredBins = ["dev-loop", "dev-loop-init", "dev-loop-metrics"];
+  if (!isPlainObject(pkg.bin) || requiredBins.some((k) => typeof pkg.bin[k] !== "string")) {
+    fault(pkgPath, `package.json: bin must define ${requiredBins.join(", ")}`);
+    return;
+  }
+  for (const [cmd, relTarget] of Object.entries(pkg.bin)) {
+    const target = typeof relTarget === "string" && !isAbsolute(relTarget) ? checkExistingFileInsideDir(root, relTarget) : null;
+    if (!target || lstatSync(target).isSymbolicLink()) {
+      fault(pkgPath, `package.json: bin "${cmd}" must be a relative non-symlink file inside repo root`);
+      continue;
+    }
+    const text = readFileSync(target, "utf8");
+    if (!text.startsWith("#!/usr/bin/env node\n") || text.includes("\r")) fault(target, `bin "${cmd}" needs LF #!/usr/bin/env node shebang`);
+    if (process.platform !== "win32" && (statSync(target).mode & 0o111) === 0) fault(target, `bin "${cmd}" target must be executable`);
+  }
+}
+
 export function checkRepo(repoRoot = defaultRoot) {
   const prevRoot = root;
   const prevFaults = faults;
@@ -548,6 +623,7 @@ export function checkRepo(repoRoot = defaultRoot) {
     const agentsPath = join(root, "AGENTS.md");
     const agentsBytes = existsSync(agentsPath) ? utf8Bytes(readFileSync(agentsPath, "utf8")) : 0;
     checkManifest();
+    checkPackageJson();
     checkRules(agentsBytes);
     checkHooks(agentsBytes);
     checkSkills();

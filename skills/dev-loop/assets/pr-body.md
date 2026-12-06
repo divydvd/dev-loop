@@ -38,7 +38,16 @@ For a harmless spelling or formatting change, write "not applicable: harmless ed
 After merge, post the refresh result as a PR comment and in the owner-facing report. Leave this pre-merge evidence intact.
 
 ## Screenshots
-<For a UI change: one cell for each validated screen, with 4 cells in each row. Use this HTML table, because Markdown images in a table show at full size. Name each screenshot that you did not upload, and the reason (including when the `github-pr-media` upload skill is unavailable on your coding host; if no screenshot was uploaded, delete the empty table and list each validated screen and reason). For other changes, or when the device test validated no screen, delete the table. Then write "none: <reason>".>
+<When Step 6 tested a visible flow or UI screen, fill in `### Happy-flow video` and the validated-screen HTML table below. When no visible flow or UI screen was tested, delete `### Happy-flow video` and the table, and write "none: <reason>". Never write personal data, secrets, or machine-specific local OS-username paths (`/Users/...`, `/home/...`, `C:\Users\...`) here.>
+
+### Happy-flow video
+<Required for each unwaived visible-flow device test or UI test (features and bug fixes). If only a static single-screen UI check ran and no unwaived visible flow ran, delete `### Happy-flow video` (or write `waived (<raw status>): <reason>` for an owner-waived flow or video check; never leave `<asset-id>` in the body). After multi-frame privacy inspection, upload with `github-pr-media` (`--attach <video>` without `#alt`, or manual asset upload with `video/mp4`) and place the bare `https://github.com/user-attachments/assets/...` URL alone on its own paragraph line below (moving any URL appended by `--attach`) so GitHub renders a video player. Never wrap a video URL in `![...](...)` or `<img>`. When not uploaded (personal data/secret, uninspectable frames, the `github-pr-media` upload skill is unavailable on your coding host, or upload error), write `<filename> (<scenario>) — not uploaded: <exact reason>` without personal data, secrets, or machine-specific local OS-username paths, and give the local file path in the Step-8 chat report.>
+
+**<scenario>:** <what the complete happy flow proves>
+
+https://github.com/user-attachments/assets/<asset-id>
+
+<For validated static screens: 4 cells per row in this HTML table so screenshots do not render at full width. If no screenshot was uploaded (including video-only flow fixes or when `github-pr-media` is unavailable), delete the empty table and list any unuploaded screenshot with its reason.>
 <table>
 <tr>
 <td align="center" valign="top"><img src="<URL from github-pr-media>" width="180" alt="<scenario>: <what the screen shows>"><br><sub><b><scenario></b> <caption></sub></td>
@@ -58,6 +67,7 @@ Record elapsed review time and host-provided usage, or "unavailable". This does 
 | Item | Evidence |
 | --- | --- |
 | Reviewer | <`single (<agent>)` or `panel (<roles> -> skeptic-judge)` (append `; dispatch: sequential` on single-subagent hosts); never the implementer or GitHub Copilot reviewer> |
+| Budget mode | <`off`, `off (task-switch)`, `on (agents-profile)`, or `on (task-switch)`> |
 | Reviewed commit | <SHA or exact `WORKTREE:<sha256>` snapshot and its committed content> |
 | Scope | <complete PR diff and interactions (`single` or `panel` roles); or existing coverage plus focused review> |
 | Verdict | <findings addressed, unresolved findings, or unavailable; not a test result> |

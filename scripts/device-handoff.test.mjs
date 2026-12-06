@@ -68,3 +68,41 @@ test("the report distinguishes installed app identity from the selected keyboard
   assert.match(pr, /Post-merge refresh/);
   assert.match(pr, /not merged.*blocked.*not needed/i);
 });
+
+test("visible-flow verification records a happy-flow video once at final Step-6 HEAD verification and re-records only after flow-changing fixes", () => {
+  const verify = skill.split("## 6. Verify")[1]?.split("## 7. Ship")[0] ?? "";
+  assert.match(verify, /visible flow.*happy-flow video|happy-flow video.*visible flow/is);
+  assert.match(verify, /features and bug fixes/i);
+  assert.match(verify, /validated.*screens?.*screenshot|screenshot.*validated.*screens?/is);
+  assert.match(verify, /do not record.*during.*Build|do not record.*Step 3|once at.*final.*Verify/is);
+  assert.match(verify, /outside the repo/i);
+  assert.match(profile, /happy-flow video/i);
+  const ship = skill.split("## 7. Ship")[1]?.split("## After an authorized merge")[0] ?? "";
+  assert.match(ship, /changes a tested flow or validated screen.*re-record|changes.*flow.*happy-flow video/is);
+  assert.match(ship, /do not re-record.*non-flow|keep.*happy-flow video.*when.*do not change.*flow|only when a fix changes/is);
+  assert.match(ship, /remove.*stale.*video URL|remove.*prior-commit video URL/is);
+});
+
+test("Step 7 enforces multi-frame privacy checks, bare standalone video URLs, and portable PR-body fallbacks", () => {
+  const ship = skill.split("## 7. Ship")[1]?.split("## After an authorized merge")[0] ?? "";
+  assert.match(ship, /frames across.*start.*end|start, key transitions, and end/is);
+  assert.match(ship, /cannot inspect frames.*not sure.*do not upload|cannot view a screenshot.*cannot inspect frames.*not sure/is);
+  assert.match(ship, /personal-data, secret, and uninspectable.*never waivable/is);
+  assert.match(ship, /user-attachments\/assets\//);
+  assert.match(ship, /without `#alt`/);
+  assert.match(ship, /alone on its own.*line/i);
+  assert.match(ship, /never.*!\[.*\]\(.*\).*<img|do not wrap.*video.*!\[.*<img/is);
+  assert.match(ship, /not uploaded:.*without personal data, secrets?, or machine-specific local OS-username paths/is);
+  assert.match(ship, /do not commit.*videos? or screenshots?|never commit.*videos?/i);
+  const screenshots = pr.split("## Screenshots")[1]?.split("## Flow docs")[0] ?? "";
+  assert.match(screenshots, /### Happy-flow video/);
+  assert.match(screenshots, /user-attachments\/assets\//);
+  assert.match(screenshots, /without `#alt`/);
+  assert.match(screenshots, /alone on its own.*line/i);
+  assert.match(screenshots, /never.*!\[.*\]\(.*\).*<img/is);
+  assert.match(screenshots, /not uploaded:/i);
+  assert.match(screenshots, /personal data, secrets?, or machine-specific local OS-username paths/is);
+  assert.match(screenshots, /static.*delete `### Happy-flow video`|no unwaived visible flow.*delete `### Happy-flow video`/is);
+  assert.match(screenshots, /delete the empty.*table/i);
+});
+

@@ -19,20 +19,20 @@ The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop
 - **Enabled:** no
 - **Applies when:** <concrete qualifying changes; for example new webhook handlers or public API changes>
 <!-- Set Enabled to yes only with concrete criteria. Missing or unclear criteria do not select automatic review.
-     Selected designs receive one fresh-context review before the existing design approval.
-     One focused recheck is available after material corrections. Existing approval and PR review stay required. -->
+     Selected designs receive one fresh-context review before the existing design approval. -->
+
+### Budget mode (optional)
+<!-- Keep Enabled set to no unless this project opts into cost-optimized routing by default. Per-task owner commands still work. -->
+- **Enabled:** no
 
 ### Graphify (optional)
-<!-- Omit this section when the project does not use Graphify. Keep project commands here, not in the shared plugin. -->
+<!-- Omit when the project does not use Graphify. Keep project commands here, not in the shared plugin. -->
 - **Enabled:** <yes or no>
 - **Graph location:** <path inside this checkout; for example graphify-out/graph.json>
 - **Query command:** <scoped command; for example graphify query "<question>" --budget 1500>
 - **Freshness check:** <command that verifies the graph matches this checkout, HEAD, and working-tree files; or "unavailable">
 - **Local refresh command:** <permitted local-only command; or "none">
-<!-- A freshness check must detect changed, added, and deleted inputs, including relevant untracked files.
-     HEAD or a graph timestamp alone is insufficient. Without a reliable check, use source search.
-     Refresh example: GRAPHIFY_BACKEND=none graphify extract . --code-only.
-     Confirm that the project's refresh also provides the evidence its freshness check needs.
+<!-- A freshness check must detect changed, added, and deleted inputs; without a reliable check, use source search.
      Keep generated graphs local to each checkout and exclude them from Git. Never include secrets.
      No installation or external processing is authorized by this section. -->
 
@@ -61,12 +61,12 @@ The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop
 
 ### Device test
 - **Needed when:** <the change touches ...>
-- **Procedure:** <install the build, run the scenario, capture the evidence, safely restore test data and settings>
+- **Procedure:** <install the build, run the scenario, record at least one complete happy-flow video at final Step-6 Verify plus validated-screen screenshots outside the repo, safely restore test data and settings>
 - **Final build:** keep a passing tested build installed; use the project recovery procedure after FAIL or BLOCKED.
 - **Device access:** <exclusive device grant procedure, or "one session only">. Monitor grants follow this procedure, not a fixed old APK.
 - **Post-merge refresh:** <safe source-selection, debug build, install, and launch commands for the latest fetched default branch; or "not needed: no app">.
   Verify the source SHA, artifact identity, and installed identity. Keep data and version safeguards; report blockers without replacing the installed app.
-- **Tools:** <adb, a test tool, ...>
+- **Tools:** <adb, screen recorder, frame extractor, test tool, ...>
 - **Test tool repo:** <owner/repo of the test tool, for its improvement PRs, or "none">
 - **Ask the owner only when:** no device is connected, or a step needs a sign-in.
 

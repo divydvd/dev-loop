@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a broken check, script fault, hook issue, or skill defect
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report one reproducible defect. Do not include secrets, tokens, or private paths.
+  - type: dropdown
+    id: host
+    attributes:
+      label: Coding host
+      description: Select the CLI or app where the defect occurred.
+      options:
+        - GitHub Copilot App / CLI
+        - Claude Code
+        - Gemini CLI
+        - Standalone Node.js script / CI
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Give the dev-loop version (or commit SHA), host version, Node.js version, and OS.
+      placeholder: "dev-loop 0.5.26, Node v22.12.0, macOS 15"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact commands or prompts that trigger the defect.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs actual result
+      description: State what should happen and paste the actual error or behavior.
+    validations:
+      required: true

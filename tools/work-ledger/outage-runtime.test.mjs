@@ -615,11 +615,13 @@ test("round 2 runtime regressions: unacknowledged send/hydration recovery and hi
     path.join(ledgerDir, "config.json"),
     JSON.stringify({ outageRetryCap: 3, outageBackoffSec: [1, 2, 2] })
   );
+  const baseMs = Date.now() - 5 * 60_000;
+  const isoAt = (offsetMin) => new Date(baseMs + offsetMin * 60_000).toISOString();
   const sddDir = path.join(repoDir, ".superpowers/sdd/m5");
   fs.mkdirSync(sddDir, { recursive: true });
   fs.writeFileSync(
     path.join(sddDir, "progress.md"),
-    "# SDD ledger — plan: docs/superpowers/plans/m5.md\nactive: true\n| Scope | session: owner-runtime, plan: docs/superpowers/plans/m5.md |\n| Owner activation | Direct 'away mode' instruction (msg-1) at 2026-11-16T10:00:00Z |\n"
+    `# SDD ledger — plan: docs/superpowers/plans/m5.md\nactive: true\n| Scope | session: owner-runtime, plan: docs/superpowers/plans/m5.md |\n| Owner activation | Direct 'away mode' instruction (msg-1) at ${isoAt(0)} |\n`
   );
 
   // 1. Process 1 hangs inside session.send (unacknowledged delivery) and exits -> prompt remains recoverable!
@@ -701,16 +703,16 @@ test("round 2 runtime regressions: unacknowledged send/hydration recovery and hi
     attemptsUsed: 1,
     nextDelaySec: 30,
     pendingPrompt: "[work-ledger] Away-mode transient outage recovery (attempt 1/3, cause: http_503).",
-    ownerActivatedAt: "2026-11-16T10:00:00.000Z",
-    lastOutageAt: "2026-11-16T10:02:00.000Z",
+    ownerActivatedAt: isoAt(0),
+    lastOutageAt: isoAt(2),
     status: "retrying",
   };
   fs.writeFileSync(ledgerFile, JSON.stringify(seeded));
 
   const historyEvents = [
-    { id: "initial", type: "user.message", timestamp: "2026-11-16T09:59:00.000Z", data: { content: "start task" } },
-    { id: "hist-merge", type: "user.message", timestamp: "2026-11-16T10:01:00.000Z", data: { content: "merge example/project#12" } },
-    { id: "hist-back", type: "user.message", timestamp: "2026-11-16T10:03:00.000Z", data: { content: "I'm back" } },
+    { id: "initial", type: "user.message", timestamp: isoAt(-1), data: { content: "start task" } },
+    { id: "hist-merge", type: "user.message", timestamp: isoAt(1), data: { content: "merge example/project#12" } },
+    { id: "hist-back", type: "user.message", timestamp: isoAt(3), data: { content: "I'm back" } },
   ];
   const histReturnRes = runInlineDriver(
     `
