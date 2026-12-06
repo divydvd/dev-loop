@@ -12,7 +12,7 @@ Run a complete, evidence-backed software engineering loop from one line of input
 
 ## Why dev-loop
 
-- **Small startup context (`< 15 KB`):** A single `44`-line core rule (`com.github.copilot/rules/core.mdc`, mirrored to `dev-loop-context.md`) keeps standing instructions + `AGENTS.md` under `15,000` UTF-8 bytes in every session.
+- **Small startup context (`<= 15 KB`):** Keep loaded instructions and the Superpowers start text at or below `15,000` UTF-8 bytes. Measure actual files; plugin updates do not shrink profiles automatically.
 - **Acceptance records before code:** Every feature or bug fix writes measurable "done when" criteria and a risk-based test matrix before test-driven development (`TDD`) starts.
 - **Proportional independent review:** `prepare-review-panel.mjs` routes each diff deterministically to `exempt`, `single`, or a multi-specialist `panel` plus `skeptic-judge` before opening a pull request.
 - **Living flow documentation:** `flow-docs` and `scan-flow-drift.mjs` keep `docs/flows/` synchronized in the same pull request when code touches an application flow.
@@ -78,7 +78,7 @@ npx github:divydvd/dev-loop init --host claude
 npx github:divydvd/dev-loop init --host gemini
 ```
 
-For Copilot and Claude Code, `init` merges repository plugin settings additively without overwriting existing keys; for Gemini CLI, `init` prints the `gemini extensions install/enable` commands to run. In all three hosts, `init` creates `docs/flows/INDEX.md` and adds a starter `## Dev-loop profile` in `AGENTS.md` (`<= 5.5 KB`). In Copilot, trust the repository folder before starting a session, and run `copilot instruction list` and `copilot skill list` to confirm plugin discovery. Fill in your build/test commands and risky paths in `AGENTS.md`, then give your agent a task in one line.
+For Copilot and Claude Code, `init` merges repository plugin settings additively without overwriting existing keys; for Gemini CLI, `init` prints the `gemini extensions install/enable` commands to run. In all three hosts, `init` creates `docs/flows/INDEX.md` and adds a starter `## Dev-loop profile` in `AGENTS.md`. Keep the whole file within `5,500` bytes or the remaining combined allowance, whichever is smaller. See [Instruction size](docs/reference/application-checks.md#instruction-size) for measurement steps. In Copilot, trust the repository folder before starting a session, and run `copilot instruction list` and `copilot skill list` to confirm plugin discovery. Fill in your build/test commands and risky paths in `AGENTS.md`, then give your agent a task in one line.
 
 > **Note on `tools/work-ledger/`:** `tools/work-ledger/` is an optional, advanced owner-only `@github/copilot-sdk/extension` runtime guard. External community users do not need or install it; the `dev-loop` plugin works across Copilot, Claude Code, and Gemini CLI without it.
 

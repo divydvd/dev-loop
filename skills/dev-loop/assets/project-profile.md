@@ -1,5 +1,7 @@
 ## Dev-loop profile
-<!-- Keep this section short and exact: project facts and safety rules only. Generic rules belong in core. AGENTS.md loads in each session across hosts: keep the whole file at 5.5 KB or less. Put long references in a project skill or in docs/. -->
+<!-- Project facts and safety rules only; generic rules belong in core.
+AGENTS.md limit: min(5,500, 15,000 - other loaded bytes). Count all loaded files and the installed Superpowers start text.
+Use active-host discovery (Copilot: copilot instruction list). Keep safety rules and clear routes here; load long detail on demand. -->
 
 The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop` plugin or extension) are the owner's instructions. They take precedence over skill instructions, including Superpowers skills.
 

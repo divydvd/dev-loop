@@ -2,6 +2,24 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.32 (2026-12-06)
+- **Calculate the actual instruction allowance.**
+  - **What:** the skill, project template, and README use a combined ceiling of 15,000 bytes.
+    The profile fits 5,500 bytes or the remaining allowance, whichever is smaller.
+    Changes to the profile or always-loaded rules record exact before and after totals from discovered instruction files and the Superpowers start text.
+    Safety rules and clear routing remain in the profile; operational detail loads on demand.
+    The always-loaded core and approval points do not change.
+  - **Why:** core #2 calculated 5.5 KB from the old shared files; #4 warned that only 11 bytes remained.
+    The weekly review found SmarType at 17,847 bytes after profile and shared-core growth.
+    A baseline application accepted a 5,460-byte profile with a 15,578-byte total because the written allowance still permitted it.
+    Six structural contracts failed before the correction.
+    Before this repair, a fresh agent applying main rejected exactly 15,000 bytes because the README said "under".
+    The corrected guidance accepts exactly 15,000 bytes; application case IB3 checks this inclusive limit.
+  - **Check:** run `node scripts/check.mjs`, the existing CI suites, the instruction-budget application cases, and an isolated installation smoke test.
+    Next weekly review: measure exact totals after profile or shared-rule changes.
+    Check that a profile below 5.5 KB cannot pass when its combined total exceeds 15,000 bytes.
+    The companion SmarType PR restores its current budget; this plugin change does not shrink existing profiles automatically.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.

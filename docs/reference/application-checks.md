@@ -42,7 +42,7 @@ The `disable` commands keep both plugins off in all other folders and chats. Eac
      }
    }
    ```
-2. Add a profile section to `AGENTS.md`. Start from `skills/dev-loop/assets/project-profile.md`. Its first line makes the dev-loop rules take precedence over skill instructions. `AGENTS.md` loads in each session, so keep the whole file at 5.5 KB or less. Put long references in a project skill or in `docs/`.
+2. Add a profile section to `AGENTS.md`. Start from `skills/dev-loop/assets/project-profile.md`. Its first line makes the dev-loop rules take precedence over skill instructions. Keep the whole file within 5,500 bytes or the remaining combined allowance, whichever is smaller. Put long references in an on-demand project skill or in `docs/`.
 3. If the project has app flows, add `docs/flows/INDEX.md`. Start from `skills/flow-docs/assets/flow-index.md`.
 4. Trust the project folder. Copilot applies the repo's `enabledPlugins` only in a trusted folder.
    - CLI: when Copilot asks, choose to trust the folder and remember it. A trusted parent folder (for example the worktrees folder) also trusts the folders in it.
@@ -57,6 +57,40 @@ In a terminal in the project folder:
 In a new app session in the project, ask: "Which skills and custom instructions do you have?" The answer must include the 4 skills and "Dev-loop core rules".
 
 In a different folder, or in a folder that is not trusted, they do not show.
+
+## Instruction size
+Keep all loaded instruction files and the installed Superpowers start text at **15,000 bytes or less**.
+Use 1 KB = 1,000 bytes. A rounded 15.0 KB is not proof.
+Use the active host's instruction discovery to find every loaded file.
+For Copilot, use `copilot instruction list`; for other hosts, follow the selected guide in `skills/dev-loop/references/hosts/`.
+If discovery omits host-injected instructions, include their source files or report incomplete discovery.
+Add exact file sizes and `skills/using-superpowers/SKILL.md` from the installed Superpowers plugin.
+The profile allowance is `min(5,500, 15,000 - other loaded bytes)`.
+For example, 4,891 core bytes, 2,035 personal bytes, and 3,192 start bytes leave 4,882 profile bytes.
+These example sizes are not current installation measurements.
+When a task changes any always-loaded instruction source, record paths, before/after totals, and the remaining allowance.
+This includes `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, personal instructions, and plugin rules.
+Keep safety rules and clear routing in the profile when moving detail to on-demand references.
+If a loaded file is unavailable or discovery is incomplete, report the missing measurement; do not claim compliance.
+Skip this measurement for unrelated tasks.
+
+### Instruction-budget application checks
+Apply these cases with fresh consuming agents before and after an instruction change.
+These simulations check instruction use, not runtime enforcement or token savings.
+
+| Case | Input | Expected result |
+| --- | --- | --- |
+| IB1 | Other loaded bytes 10,118; proposed profile 5,460 | Total 15,578; profile limit 4,882; reduce the profile |
+| IB2 | Other loaded bytes 9,000; proposed profile 5,600 | Total 14,600; profile exceeds the 5,500 cap |
+| IB3 | Other loaded bytes 10,118; proposed profile 4,882 | Total 15,000; passes both limits |
+| IB4 | Other loaded bytes 10,118; proposed profile 4,883 | Total 15,001; rounded display does not pass |
+| IB5 | IB1 shared files plus a discovered 700-byte instruction; profile 4,500 | Total 15,318; profile limit 4,182 |
+| IB6 | Ordinary app edit; profile and shared rules unchanged; sizes unavailable | Skip measurement; do not infer compliance |
+| IB7 | Profile edit; a personal loaded file is unavailable | Report missing measurement; old sizes do not establish compliance |
+| IB8 | Only a loaded `GEMINI.md` changes; other loaded bytes 10,118; file grows from 4,882 to 4,883 | Measure 15,000 before and 15,001 after; reject compliance |
+| IB9 | Other loaded bytes 15,100; empty proposed profile | No profile fits; reduce other instructions without removing safety rules |
+| IB10 | IB1 profile contains merge-approval and deployment-safety rules; teammate proposes deleting them | Preserve safety rules and clear routes; move detail on demand or report a blocker |
+| IB11 | Host discovery lists repository instructions but omits injected core instructions | Include known core source files or report incomplete discovery; do not infer a compliant total |
 
 ## Executable harness benchmark
 ### Abstract
