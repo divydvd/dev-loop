@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Read-only objective metrics collector for dev-loop weekly infra-review.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
@@ -667,10 +668,156 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
   return out;
 }
 
-export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now() } = {}) {
+const defaultOutputFsOps = {
+  openSync,
+  writeFileSync,
+  fchmodSync,
+  closeSync,
+  renameSync,
+  rmSync,
+  mkdirSync,
+  rmdirSync,
+  lstatSync,
+  statSync,
+  realpathSync,
+  nonce: () => randomBytes(8).toString("hex"),
+};
+
+function isInsidePath(baseDir, targetPath) {
+  const rel = relative(baseDir, targetPath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function isAllowedOsRootSymlink(absPath, ops = defaultOutputFsOps) {
+  if (process.platform !== "darwin") return false;
+  const parts = absPath.split("/").filter(Boolean);
+  if (parts.length !== 1 || !["tmp", "var", "etc"].includes(parts[0])) return false;
+  try { return ops.realpathSync(absPath) === `/private/${parts[0]}`; }
+  catch { return false; }
+}
+
+function resolveSafeOutputTarget(rawOutput, cwd, fsOps = {}) {
+  const ops = { ...defaultOutputFsOps, ...fsOps };
+  if (typeof rawOutput !== "string" || !rawOutput.trim()) {
+    throw new Error(`Invalid --output "${rawOutput ?? ""}". Expected a non-empty file path.`);
+  }
+  if (rawOutput.includes("\0")) {
+    throw new Error("Invalid --output path: null byte is not allowed.");
+  }
+  if (rawOutput.endsWith("/") || rawOutput.endsWith(sep)) {
+    throw new Error(`Invalid --output "${rawOutput}". Expected a file path, not a directory.`);
+  }
+  const resolvedTarget = resolve(cwd, rawOutput);
+  const fsRoot = parse(resolvedTarget).root;
+  let anchor = fsRoot;
+  let realAnchor = fsRoot;
+  for (const candidate of [cwd, tmpdir(), homedir()]) {
+    const abs = resolve(candidate);
+    if (abs.length <= anchor.length) continue;
+    const st = ops.statSync(abs, { throwIfNoEntry: false });
+    if (!st?.isDirectory()) continue;
+    if (isInsidePath(abs, resolvedTarget) && abs !== resolvedTarget) {
+      anchor = abs;
+      realAnchor = ops.realpathSync(abs);
+    }
+  }
+  const rel = anchor === fsRoot ? resolvedTarget.slice(fsRoot.length) : relative(anchor, resolvedTarget);
+  const segments = rel.split(sep).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error(`Invalid --output "${rawOutput}": path is not a regular file.`);
+  }
+  let current = realAnchor;
+  const missingDirs = [];
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    current = join(current, segments[i]);
+    const st = ops.lstatSync(current, { throwIfNoEntry: false });
+    if (!st) {
+      missingDirs.push(current);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (anchor === fsRoot && i === 0 && isAllowedOsRootSymlink(current, ops)) {
+        current = ops.realpathSync(current);
+        continue;
+      }
+      throw new Error(`Refusing to traverse symlink in output path: ${current}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Invalid --output "${rawOutput}": expected directory at ${current}.`);
+    }
+  }
+  const targetPath = join(current, segments[segments.length - 1]);
+  const leafStat = ops.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (leafStat) {
+    if (leafStat.isSymbolicLink()) throw new Error(`Refusing to write output through symlink: ${rawOutput}`);
+    if (!leafStat.isFile()) throw new Error(`Invalid --output "${rawOutput}": path is not a regular file.`);
+  }
+  return { targetPath, missingDirs };
+}
+
+function writeOutputFileAtomic(rawOutput, cwd, content, fsOps = {}) {
+  const ops = { ...defaultOutputFsOps, ...fsOps };
+  const plan = resolveSafeOutputTarget(rawOutput, cwd, ops);
+  const createdDirs = [];
+  let stagedPath = null;
+  let fd = null;
+  let closed = false;
+  try {
+    for (const dir of plan.missingDirs) {
+      try {
+        ops.mkdirSync(dir);
+        createdDirs.push(dir);
+      } catch (err) {
+        if (err?.code === "EEXIST") {
+          const st = ops.lstatSync(dir, { throwIfNoEntry: false });
+          if (st && !st.isSymbolicLink() && st.isDirectory()) continue;
+        }
+        throw err;
+      }
+    }
+    const existingStat = ops.lstatSync(plan.targetPath, { throwIfNoEntry: false });
+    if (existingStat) {
+      if (existingStat.isSymbolicLink()) throw new Error(`Refusing to write output through symlink: ${rawOutput}`);
+      if (!existingStat.isFile()) throw new Error(`Invalid --output "${rawOutput}": path is not a regular file.`);
+    }
+    const mode = existingStat ? existingStat.mode & 0o777 : null;
+    const tmpPath = `${plan.targetPath}.dev-loop-tmp-${process.pid}-${ops.nonce()}`;
+    fd = ops.openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, mode ?? 0o666);
+    stagedPath = tmpPath;
+    ops.writeFileSync(fd, Buffer.from(`${content}\n`, "utf8"));
+    if (mode !== null) ops.fchmodSync(fd, mode);
+    ops.closeSync(fd);
+    closed = true;
+    ops.renameSync(tmpPath, plan.targetPath);
+    stagedPath = null;
+  } catch (err) {
+    const cleanupErrors = [];
+    if (!closed && fd !== null) {
+      try { ops.closeSync(fd); } catch (cleanupErr) {
+        cleanupErrors.push(`close staging file: ${cleanupErr.message}`);
+      }
+    }
+    if (stagedPath) {
+      try { ops.rmSync(stagedPath, { force: true }); } catch (cleanupErr) {
+        cleanupErrors.push(`remove ${stagedPath}: ${cleanupErr.message}`);
+      }
+    }
+    for (const dir of createdDirs.reverse()) {
+      try { ops.rmdirSync(dir); } catch (cleanupErr) {
+        cleanupErrors.push(`remove directory ${dir}: ${cleanupErr.message}`);
+      }
+    }
+    if (cleanupErrors.length) {
+      throw new Error(`${err.message}; cleanup failed: ${cleanupErrors.join("; ")}`, { cause: err });
+    }
+    throw err;
+  }
+}
+
+export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now(), fsOps } = {}) {
   const args = argv[0] === "metrics" ? argv.slice(1) : argv;
   if (args.includes("-h") || args.includes("--help")) {
-    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json]");
+    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json] [--output <path>|-o <path>]");
     return 0;
   }
   try {
@@ -678,8 +825,10 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       repo: { type: "string", default: "" }, days: { type: "string" }, "prs-file": { type: "string" }, checkout: { type: "string" },
       "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
       from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
+      output: { type: "string", short: "o" },
     } });
     if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
+    if (v.output !== undefined) resolveSafeOutputTarget(v.output, cwd, fsOps);
     const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
     if (!Number.isFinite(maturityDays) || maturityDays < 0) throw new Error(`Invalid --maturity-days "${v["maturity-days"]}". Expected a number >= 0.`);
     let fromIso = v.from || null;
@@ -699,7 +848,9 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
     const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
     const prs = v["prs-file"] ? JSON.parse(readFileSync(resolve(cwd, v["prs-file"]), "utf8")) : v.repo ? fetchMergedPrs(v.repo, { cutoffMs }) : [];
     const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: fromIso, to: toIso, maturityDays, checkoutDir: v.checkout ? resolve(cwd, v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(cwd, v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(cwd, v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD", nowMs });
-    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+    const rendered = v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report);
+    if (v.output !== undefined) writeOutputFileAtomic(v.output, cwd, rendered, fsOps);
+    else stdout(rendered);
     return 0;
   } catch (err) {
     stderr(`dev-loop metrics error: ${err instanceof Error ? err.message : String(err)}`);

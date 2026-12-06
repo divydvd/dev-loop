@@ -10,7 +10,7 @@ const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const USAGE = [
   "Usage: dev-loop <command> [options]",
   "  init --host copilot|claude|gemini [--dir <path>] [--force]   Initialize a repository for dev-loop",
-  "  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json]  Collect objective dev-loop metrics",
+  "  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json] [-o|--output <path>]  Collect objective dev-loop metrics",
   "  -h, --help      Show help",
   "  -v, --version   Show version",
 ].join("\n");

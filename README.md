@@ -92,6 +92,10 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 7
 
 # Include local 14-day git-blame line survival and JSON output
 npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . --format json
+
+# Use a trusted directory. Do not replace parent directories during the write.
+# Save the report to a file (creates parent directories automatically)
+npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 7 --format json --output reports/metrics.json
 ```
 
 ## What is in this repo

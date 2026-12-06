@@ -2,6 +2,18 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.34 (2026-12-06)
+- **Add `--output <path>` / `-o <path>` to `dev-loop metrics` for silent file output with path checks and staged replacement.**
+  - **What:** Add `output` (`short: "o"`) parsing, early path/symlink validation (`resolveSafeOutputTarget`), and atomic staged file replacement with missing parent-directory creation and failure cleanup (`writeOutputFileAtomic`) to `runMetricsCli` in `scripts/collect-metrics.mjs` while keeping `stdout` silent when writing to a file and preserving existing `stdout` behavior otherwise.
+    Update `USAGE` in `scripts/collect-metrics.mjs` and `scripts/dev-loop-cli.mjs`, add a concise `--output` example in `README.md`, add unit/CLI tests in `scripts/collect-metrics.test.mjs` covering Markdown/JSON output, nested parent directories, atomic overwrites, symlink traversal/target rejection, and error cleanup, and bump all `6` synchronized manifests to the reserved `0.5.34`.
+  - **Why:** Previously `dev-loop metrics` only wrote to `stdout`, forcing users to create parent directories manually and rely on shell redirection (`>`), which risks overwriting symlink targets or leaving partial files if a run fails.
+    Pre-flight path validation catches invalid or symlink-traversing paths before running GitHub GraphQL or `git blame` queries, and sibling temp-file staging (`O_CREAT | O_EXCL | O_WRONLY`) plus `renameSync` cleans up staging files and newly created directories on failure.
+  - **Check:** Run `node scripts/check.mjs`, `node --test scripts/collect-metrics.test.mjs`, and the relevant CI test suites (`scripts/init-project.test.mjs`, `scripts/portability-contract.test.mjs`, `scripts/release.test.mjs`, `scripts/testing-contract.test.mjs`).
+    During the next weekly `infra-review`, verify that `collect-metrics.mjs --output` / `-o` generates `metrics.json` cleanly without shell redirection.
+  - **Review corrections:** Keep POSIX backslashes as literal filename characters. Validate parents before the target. Close staging descriptors after close failures. Report cleanup errors.
+    Add regressions for literal paths, partial writes, close failures, and cleanup failures. Canonicalize macOS mock paths.
+  - **Limit:** Path checks do not prevent concurrent ancestor replacement. Use a trusted directory without concurrent parent changes.
+
 ## 0.5.30 (2026-12-06)
 - **Add Buy Me a Coffee (`divydwivedi`) to `.github/FUNDING.yml` and expand `README.md` with clickable sponsor badges and pricing tiers.**
   - **What:** Add `buy_me_a_coffee: divydwivedi` alongside `github: [divydvd]` in `.github/FUNDING.yml`, add a clickable Buy Me a Coffee badge (`https://buymeacoffee.com/divydwivedi`) in the top badge row of `README.md` (`130 < 180` lines), and expand `## Sponsor` with clickable GitHub Sponsors and Buy Me a Coffee badges, the three pricing tiers (`$5` one-time / `1` coffee **Buy me a coffee**, `$5 / month` **Community Supporter**, and `$15 / month` or `3` coffees = `$15` **Featured Backer**), and `### Supporters` recognition plus priority bug-report triage details.
