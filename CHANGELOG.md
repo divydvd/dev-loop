@@ -2,6 +2,15 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.30 (2026-12-06)
+- **Add `--output <path>` / `-o <path>` to `dev-loop metrics` for silent, symlink-safe, atomic file output.**
+  - **What:** Add `output` (`short: "o"`) parsing, early path/symlink validation (`resolveSafeOutputTarget`), and atomic staged file replacement with missing parent-directory creation and failure cleanup (`writeOutputFileAtomic`) to `runMetricsCli` in `scripts/collect-metrics.mjs` while keeping `stdout` silent when writing to a file and preserving existing `stdout` behavior otherwise.
+    Update `USAGE` in `scripts/collect-metrics.mjs` and `scripts/dev-loop-cli.mjs`, add a concise `--output` example in `README.md` (`119 < 180` lines), add unit/CLI tests in `scripts/collect-metrics.test.mjs` covering Markdown/JSON output, nested parent directories, atomic overwrites, symlink traversal/target rejection, and error cleanup, and bump all `6` synchronized manifests (`plugin.json`, `.github/plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `gemini-extension.json`, and `package.json`) to `0.5.30` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines).
+  - **Why:** Previously `dev-loop metrics` only wrote to `stdout`, forcing users to create parent directories manually and rely on shell redirection (`>`), which risks overwriting symlink targets or leaving partial files if a run fails.
+    Pre-flight path validation catches invalid or symlink-traversing paths before running GitHub GraphQL or `git blame` queries, and sibling temp-file staging (`O_CREAT | O_EXCL | O_WRONLY`) plus `renameSync` cleans up staging files and newly created directories on failure.
+  - **Check:** Run `node scripts/check.mjs`, `node --test scripts/collect-metrics.test.mjs`, and the relevant CI test suites (`scripts/init-project.test.mjs`, `scripts/portability-contract.test.mjs`, `scripts/release.test.mjs`, `scripts/testing-contract.test.mjs`).
+    During the next weekly `infra-review`, verify that `collect-metrics.mjs --output` / `-o` generates `metrics.json` cleanly without shell redirection.
+
 ## 0.5.29 (2026-12-06)
 - **Render the terminal demo GIF (`docs/assets/demo.gif`), fix `vhs` tape quoting and `/tmp` path hygiene, and embed the demo near the top of `README.md`.**
   - **What:** Replace backslash-escaped double quotes inside `Type "..."` commands in `docs/assets/demo.tape` with valid Charmbracelet `vhs` backtick `Type` literals, export `TMPDIR=/tmp npm_config_update_notifier=false npm_config_loglevel=error` with an explicit `mktemp -d /tmp/demo-app.XXXXXX` template, and extend post-`npx` `Sleep` intervals (`6s` and `7s`) so both `init` and `metrics --help` finish cleanly on screen.

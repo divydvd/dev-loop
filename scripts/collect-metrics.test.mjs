@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { runDevLoopCli } from "./dev-loop-cli.mjs";
 import * as timing from "./collect-metrics.mjs";
 
 import {
@@ -1970,6 +1971,327 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("metrics CLI --output and -o write Markdown/JSON silently to nested paths, overwrite atomically, and clean up on failures", () => {
+  const root = makeTempDir("metrics-output");
+  try {
+    const workDir = join(root, "work");
+    const outsideDir = join(root, "outside");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const prsPath = join(root, "prs.json");
+    writeFileSync(
+      prsPath,
+      JSON.stringify([
+        {
+          number: 7,
+          title: "feat: output flag",
+          createdAt: "2026-12-01T10:00:00Z",
+          mergedAt: "2026-12-01T11:00:00Z",
+          files: [{ path: "README.md", additions: 3, deletions: 0 }],
+          commits: [{ committedDate: "2026-12-01T09:50:00Z" }],
+        },
+      ]),
+    );
+    const baseOpts = [
+      "--repo", "org/app",
+      "--prs-file", prsPath,
+      "--ledger-dir", join(root, "no-ledger"),
+      "--sessions-dir", join(root, "no-sessions"),
+    ];
+
+    // 1. Help text documents --output / -o in both metrics and dev-loop router
+    const metricsHelp = [];
+    assert.equal(timing.runMetricsCli(["--help"], { stdout: (s) => metricsHelp.push(s) }), 0);
+    assert.match(metricsHelp.join("\n"), /--output <path>\|-o <path>/);
+    const routerHelp = [];
+    assert.equal(runDevLoopCli(["--help"], { stdout: (s) => routerHelp.push(s) }), 0);
+    assert.match(routerHelp.join("\n"), /-o\|--output <path>/);
+
+    // 2. --output writes Markdown to a nested relative path, creates parent dirs, and keeps stdout silent
+    const mdOut = [];
+    const mdErr = [];
+    const relMdPath = join("reports", "weekly", "metrics.md");
+    assert.equal(
+      timing.runMetricsCli([...baseOpts, "--output", relMdPath], {
+        cwd: workDir,
+        stdout: (s) => mdOut.push(s),
+        stderr: (s) => mdErr.push(s),
+      }),
+      0,
+      mdErr.join("\n"),
+    );
+    assert.deepEqual(mdOut, []);
+    assert.deepEqual(mdErr, []);
+    const writtenMd = readFileSync(join(workDir, relMdPath), "utf8");
+    assert.match(writtenMd, /Shadow-mode objective telemetry \(org\/app\)/);
+    assert.ok(writtenMd.endsWith("\n"));
+
+    // 3. -o with --format json works for absolute paths outside cwd and relative ../ paths outside cwd
+    const absJsonPath = join(outsideDir, "nested", "sub", "metrics.json");
+    const absOut = [];
+    assert.equal(
+      timing.runMetricsCli([...baseOpts, "--format", "json", "-o", absJsonPath], {
+        cwd: workDir,
+        stdout: (s) => absOut.push(s),
+      }),
+      0,
+    );
+    assert.deepEqual(absOut, []);
+    const parsedAbs = JSON.parse(readFileSync(absJsonPath, "utf8"));
+    assert.equal(parsedAbs.repo, "org/app");
+    assert.equal(parsedAbs.mergedPrCount, 1);
+
+    const parentRelOut = [];
+    assert.equal(
+      runDevLoopCli(["metrics", ...baseOpts, "--format", "json", "-o", "../outside/rel.json"], {
+        cwd: workDir,
+        stdout: (s) => parentRelOut.push(s),
+      }),
+      0,
+    );
+    assert.deepEqual(parentRelOut, []);
+    assert.equal(JSON.parse(readFileSync(join(outsideDir, "rel.json"), "utf8")).mergedPrCount, 1);
+
+    // 4. Overwrites an existing regular file atomically without leaving temp files (and preserves mode on POSIX)
+    const existingPath = join(workDir, "existing.json");
+    writeFileSync(existingPath, '{"stale":true}\n');
+    if (process.platform !== "win32") chmodSync(existingPath, 0o600);
+    assert.equal(
+      timing.runMetricsCli([...baseOpts, "--format", "json", "--output", "existing.json"], {
+        cwd: workDir,
+        stdout: () => {},
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(readFileSync(existingPath, "utf8")).mergedPrCount, 1);
+    assert.equal(readdirSync(workDir).some((f) => f.includes(".dev-loop-tmp-")), false);
+    if (process.platform !== "win32") assert.equal(statSync(existingPath).mode & 0o777, 0o600);
+
+    // 5. Rejects invalid --output values and leaves disk untouched on upstream errors
+    const existingDir = join(workDir, "an-existing-dir");
+    mkdirSync(existingDir);
+    writeFileSync(join(workDir, "plain-file.txt"), "data\n");
+    for (const [badArgs, pattern] of [
+      [[...baseOpts, "--output", ""], /Invalid --output/i],
+      [[...baseOpts, "-o", "   "], /Invalid --output/i],
+      [[...baseOpts, "--output", "trailing/"], /not a directory|file path/i],
+      [[...baseOpts, "--output", "an-existing-dir"], /not a regular file/i],
+      [[...baseOpts, "--output", "plain-file.txt/report.md"], /expected directory/i],
+      [[...baseOpts, "--output"], /argument missing/i],
+      [[...baseOpts, "--format", "yaml", "--output", "should-not-create/out.md"], /Invalid --format/i],
+    ]) {
+      const outLines = [];
+      const errLines = [];
+      assert.equal(
+        timing.runMetricsCli(badArgs, {
+          cwd: workDir,
+          stdout: (s) => outLines.push(s),
+          stderr: (s) => errLines.push(s),
+        }),
+        1,
+      );
+      assert.deepEqual(outLines, []);
+      assert.match(errLines.join("\n"), pattern);
+    }
+    assert.equal(existsSync(join(workDir, "should-not-create")), false);
+
+    // 6. Cleans up staging files and newly created directories if writeFileSync or renameSync fails
+    const failWriteErr = [];
+    assert.equal(
+      timing.runMetricsCli([...baseOpts, "--output", "fail-a/fail-b/report.md"], {
+        cwd: workDir,
+        stdout: () => {},
+        stderr: (s) => failWriteErr.push(s),
+        fsOps: {
+          writeFileSync() {
+            throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+          },
+        },
+      }),
+      1,
+    );
+    assert.match(failWriteErr.join("\n"), /ENOSPC/);
+    assert.equal(existsSync(join(workDir, "fail-a")), false);
+
+    const keepFile = join(workDir, "keep-me.json");
+    writeFileSync(keepFile, '{"original":true}\n');
+    const failRenameErr = [];
+    assert.equal(
+      timing.runMetricsCli([...baseOpts, "--format", "json", "-o", "keep-me.json"], {
+        cwd: workDir,
+        stdout: () => {},
+        stderr: (s) => failRenameErr.push(s),
+        fsOps: {
+          renameSync() {
+            throw Object.assign(new Error("EIO on rename"), { code: "EIO" });
+          },
+        },
+      }),
+      1,
+    );
+    assert.match(failRenameErr.join("\n"), /EIO on rename/);
+    assert.equal(readFileSync(keepFile, "utf8"), '{"original":true}\n');
+    assert.equal(readdirSync(workDir).some((f) => f.includes(".dev-loop-tmp-")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("metrics CLI --output rejects symlink traversal and symlink targets across platforms", async (t) => {
+  const root = makeTempDir("metrics-out-symlink");
+  try {
+    const workDir = join(root, "work");
+    const outsideDir = join(root, "outside");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const prsPath = join(root, "prs.json");
+    writeFileSync(prsPath, "[]");
+    const baseOpts = [
+      "--repo", "org/app",
+      "--prs-file", prsPath,
+      "--ledger-dir", join(root, "no-ledger"),
+      "--sessions-dir", join(root, "no-sessions"),
+    ];
+
+    // 1. Deterministic lstatSync symlink-guard checks run on all platforms regardless of Windows symlink privileges
+    await t.test("enforces symlink traversal and symlink target guards deterministically", () => {
+      const symlinkStat = { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false };
+      const realLinkParent = join(workDir, "sim-link");
+      let writeAttempted = false;
+      const errParent = [];
+      assert.equal(
+        timing.runMetricsCli([...baseOpts, "--output", "sim-link/nested/report.md"], {
+          cwd: workDir,
+          stdout: () => {},
+          stderr: (s) => errParent.push(s),
+          fsOps: {
+            lstatSync(p, opts) {
+              if (resolve(p) === resolve(realLinkParent)) return symlinkStat;
+              return lstatSync(p, opts);
+            },
+            mkdirSync() { writeAttempted = true; },
+            openSync() { writeAttempted = true; },
+          },
+        }),
+        1,
+      );
+      assert.match(errParent.join("\n"), /symlink/i);
+      assert.equal(writeAttempted, false);
+
+      const simTargetFile = join(workDir, "sim-target.md");
+      const errTarget = [];
+      assert.equal(
+        timing.runMetricsCli([...baseOpts, "-o", "sim-target.md"], {
+          cwd: workDir,
+          stdout: () => {},
+          stderr: (s) => errTarget.push(s),
+          fsOps: {
+            lstatSync(p, opts) {
+              if (resolve(p) === resolve(simTargetFile)) return symlinkStat;
+              return lstatSync(p, opts);
+            },
+            openSync() { writeAttempted = true; },
+          },
+        }),
+        1,
+      );
+      assert.match(errTarget.join("\n"), /symlink/i);
+      assert.equal(writeAttempted, false);
+    });
+
+    // 2. Real OS directory symlinks / NTFS junctions
+    await t.test("rejects real directory symlinks/junctions while allowing a symlinked cwd", (st) => {
+      const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+      const linkDirInWork = join(workDir, "link-dir");
+      const linkDirSibling = join(root, "sibling-link");
+      const workDirLink = join(root, "work-link");
+      try {
+        symlinkSync(outsideDir, linkDirInWork, dirLinkType);
+        symlinkSync(outsideDir, linkDirSibling, dirLinkType);
+        symlinkSync(workDir, workDirLink, dirLinkType);
+      } catch (err) {
+        if (process.platform === "win32" && err?.code === "EPERM") {
+          st.skip("Directory symlinks/junctions blocked by Windows permissions/sandbox (EPERM)");
+          return;
+        }
+        throw err;
+      }
+
+      for (const badTarget of [
+        join("link-dir", "report.md"),
+        join("link-dir", "nested", "report.md"),
+        join(workDir, "link-dir", "abs-nested", "report.md"),
+        join("..", "sibling-link", "escape.md"),
+      ]) {
+        const errLines = [];
+        assert.equal(
+          timing.runMetricsCli([...baseOpts, "--output", badTarget], {
+            cwd: workDir,
+            stdout: () => {},
+            stderr: (s) => errLines.push(s),
+          }),
+          1,
+          `expected symlink traversal rejection for ${badTarget}`,
+        );
+        assert.match(errLines.join("\n"), /symlink/i);
+      }
+      assert.deepEqual(readdirSync(outsideDir), []);
+
+      // A symlinked cwd itself is allowed when target segments inside it are real
+      const symlinkCwdOut = [];
+      assert.equal(
+        timing.runMetricsCli([...baseOpts, "-o", "real-sub/ok.md"], {
+          cwd: workDirLink,
+          stdout: (s) => symlinkCwdOut.push(s),
+        }),
+        0,
+      );
+      assert.deepEqual(symlinkCwdOut, []);
+      assert.match(readFileSync(join(workDir, "real-sub", "ok.md"), "utf8"), /Shadow-mode objective telemetry/);
+    });
+
+    // 3. Real OS live and dangling file symlinks
+    await t.test("rejects live and dangling symlink file targets without modifying targets", (st) => {
+      const secretFile = join(outsideDir, "secret.txt");
+      writeFileSync(secretFile, "DO NOT OVERWRITE\n");
+      const liveTargetLink = join(workDir, "live-link.md");
+      const danglingTargetLink = join(workDir, "dangling-link.md");
+      const danglingDest = join(outsideDir, "should-not-exist.md");
+      try {
+        symlinkSync(secretFile, liveTargetLink);
+        symlinkSync(danglingDest, danglingTargetLink);
+      } catch (err) {
+        if (process.platform === "win32" && err?.code === "EPERM") {
+          st.skip("File symlinks require Developer Mode or elevated privileges on Windows");
+          return;
+        }
+        throw err;
+      }
+
+      for (const linkPath of ["live-link.md", "dangling-link.md"]) {
+        const errLines = [];
+        assert.equal(
+          timing.runMetricsCli([...baseOpts, "--output", linkPath], {
+            cwd: workDir,
+            stdout: () => {},
+            stderr: (s) => errLines.push(s),
+          }),
+          1,
+        );
+        assert.match(errLines.join("\n"), /symlink/i);
+      }
+      assert.equal(readFileSync(secretFile, "utf8"), "DO NOT OVERWRITE\n");
+      assert.equal(existsSync(danglingDest), false);
+      assert.equal(lstatSync(liveTargetLink).isSymbolicLink(), true);
+      assert.equal(lstatSync(danglingTargetLink).isSymbolicLink(), true);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
