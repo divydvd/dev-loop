@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Read-only objective metrics collector for dev-loop weekly infra-review.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
@@ -670,14 +670,14 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
 export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s), nowMs = Date.now() } = {}) {
   const args = argv[0] === "metrics" ? argv.slice(1) : argv;
   if (args.includes("-h") || args.includes("--help")) {
-    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json]");
+    stdout("Usage: dev-loop metrics [--repo <owner/repo>] [--days <n>] [--prs-file <path>] [--checkout <dir>] [--ledger-dir <dir>] [--sessions-dir <dir>] [--from <iso>] [--to <iso>] [--maturity-days <n>] [--target-ref <ref>] [--format markdown|json] [--output <path> | -o <path>]");
     return 0;
   }
   try {
     const { values: v } = parseArgs({ args, options: {
       repo: { type: "string", default: "" }, days: { type: "string" }, "prs-file": { type: "string" }, checkout: { type: "string" },
       "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
-      from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
+      from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" }, output: { type: "string", short: "o" },
     } });
     if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
     const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
@@ -699,7 +699,23 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
     const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
     const prs = v["prs-file"] ? JSON.parse(readFileSync(resolve(cwd, v["prs-file"]), "utf8")) : v.repo ? fetchMergedPrs(v.repo, { cutoffMs }) : [];
     const report = collectMetrics({ repo: v.repo, prs, prsTruncated: Boolean(prs.truncated), from: fromIso, to: toIso, maturityDays, checkoutDir: v.checkout ? resolve(cwd, v.checkout) : null, ledgerDir: v["ledger-dir"] ? resolve(cwd, v["ledger-dir"]) : null, sessionsDir: v["sessions-dir"] ? resolve(cwd, v["sessions-dir"]) : null, targetRef: v["target-ref"] || "HEAD", nowMs });
-    stdout(v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report));
+    const rendered = v.format === "json" ? JSON.stringify(report, null, 2) : formatMarkdownReport(report);
+    if (v.output !== undefined) {
+      if (v.output === "") throw new Error("Invalid --output path: expected a non-empty file path.");
+      const outPath = resolve(cwd, v.output);
+      if (existsSync(outPath) && lstatSync(outPath).isSymbolicLink()) {
+        throw new Error(`Refusing to write to symlink: ${outPath}`);
+      }
+      const outDir = dirname(outPath);
+      if (existsSync(outDir) && lstatSync(outDir).isSymbolicLink()) {
+        throw new Error(`Refusing to traverse symlink directory: ${outDir}`);
+      }
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(outPath, `${rendered}\n`, "utf8");
+      stderr(`Wrote ${v.format} report to ${outPath}`);
+    } else {
+      stdout(rendered);
+    }
     return 0;
   } catch (err) {
     stderr(`dev-loop metrics error: ${err instanceof Error ? err.message : String(err)}`);

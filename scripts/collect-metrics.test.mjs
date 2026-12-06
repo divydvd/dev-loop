@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -1968,6 +1968,39 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
       assert.equal(timing.runMetricsCli(badArgs, { stderr: (s) => badErr.push(s), nowMs: fixedNowMs }), 1);
       assert.match(badErr.join("\n"), pattern);
     }
+
+    const outJsonPath = join(dir, "nested", "report.json");
+    const jsonOut = [];
+    const jsonErr = [];
+    assert.equal(
+      timing.runMetricsCli(["--output", outJsonPath, "--format", "json", ...emptyOpts], {
+        cwd: dir,
+        stdout: (s) => jsonOut.push(s),
+        stderr: (s) => jsonErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      0,
+    );
+    assert.equal(jsonOut.length, 0);
+    assert.match(jsonErr.join("\n"), /Wrote json report/);
+    const parsedJson = JSON.parse(readFileSync(outJsonPath, "utf8"));
+    assert.equal(typeof parsedJson.window, "object");
+
+    const outMdPath = join(dir, "report.md");
+    const mdOut = [];
+    const mdErr = [];
+    assert.equal(
+      timing.runMetricsCli(["-o", outMdPath, ...emptyOpts], {
+        cwd: dir,
+        stdout: (s) => mdOut.push(s),
+        stderr: (s) => mdErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      0,
+    );
+    assert.equal(mdOut.length, 0);
+    assert.match(mdErr.join("\n"), /Wrote markdown report/);
+    assert.match(readFileSync(outMdPath, "utf8"), /# /);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

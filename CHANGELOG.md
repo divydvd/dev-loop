@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## Unreleased
+- **Add `--output <path>` (`-o <path>`) to `dev-loop metrics` (`scripts/collect-metrics.mjs`).**
+  - **What:** Accept `--output` / `-o` in `runMetricsCli`, create parent directories if needed while refusing symlink traversal, write the rendered Markdown or JSON report to disk, and log a confirmation line to `stderr`.
+  - **Why:** Saving weekly reports in CI workflows or local scripts without shell redirection quirks requires an explicit output-file flag.
+  - **Check:** `node scripts/check.mjs` and `node --test scripts/collect-metrics.test.mjs` pass.
+
 ## 0.5.28 (2026-12-05)
 - **Extract contributor reference matrices to `docs/reference/application-checks.md`, rewrite `README.md` (`< 180` lines) for external adopters, add `metrics --days <n>`, and ship the public launch kit (Milestone 3).**
   - **What:** Move internal verification matrices, host CLI validation details, benchmark documentation (`B1`–`B6`), telemetry notes (`T-IR1`–`T-IR8`), milestone checks (`M1`–`M10`), `## Rule/check map` (`#rulecheck-map`), and feature application-check sections out of `README.md` into `docs/reference/application-checks.md` with `../../` relative links while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines, `AGENTS.md + core.mdc <= 15,000` UTF-8 bytes).
