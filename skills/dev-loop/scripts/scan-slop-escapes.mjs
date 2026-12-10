@@ -3,7 +3,7 @@
 // Default mode is shadow (exit 0); pass --strict to exit 1 on uncited blocking findings.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -119,7 +119,8 @@ function readPostImageLines(repoRoot, head, relPath) {
   try {
     if (head === "WORKTREE") {
       const abs = join(repoRoot, relPath);
-      if (!existsSync(abs)) return [];
+      const st = lstatSync(abs);
+      if (!st.isFile()) return [];
       return readFileSync(abs, "utf8").split(/\r?\n/);
     }
     return runGit(repoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
