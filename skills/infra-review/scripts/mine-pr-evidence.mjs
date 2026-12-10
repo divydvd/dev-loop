@@ -4,7 +4,13 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000;
+const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000, MAX_MECHANICAL_CANDIDATES = 5;
+const SHADOW_MARKER_RE = /\(shadow:\s*[^)]+\)/i;
+const MECHANICAL_PATTERNS = [
+  ["suppression-or-directive", /(?:@Suppress(?:Warnings)?\b|eslint-disable(?:-next-line|-line)?\b|@ts-(?:ignore|expect-error)\b|#\s*noqa\b|biome-ignore\b|noinspection\b)/],
+  ["banned-call-or-timer", /\b(?:runBlocking|Thread\.sleep|postDelayed|setTimeout|GlobalScope)\b/],
+  ["raw-literal-or-import", /\b(?:hardcoded|magic\s+(?:number|string)|use\s+constant|banned\s+import|forbidden\s+import)\b/i],
+];
 const REPO_SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
 const DOC_EXT_RE = /\.(md|mdc|txt|rst|adoc)$/i;
 const DOC_PATH_RE = /^docs\/|(?:^|\/)(README|CHANGELOG|LICENSE|AGENTS|GEMINI)(\.[^/]+)?$/i;
@@ -80,15 +86,49 @@ export function parseChecklist(markdownText) {
     const cleanWeeks = activeWeeksRaw.replace(/^`+|`+$/g, "").trim();
     const cleanCatches = confirmedCatchesRaw.replace(/^`+|`+$/g, "").trim();
     activeRules.push({
-      id, domain, triggers, check, safety: !/^no$/i.test(cleanSafety), added,
+      id, domain, triggers, check, safety: !/^no$/i.test(cleanSafety), inShadow: SHADOW_MARKER_RE.test(check), added,
       activeWeeks: /^\d+$/.test(cleanWeeks) ? Number.parseInt(cleanWeeks, 10) : null,
       confirmedCatches: /^\d+$/.test(cleanCatches) ? Number.parseInt(cleanCatches, 10) : null,
       sourcePrs,
     });
   }
   const activeRuleCount = activeRules.length, remainingSlots = Math.max(0, MAX_ACTIVE_RULES - activeRuleCount);
-  const staleRules = activeRules.filter((r) => !r.safety && r.activeWeeks !== null && r.activeWeeks >= 4 && r.confirmedCatches === 0);
+  const staleRules = activeRules.filter((r) => !r.safety && !r.inShadow && r.activeWeeks !== null && r.activeWeeks >= 4 && r.confirmedCatches === 0);
   return { maxRules: MAX_ACTIVE_RULES, activeRuleCount, remainingSlots, activeRules, staleRules };
+}
+
+function selectGraduationReadyRules(activeRules) {
+  return activeRules
+    .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && /`[^`]+`|\*\*/.test(`${r.triggers} ${r.check}`))
+    .map((r) => ({ id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, confirmedCatches: r.confirmedCatches, sourcePrs: r.sourcePrs }));
+}
+
+function classifyMechanicalPattern(text) {
+  for (const [kind, re] of MECHANICAL_PATTERNS) {
+    if (re.test(text)) return kind;
+  }
+  return null;
+}
+
+function extractMechanicalCandidates(addressedThreads, fixupSignals) {
+  const seen = new Set(), out = [];
+  const pushCandidate = (pr, path, probeText, summarySource) => {
+    if (!pr || !path || out.length >= MAX_MECHANICAL_CANDIDATES) return;
+    const patternKind = classifyMechanicalPattern(probeText);
+    if (!patternKind) return;
+    const key = `${pr}:${path}:${patternKind}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const summary = sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200);
+    out.push({ untrusted: true, pr, path, patternKind, summary });
+  };
+  for (const f of fixupSignals) {
+    pushCandidate(f.prNumber, f.prodFiles[0] || "", `${f.title}\n${f.body}\n${f.diff || ""}`, `${f.title} — ${f.body}`.trim());
+  }
+  for (const t of addressedThreads) {
+    pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}`, t.body);
+  }
+  return out;
 }
 
 const EXEC_OPTS = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024 };
@@ -325,21 +365,26 @@ export function minePrEvidence(options = {}) {
   const addressedThreads = prsTruncated ? [] : extractAddressedThreads({ prsInWindow, commentsMap, checkoutDir, execGit });
   const fixupSignals = prsTruncated ? [] : extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit });
   const checklist = parseChecklist(checklistText);
+  const activeRulesReadyForGraduation = selectGraduationReadyRules(checklist.activeRules);
+  const mechanicalCandidates = prsTruncated ? [] : extractMechanicalCandidates(addressedThreads, fixupSignals);
   const status = prsTruncated ? "unavailable" : "ok";
   const eligibleForMining = !prsTruncated && (fixupSignals.length >= 1 || addressedThreads.length >= 2);
   return {
     repo, status, prsTruncated, window: { from: fromIso, to: toIso }, untrusted: true, eligibleForMining,
     summary: {
       mergedPrCount: prsTruncated ? null : prsInWindow.length, addressedThreadCount: prsTruncated ? null : addressedThreads.length, fixupSignalCount: prsTruncated ? null : fixupSignals.length,
+      mechanicalCandidateCount: prsTruncated ? null : mechanicalCandidates.length,
       activeRuleCount: checklist.activeRuleCount, remainingSlots: checklist.remainingSlots, staleRuleCount: checklist.staleRules.length,
+      graduationReadyRuleCount: activeRulesReadyForGraduation.length,
     },
-    addressedThreads, fixupSignals, checklist,
+    addressedThreads, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, checklist,
   };
 }
 
 export function formatEvidenceSummary(p) {
   const s = p.summary, counts = p.prsTruncated ? "Merged PRs: n/a (prs_truncated) | Addressed threads: n/a | 14-day fix-ups: n/a" : `Merged PRs: ${s.mergedPrCount} | Addressed threads: ${s.addressedThreadCount} | 14-day fix-ups: ${s.fixupSignalCount}`;
-  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n`;
+  const mech = p.prsTruncated ? "n/a" : String(s.mechanicalCandidateCount ?? 0);
+  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n- Graduation-ready rules: ${s.graduationReadyRuleCount ?? 0} | Mechanical candidates: ${mech}\n`;
 }
 
 function parseCliArgs(argv) {
