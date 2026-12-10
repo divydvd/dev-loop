@@ -635,13 +635,22 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
 
   assert.match(featureMap, /regression-matrix\.md/);
   assert.match(featureMap, /docs\/flows\/<flow>\.md/);
-  for (const selectorToken of ["testTag", "accessibilityIdentifier", "contentDescription", "role"]) {
+  for (const selectorToken of ["testTag", "accessibilityIdentifier", "accessibilityLabel", "contentDescription", "role"]) {
     assert.ok(featureMap.includes(selectorToken), `feature-map.md missing semantic selector token: ${selectorToken}`);
   }
+  assert.match(featureMap, /do not replace.*accessible label|never replace.*accessible label/i);
   assert.match(featureMap, /CSS class chains/i);
   assert.match(featureMap, /Nth-child/i);
   assert.match(featureMap, /coordinates/i);
   assert.match(featureMap, /Test tool feedback/);
+  assert.match(featureMap, /synthetic data/i);
+  assert.match(featureMap, /Never.*personal data.*secrets|personal data or secrets/i);
+  assert.match(featureMap, /outside the repo/i);
+  assert.doesNotMatch(
+    featureMap,
+    /<verify-cli>\s+launch\s*&&\s*<verify-cli>\s+drive\s+<FM-01>\s*&&\s*<verify-cli>\s+evidence\s*&&\s*<verify-cli>\s+cleanup/,
+    "feature-map.md example must not short-circuit evidence and cleanup via && when launch or drive fails",
+  );
   for (const stateToken of ["empty", "loading", "happy path", "error/offline", "permission/incognito/locked", "undo/cancel"]) {
     assert.match(featureMap, new RegExp(stateToken.replace("/", "\\/"), "i"), `feature-map.md missing state: ${stateToken}`);
   }
@@ -664,23 +673,33 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
   );
 });
 
-test("M2-T2: testing.md defines on-demand feature-map loading and zero-dependency 5-subcommand Verification CLI contract", () => {
+test("M2-T2: testing.md defines on-demand feature-map loading, same-PR maintenance, and failure-safe 5-subcommand Verification CLI contract", () => {
   const currentGuidance = read("skills/dev-loop/references/testing.md");
+  const cliSection = currentGuidance.split("## User-POV feature map and verification CLI")[1]?.split("## Assess relevant categories")[0] ?? "";
 
-  assert.ok(currentGuidance.includes("assets/feature-map.md"), "testing.md must link assets/feature-map.md");
-  assert.ok(currentGuidance.includes("docs/testing/feature-map.md"), "testing.md must reference docs/testing/feature-map.md");
-  assert.match(currentGuidance, /never.*startup|\+0 startup bytes/i);
-  assert.match(currentGuidance, /without.*new dependencies|no new dependencies|zero.*dependencies/i);
+  assert.ok(cliSection.includes("assets/feature-map.md"), "testing.md CLI section must link assets/feature-map.md");
+  assert.ok(cliSection.includes("docs/testing/feature-map.md"), "testing.md CLI section must reference docs/testing/feature-map.md");
+  assert.match(cliSection, /never.*startup|\+0 startup bytes/i);
+  assert.match(cliSection, /same PR/i, "testing.md must require same-PR updates to docs/testing/feature-map.md when UI flows change");
+  assert.match(cliSection, /accessibilityLabel/, "testing.md must include iOS accessibilityLabel");
+  assert.match(cliSection, /do not replace.*accessible label|never replace.*accessible label/i);
+  assert.match(cliSection, /without.*new dependencies|no new dependencies|zero.*dependencies/i);
 
   for (const subcommand of ["`doctor`", "`launch`", "`drive <feature-id>`", "`evidence`", "`cleanup`"]) {
-    assert.ok(currentGuidance.includes(subcommand), `testing.md missing Verification CLI subcommand: ${subcommand}`);
+    assert.ok(cliSection.includes(subcommand), `testing.md missing Verification CLI subcommand: ${subcommand}`);
   }
-  assert.match(currentGuidance, /exits?\s+`?2`?\s+on\s+`?BLOCKED`?/i, "doctor must exit 2 on BLOCKED");
-  assert.match(currentGuidance, /safe identity check|identity check/i, "launch must check target identity safely");
-  assert.match(currentGuidance, /stable selectors.*synthetic data|synthetic data.*stable selectors/is, "drive must use stable selectors and synthetic data");
-  assert.match(currentGuidance, /outside the repo/i, "evidence must stay outside the repo");
-  assert.match(currentGuidance, /without deleting saved evidence|do not delete saved evidence/i, "cleanup must preserve saved evidence");
-  assert.match(currentGuidance, /pkill.*killall|killall.*pkill/is, "cleanup must forbid name-based pkill/killall");
+  assert.match(cliSection, /exits?\s+`?2`?\s+on\s+`?BLOCKED`?/i, "doctor must exit 2 on BLOCKED");
+  assert.match(cliSection, /safe identity check|identity check/i, "launch must check target identity safely");
+  assert.match(cliSection, /stable selectors.*synthetic data|synthetic data.*stable selectors/is, "drive must use stable selectors and synthetic data");
+  assert.match(cliSection, /permission\/incognito\/locked/i, "drive must cover permission/incognito/locked boundaries");
+  assert.match(cliSection, /outside the repo/i, "evidence must stay outside the repo");
+
+  const cleanupLine = cliSection.split("- `cleanup`:")[1] ?? "";
+  assert.match(cleanupLine, /release.*grants/i, "cleanup must release device or server grants");
+  assert.match(cleanupLine, /kill <pid>/i, "cleanup must stop recorded child PIDs with kill <pid>");
+  assert.match(cleanupLine, /without deleting saved evidence|do not delete saved evidence/i, "cleanup must preserve saved evidence");
+  assert.match(cleanupLine, /without name-based `pkill` or `killall`|do not use.*`pkill`.*`killall`/i, "cleanup must negate pkill/killall");
+  assert.match(cleanupLine, /finally|trap/i, "cleanup and evidence must run unconditionally via finally or trap after doctor passes");
 });
 
 test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exclusions, user-POV stateDiagram-v2, and drift-clean flow docs", () => {
@@ -703,14 +722,17 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
 
   assert.match(assessSection, /deterministic PRNG seed/i);
   assert.match(assessSection, /reference model/i);
+  assert.match(assessSection, /after every action/i);
   assert.match(assessSection, /without installing new packages by default/i);
   assert.match(assessSection, /explicit exclusion reason.*test matrix/is);
   assert.match(assessSection, /3\+.*user-visible states/i);
   assert.match(assessSection, /2\+.*interacting async actors/i);
+  assert.match(assessSection, /states or guards drive/i, "testing.md and flow-docs must align on non-linear state/guard condition");
   assert.match(assessSection, /stateDiagram-v2/);
   assert.match(assessSection, /500/);
   assert.match(assessSection, /not private helper/i);
   assert.match(assessSection, /shortest counterexample transition path/i);
+  assert.match(assessSection, /lock it with a regression test/i);
 
   assert.match(flowSkill, /stateDiagram-v2/);
   assert.match(flowSkill, /3\+.*user-visible states|2\+.*interacting async actors/i);
@@ -718,7 +740,7 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
   assert.match(flowSkill, /not private helper/i);
   assert.match(flowTemplate, /stateDiagram-v2/);
 
-  // Verify scanFlowDrift accepts a multi-state flow doc containing a user-POV stateDiagram-v2 block with slash/dot labels
+  // Verify scanFlowDrift accepts a multi-state flow doc containing a user-POV stateDiagram-v2 block AND backticked slash state names in code sections
   const tmpRepo = mkdtempSync(join(tmpdir(), "m2-flow-statechart-"));
   try {
     const cleanEnv = {
@@ -745,9 +767,12 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
       .replace("# <Flow name>", "# Sync queue")
       .replace("<YYYY-MM-DD>", "2026-12-10")
       .replace("<a user action or a system event> → `<file>` `<function>`", "Edit offline → `src/syncQueue.mjs` `sync`")
-      .replace("1. <step> (`<file>`)\n2. <step> (`<file>`)", "1. Enqueue edit (`src/syncQueue.mjs`)")
-      .replace("| `<path>` | <what it does in this flow> |", "| `src/syncQueue.mjs` | Drives queue state transitions |")
-      .replace("Unit: `<test class or command>`", "Unit: `src/syncQueue.mjs`")
+      .replace(
+        "1. <step> (`<file>`)\n2. <step> (`<file>`)",
+        "1. Enqueue edit and handle `Error/Offline`, `retry/backoff`, `undo/cancel`, and `permission/incognito/locked` (`src/syncQueue.mjs`)",
+      )
+      .replace("| `<path>` | <what it does in this flow> |", "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |")
+      .replace("Unit: `<test class or command>`", "Unit: `src/syncQueue.mjs` (`undo/cancel` and `Error/Offline`)")
       .replace("- [<flow>](<flow>.md)", "- None");
     writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), renderedDoc);
 
@@ -765,7 +790,7 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
   }
 });
 
-test("M2-T4: application-checks.md maps M2 rules/checks and all 6 manifests + CHANGELOG.md include >= 0.5.31", () => {
+test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 local OS paths, and all 6 manifests + CHANGELOG.md include >= 0.5.31", () => {
   const appChecks = read("docs/reference/application-checks.md");
   const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
 
@@ -773,6 +798,20 @@ test("M2-T4: application-checks.md maps M2 rules/checks and all 6 manifests + CH
   assert.match(ruleMap, /stateDiagram-v2|stateful/i);
   for (const id of ["M2-FM1", "M2-CLI1", "M2-ST1", "M2-SC1"]) {
     assert.ok(appChecks.includes(id), `docs/reference/application-checks.md missing application check ${id}`);
+  }
+
+  const localOsPathRe = /\/(?:Users|home|Volumes)\/|C:\\Users\\/;
+  for (const relPath of [
+    "CHANGELOG.md",
+    "docs/reference/application-checks.md",
+    "docs/superpowers/plans/2026-12-10-feature-map-stateful-testing-m2.md",
+    "skills/dev-loop/assets/feature-map.md",
+    "skills/dev-loop/assets/project-profile.md",
+    "skills/dev-loop/references/testing.md",
+    "skills/flow-docs/SKILL.md",
+    "skills/flow-docs/assets/flow-doc.md",
+  ]) {
+    assert.doesNotMatch(read(relPath), localOsPathRe, `${relPath} must not contain local machine OS-username paths`);
   }
 
   const pluginJson = JSON.parse(read("plugin.json"));

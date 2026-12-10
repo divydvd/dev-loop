@@ -10,7 +10,7 @@ const KNOWN_EXTENSIONS = new Set(".kt .kts .java .swift .m .mm .c .cc .cpp .h .h
 const EXTENSIONLESS_FILES = new Set("dockerfile makefile procfile gemfile podfile fastfile brewfile justfile rakefile gradlew mvnw caddyfile vagrantfile".split(" "));
 const KNOWN_DOTFILES = new Set(".gitignore .gitattributes .gitmodules .dockerignore .editorconfig .npmrc .nvmrc .yarnrc .prettierrc .eslintrc .stylelintrc .babelrc .env".split(" "));
 const NON_PATH_WORDS = new Set("none null true false yes no tbd todo n/a".split(" "));
-const SLASH_SHORTHANDS = new Set("n/a true/false false/true yes/no no/yes on/off off/on and/or read/write input/output client/server key/value min/max start/stop pass/fail red/green before/after open/close sync/async http/https tcp/udp ci/cd i/o ui/ux r/w".split(" "));
+const SLASH_SHORTHANDS = new Set("n/a true/false false/true yes/no no/yes on/off off/on and/or read/write input/output client/server key/value min/max start/stop pass/fail red/green before/after open/close sync/async http/https tcp/udp ci/cd i/o ui/ux r/w error/offline retry/backoff undo/cancel permission/incognito/locked buffer/selection/undo sync/queue quota/entitlement parser/serializer ledger/session".split(" "));
 const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|multipart|font)\//i;
 const GIT_REF_PREFIX_RE = /^(?:origin|upstream|refs\/heads|refs\/tags|refs\/remotes)\//;
 const toPosix = (p) => p.replace(/\\/g, "/");
