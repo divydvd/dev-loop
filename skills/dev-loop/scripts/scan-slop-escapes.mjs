@@ -9,7 +9,7 @@ import { isProductionFile } from "./prepare-review-panel.mjs";
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 const HASH_COMMENT_FILE_RE = /(?:^|\/)(?:Dockerfile|Makefile|CMakeLists\.txt)$|\.(?:py|pyi|sh|bash|zsh|rb|pl|pm|r|ya?ml|conf|ini|cfg|env|mk|cmake)$/i;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/g;
-const LABELED_SECRET_RE = /(?:\b(Bearer|Basic)\s+|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)(?:\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*["'`]|["']?\s*[:=]\s*["'`]?)))(?![A-Za-z_$][A-Za-z0-9_$.]*\s*\()(?![A-Za-z0-9_$.<>[\]?&'|: ]*\s*=\s*[A-Za-z0-9_$"'`([{])[^\s"'`,;()]{8,}/gi;
+const LABELED_SECRET_RE = /(?:\b(Bearer|Basic)\s+|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)(?:\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*["'`]|["']?\s*(?:=\s*["'`]?|:\s*(?:["'`]|(?![A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*[A-Za-z0-9_$"'`([{]))))))(?![A-Za-z_$][A-Za-z0-9_$.]*\s*\()[^\s"'`,;()]{8,}/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
 const CODE_SUPPRESSION_RE = /(?:@(?:\w+:)?Suppress(?:Warnings)?\b|#!?\[allow\()/;
 const COMMENT_SUPPRESSION_RE = /\b(?:eslint-disable(?:-next-line|-line)?|biome-ignore|nolint|noinspection|noqa)\b|@ts-(?:ignore|expect-error)\b|\btype:\s*ignore\b/;
