@@ -25,6 +25,6 @@ Map each user-visible feature from the user's point of view so every agent exerc
 - **Entry path (user POV):** `<1. Open surface -> 2. Activate control -> 3. Complete user action>`.
 - **Stable selectors:** `<exact testTag, accessibilityIdentifier, accessibilityLabel, contentDescription, or ARIA role + name; record any temporary Test tool feedback gap>`.
 - **States to exercise:** `empty`, `loading`, `happy path`, `error/offline`, `permission/incognito/locked` boundary, `undo/cancel`.
-- **Verification CLI command:** `(<verify-cli> doctor || exit $?; rc=0; { <verify-cli> launch && <verify-cli> drive <FM-01>; } || rc=$?; <verify-cli> evidence || { ec=$?; [ "$rc" -eq 0 ] && rc=$ec; true; }; <verify-cli> cleanup || { ec=$?; [ "$rc" -eq 0 ] && rc=$ec; true; }; exit "$rc")`
+- **Verification CLI command:** `(<verify-cli> doctor || exit $?; rc=0; cleaned=0; finish() { [ "$cleaned" -eq 1 ] && return; cleaned=1; trap '' INT TERM; <verify-cli> evidence || { ec=$?; [ "$rc" -eq 0 ] && rc=$ec; true; }; <verify-cli> cleanup || { ec=$?; [ "$rc" -eq 0 ] && rc=$ec; true; }; }; trap 'finish; exit "$rc"' EXIT; trap 'rc=143; finish; exit "$rc"' TERM; trap 'rc=130; finish; exit "$rc"' INT; { <verify-cli> launch && <verify-cli> drive <FM-01>; } || rc=$?)`
 - **Required proof:** `<structured state/log assertion + screenshots + complete Step-6 HEAD happy-flow video saved outside the repo>`.
 - **Known gotchas:** `<keyboard focus theft, IME visibility, auth boundary, or platform timing rules>`.

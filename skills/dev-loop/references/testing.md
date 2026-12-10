@@ -86,7 +86,7 @@ For projects with UI, device, browser, or server flows, expose or follow a light
 - `doctor`: preflight the environment, check single device or server readiness and unlocked state, and exit `2` on `BLOCKED` (`0` when ready, `1` on check failure). Note: `doctor` exits `2` on `BLOCKED` so callers separate missing prerequisites from product failures.
 - `launch`: build, install, or open the target under a safe identity check (package name, version, or bound local port and origin).
 - `drive <feature-id>`: exercise the feature from its user-POV entry path through stable selectors using synthetic data across required states (`empty`, `loading`, `happy path`, `error/offline`, `permission/incognito/locked` boundary, `undo/cancel`).
-- `evidence`: capture structured assertions, logs or reason codes, validated-screen screenshots, and the final Step-6 happy-flow video in a folder outside the repo.
+- `evidence`: capture structured assertions and logs or reason codes (plus validated-screen screenshots and the final Step-6 happy-flow video for visible UI, browser, or device flows) in a folder outside the repo.
 - `cleanup`: restore test settings and synthetic data, release device or server grants, and stop only recorded child PIDs (`kill <pid>`) without deleting saved evidence and without name-based `pkill` or `killall`. After `doctor` passes, run `evidence` and `cleanup` unconditionally (`finally` or `trap`) even when `launch` or `drive` fails, while preserving the first non-zero exit code.
 
 ## Assess relevant categories

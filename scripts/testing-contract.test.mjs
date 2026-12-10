@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -609,7 +609,7 @@ test("happy-flow video is required for visible-flow readiness while privacy/host
   }
 });
 
-test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay on-demand (+0 startup bytes, <= 5.5 KB)", () => {
+test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay on-demand (+0 startup bytes, <= 5.5 KB)", async () => {
   const featureMap = read("skills/dev-loop/assets/feature-map.md");
   const core = read("com.github.copilot/rules/core.mdc");
   const contextDoc = read("dev-loop-context.md");
@@ -665,7 +665,13 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
         'case "$1" in',
         '  doctor) exit "${DOCTOR_EC:-0}" ;;',
         '  launch) exit "${LAUNCH_EC:-0}" ;;',
-        '  drive) exit "${DRIVE_EC:-0}" ;;',
+        '  drive)',
+        '    if [ -n "${DRIVE_READY_FILE:-}" ]; then',
+        '      : > "$DRIVE_READY_FILE"',
+        '      while :; do sleep 0.05; done',
+        '    fi',
+        '    exit "${DRIVE_EC:-0}"',
+        '    ;;',
         '  evidence) exit "${EVIDENCE_EC:-0}" ;;',
         '  cleanup) exit "${CLEANUP_EC:-0}" ;;',
         "esac",
@@ -674,10 +680,10 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
       { mode: 0o755 },
     );
     const snippet = cliLineMatch[1].replaceAll("<verify-cli>", `"${driverPath}"`).replaceAll("<FM-01>", "FM-01");
-    const runSnippet = (extraEnv) => {
+    const runSnippet = (extraEnv, shellFlags = "-ec") => {
       rmSync(logPath, { force: true });
       try {
-        execFileSync("sh", ["-ec", `${snippet}\necho AFTER >> "$CALLS_LOG"`], {
+        execFileSync("sh", [shellFlags, `${snippet}\necho AFTER >> "$CALLS_LOG"`], {
           env: { ...process.env, CALLS_LOG: logPath, ...extraEnv },
           stdio: "ignore",
         });
@@ -690,9 +696,44 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
 
     assert.deepEqual(runSnippet({ DOCTOR_EC: "2" }), { code: 2, calls: ["doctor"] });
     assert.deepEqual(runSnippet({ DRIVE_EC: "1" }), { code: 1, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1", CLEANUP_EC: "4" }), {
+      code: 1,
+      calls: ["doctor", "launch", "drive", "evidence", "cleanup"],
+    });
     assert.deepEqual(runSnippet({ EVIDENCE_EC: "3" }), { code: 3, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
     assert.deepEqual(runSnippet({ CLEANUP_EC: "4" }), { code: 4, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
     assert.deepEqual(runSnippet({}), { code: 0, calls: ["doctor", "launch", "drive", "evidence", "cleanup", "AFTER"] });
+    // Under non-errexit caller shell (sh -c), a failing subshell must not exit the caller shell
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1" }, "-c"), {
+      code: 0,
+      calls: ["doctor", "launch", "drive", "evidence", "cleanup", "AFTER"],
+    });
+
+    // Sending SIGTERM to the verification process group during drive must still run evidence and cleanup
+    rmSync(logPath, { force: true });
+    const readyFile = join(tmpBin, "drive.ready");
+    const sigResult = await new Promise((resolve, reject) => {
+      const child = spawn("sh", ["-c", `trap ":" TERM; ${snippet}; echo "RC=$?" >> "$CALLS_LOG"`], {
+        detached: true,
+        env: { ...process.env, CALLS_LOG: logPath, DRIVE_READY_FILE: readyFile },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child.stdout.resume();
+      child.stderr.resume();
+      child.on("error", reject);
+      const poll = setInterval(() => {
+        if (existsSync(readyFile)) {
+          clearInterval(poll);
+          process.kill(-child.pid, "SIGTERM");
+        }
+      }, 15);
+      child.on("close", (code, signal) => {
+        clearInterval(poll);
+        const calls = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+        resolve({ code, signal, calls });
+      });
+    });
+    assert.deepEqual(sigResult.calls, ["doctor", "launch", "drive", "evidence", "cleanup", "RC=143"]);
   } finally {
     rmSync(tmpBin, { recursive: true, force: true });
   }
@@ -737,7 +778,13 @@ test("M2-T2: testing.md defines on-demand feature-map loading, same-PR maintenan
   assert.match(cliSection, /safe identity check|identity check/i, "launch must check target identity safely");
   assert.match(cliSection, /stable selectors.*synthetic data|synthetic data.*stable selectors/is, "drive must use stable selectors and synthetic data");
   assert.match(cliSection, /permission\/incognito\/locked/i, "drive must cover permission/incognito/locked boundaries");
-  assert.match(cliSection, /outside the repo/i, "evidence must stay outside the repo");
+  const evidenceLine = cliSection.split("- `evidence`:")[1]?.split("\n")[0] ?? "";
+  assert.match(evidenceLine, /outside the repo/i, "evidence must stay outside the repo");
+  assert.match(
+    evidenceLine,
+    /visible\s+(?:UI|flow)|for\s+(?:UI|visible)/i,
+    "evidence must scope screenshots and happy-flow video to visible UI/browser/device flows so headless server flows are not blocked",
+  );
 
   const cleanupLine = cliSection.split("- `cleanup`:")[1] ?? "";
   assert.match(cleanupLine, /release.*grants/i, "cleanup must release device or server grants");
@@ -814,7 +861,7 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
       .replace("<a user action or a system event> → `<file>` `<function>`", "Edit offline → `src/syncQueue.mjs` `sync`")
       .replace(
         "1. <step> (`<file>`)\n2. <step> (`<file>`)",
-        "1. Enqueue edit and handle `Error/Offline`, `retry/backoff`, `undo/cancel`, and `permission/incognito/locked` (`src/syncQueue.mjs`)",
+        "1. Enqueue edit and handle `Error/Offline`, `retry/backoff`, `undo/cancel`, `buffer/selection/undo`, and `permission/incognito/locked` (`src/syncQueue.mjs`)",
       )
       .replace("| `<path>` | <what it does in this flow> |", "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |")
       .replace("Unit: `<test class or command>`", "Unit: `src/syncQueue.mjs` (`undo/cancel` and `Error/Offline`)")
@@ -834,11 +881,11 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
     // Explicit Key files rows (| `sync/queue` |) and ./error/offline/ path markers must still be tracked as real paths
     const docWithExplicitDir = renderedDoc.replace(
       "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |",
-      "| `src/syncQueue.mjs` | Drives transitions |\n| `sync/queue` | Missing directory |\n| `./error/offline/` | Explicit relative path |",
+      "| `src/syncQueue.mjs` | Drives transitions |\n| `sync/queue` | Missing directory |\n| `error/offline` | Bare explicit Key files path |\n| `./retry/backoff/` | Explicit relative path |",
     );
     writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), docWithExplicitDir);
     const explicitReport = scanFlowDrift({ repoRoot: tmpRepo });
-    assert.deepEqual(explicitReport.docs[0].deadRefs.sort(), ["error/offline", "sync/queue"]);
+    assert.deepEqual(explicitReport.docs[0].deadRefs.sort(), ["error/offline", "retry/backoff", "sync/queue"]);
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }
@@ -858,6 +905,7 @@ test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 loca
   assert.match(m2Fm1Row, /accessibilityLabel/);
   assert.match(m2Fm1Row, /same PR/i);
   assert.match(m2Cli1Row, /finally|trap/i);
+  assert.match(m2Cli1Row, /visible\s+(?:UI|flow)|for\s+(?:UI|visible)/i);
 
   const localOsPathRe = /\/(?:Users|home|Volumes)\/|C:\\Users\\/;
   for (const relPath of [
