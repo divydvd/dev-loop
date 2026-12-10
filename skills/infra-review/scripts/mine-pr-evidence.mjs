@@ -100,34 +100,20 @@ export function parseChecklist(markdownText) {
 function selectGraduationReadyRules(activeRules) {
   return activeRules
     .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && /`[^`]+`|\*\*/.test(`${r.triggers} ${r.check}`))
-    .map((r) => ({ id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, confirmedCatches: r.confirmedCatches, sourcePrs: r.sourcePrs }));
-}
-
-function classifyMechanicalPattern(text) {
-  for (const [kind, re] of MECHANICAL_PATTERNS) {
-    if (re.test(text)) return kind;
-  }
-  return null;
+    .map(({ id, domain, triggers, check, confirmedCatches, sourcePrs }) => ({ id, domain, triggers, check, confirmedCatches, sourcePrs }));
 }
 
 function extractMechanicalCandidates(addressedThreads, fixupSignals) {
   const seen = new Set(), out = [];
   const pushCandidate = (pr, path, probeText, summarySource) => {
     if (!pr || !path || out.length >= MAX_MECHANICAL_CANDIDATES) return;
-    const patternKind = classifyMechanicalPattern(probeText);
-    if (!patternKind) return;
-    const key = `${pr}:${path}:${patternKind}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const summary = sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200);
-    out.push({ untrusted: true, pr, path, patternKind, summary });
+    const hit = MECHANICAL_PATTERNS.find(([, re]) => re.test(probeText));
+    if (!hit || seen.has(`${pr}:${path}:${hit[0]}`)) return;
+    seen.add(`${pr}:${path}:${hit[0]}`);
+    out.push({ untrusted: true, pr, path, patternKind: hit[0], summary: sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200) });
   };
-  for (const f of fixupSignals) {
-    pushCandidate(f.prNumber, f.prodFiles[0] || "", `${f.title}\n${f.body}\n${f.diff || ""}`, `${f.title} — ${f.body}`.trim());
-  }
-  for (const t of addressedThreads) {
-    pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}`, t.body);
-  }
+  for (const f of fixupSignals) pushCandidate(f.prNumber, f.prodFiles[0] || "", `${f.title}\n${f.body}\n${f.diff || ""}`, `${f.title} — ${f.body}`.trim());
+  for (const t of addressedThreads) pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}`, t.body);
   return out;
 }
 
