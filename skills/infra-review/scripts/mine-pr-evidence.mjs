@@ -98,19 +98,26 @@ export function parseChecklist(markdownText) {
 }
 
 function hasConcreteTrigger(triggers) {
-  const parts = String(triggers || "").split(",").map((s) => s.replace(/`/g, "").trim()).filter(Boolean);
-  return parts.some((tok) => !/^(?:\*+|\*\*\/\*|-|all|none)$/i.test(tok) && (/[/*.]/.test(tok) || /`[^`]+`/.test(triggers)));
+  return String(triggers || "").split(",").map((s) => s.replace(/`/g, "").trim()).filter(Boolean)
+    .some((tok) => !/^(?:\*+|\*\*\/\*|-|all|none)$/i.test(tok) && (/[/*.]/.test(tok) || /`[^`]+`/.test(triggers)));
 }
-
-function selectGraduationReadyRules(activeRules) {
-  return activeRules
-    .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && hasConcreteTrigger(r.triggers))
-    .map(({ id, domain, triggers, check, confirmedCatches, sourcePrs }) => ({ id, domain, triggers, check, confirmedCatches, sourcePrs }));
+const selectGraduationReadyRules = (activeRules) => activeRules
+  .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && hasConcreteTrigger(r.triggers))
+  .map(({ id, domain, triggers, check, confirmedCatches, sourcePrs }) => ({ id, domain, triggers, check, confirmedCatches, sourcePrs }));
+function cleanHeaderPath(raw) {
+  const s = raw.replace(/\r$/, "").trim();
+  if (!(s.startsWith('"') && s.endsWith('"'))) return s.replace(/^[ab]\//, "");
+  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
+  for (let i = 1; i < s.length - 1; i += 1) {
+    const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
+    if (o) { bytes.push(parseInt(o[0], 8)); i += o[0].length; }
+    else if (s[i] === "\\") { const c = s[++i] ?? ""; bytes.push(...(c in esc ? [esc[c]] : Buffer.from(c))); }
+    else bytes.push(...Buffer.from(s[i]));
+  }
+  return Buffer.from(bytes).toString("utf8").replace(/^[ab]\//, "");
 }
-
 function extractMechanicalCandidates(addressedThreads, fixupSignals) {
   const seen = new Set(), out = [];
-  const cleanHeaderPath = (raw) => raw.trim().replace(/^"(.*)"$/, (_, s) => s.replace(/\\(["\\tnr])/g, (__, c) => ({ t: "\t", n: "\n", r: "\r" }[c] ?? c))).replace(/^[ab]\//, "");
   const pushCandidate = (pr, path, probeText, summarySource) => {
     if (!pr || !path || !isProductionPath(path) || out.length >= MAX_MECHANICAL_CANDIDATES) return;
     const hit = MECHANICAL_PATTERNS.find(([, re]) => re.test(probeText));
@@ -120,19 +127,26 @@ function extractMechanicalCandidates(addressedThreads, fixupSignals) {
   };
   for (const f of fixupSignals) {
     const summary = `${f.title} — ${f.body}`.trim();
-    let curPath = "", curLines = [];
-    const flushDiffFile = () => { if (curPath && curLines.length) pushCandidate(f.prNumber, curPath, curLines.join("\n"), summary); curPath = ""; curLines = []; };
+    let curPath = "", curLines = [], oldRem = 0, newRem = 0;
+    const flush = () => { if (curPath && curLines.length) pushCandidate(f.prNumber, curPath, curLines.join("\n"), summary); curPath = ""; curLines = []; oldRem = 0; newRem = 0; };
     for (const line of String(f.diff || "").split("\n")) {
-      if (line.startsWith("diff --git ")) flushDiffFile();
+      if (oldRem > 0 || newRem > 0) {
+        if (line.startsWith("+") && newRem > 0) { curLines.push(line.slice(1)); newRem -= 1; continue; }
+        if (line.startsWith("-") && oldRem > 0) { curLines.push(line.slice(1)); oldRem -= 1; continue; }
+        if (line.startsWith(" ") || (line === "" && oldRem > 0 && newRem > 0)) { if (oldRem > 0) oldRem -= 1; if (newRem > 0) newRem -= 1; continue; }
+        if (line.startsWith("\\")) continue;
+        oldRem = 0; newRem = 0;
+      }
+      if (line.startsWith("diff --git ")) flush();
       else if (line.startsWith("--- ") && !curPath) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
       else if (line.startsWith("+++ ")) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
-      else if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) curLines.push(line.slice(1));
+      else if (line.startsWith("@@ ")) { const m = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/); if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; newRem = m[2] === undefined ? 1 : +m[2]; } }
     }
-    flushDiffFile();
+    flush();
     if (f.prodFiles.length === 1) pushCandidate(f.prNumber, f.prodFiles[0], `${f.title}\n${f.body}`, summary);
   }
   for (const t of addressedThreads) {
-    const hunkAdded = String(t.diffHunk || "").split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).join("\n");
+    const hunkAdded = String(t.diffHunk || "").split("\n").filter((l) => l.startsWith("+") && !/^\+\+\+ (?:"?[ab]\/|\/dev\/null)/.test(l)).join("\n");
     pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}\n${hunkAdded}`, t.body);
   }
   return out;

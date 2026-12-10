@@ -1271,15 +1271,17 @@ test("T12: attributes fix-up mechanicalCandidates per diff file and skips ambigu
   const repoDir = initGitRepo();
   try {
     writeFileSync(join(repoDir, "src/a.ts"), "export const a = 1;\n");
-    writeFileSync(join(repoDir, "src/worker.ts"), "export function run() {\n  setTimeout(run, 250);\n}\n");
+    writeFileSync(join(repoDir, "src/worker.ts"), "let counter = 0;\nexport function run() {\n  setTimeout(run, 250);\n  return counter;\n}\n");
+    writeFileSync(join(repoDir, "src/caf\u00e9.ts"), "export function brew() {\n  setTimeout(brew, 250);\n}\n");
     git(repoDir, ["add", "."]);
-    git(repoDir, ["commit", "-m", "feat: add a and worker"]);
+    git(repoDir, ["commit", "-m", "feat: add a, worker, and café"]);
     const baseOid = git(repoDir, ["rev-parse", "HEAD"]);
 
     writeFileSync(join(repoDir, "src/a.ts"), "export const a = 2;\n");
-    writeFileSync(join(repoDir, "src/worker.ts"), "export function run() {\n  queueMicrotask(run);\n}\n");
+    writeFileSync(join(repoDir, "src/worker.ts"), "let counter = 0;\n++ counter;\nexport function run() {\n  queueMicrotask(run);\n  return counter;\n}\n");
+    writeFileSync(join(repoDir, "src/caf\u00e9.ts"), "export function brew() {\n  queueMicrotask(brew);\n}\n");
     git(repoDir, ["add", "."]);
-    git(repoDir, ["commit", "-m", "fix: stabilize worker sync"]);
+    git(repoDir, ["commit", "-m", "fix: stabilize worker and café sync"]);
     const fixOid = git(repoDir, ["rev-parse", "HEAD"]);
 
     const packet = minePrEvidence({
@@ -1290,24 +1292,26 @@ test("T12: attributes fix-up mechanicalCandidates per diff file and skips ambigu
       prs: [
         {
           number: 900,
-          title: "feat: add a and worker",
+          title: "feat: add a, worker, and café",
           body: "",
           mergedAt: "2026-11-09T10:00:00Z",
           headRefOid: baseOid,
           files: [
             { path: "src/a.ts", additions: 1, deletions: 0 },
-            { path: "src/worker.ts", additions: 3, deletions: 0 },
+            { path: "src/worker.ts", additions: 5, deletions: 0 },
+            { path: "src/café.ts", additions: 3, deletions: 0 },
           ],
         },
         {
           number: 901,
-          title: "fix: stabilize worker sync",
+          title: "fix: stabilize worker and café sync",
           body: "Fixes #900.",
           mergedAt: "2026-11-12T10:00:00Z",
           headRefOid: fixOid,
           files: [
             { path: "src/a.ts", additions: 1, deletions: 1 },
-            { path: "src/worker.ts", additions: 1, deletions: 1 },
+            { path: "src/worker.ts", additions: 2, deletions: 1 },
+            { path: "src/café.ts", additions: 1, deletions: 1 },
           ],
         },
         {
@@ -1330,7 +1334,10 @@ test("T12: attributes fix-up mechanicalCandidates per diff file and skips ambigu
 
     assert.deepEqual(
       packet.mechanicalCandidates.map((c) => ({ pr: c.pr, path: c.path, patternKind: c.patternKind })),
-      [{ pr: 901, path: "src/worker.ts", patternKind: "banned-call-or-timer" }],
+      [
+        { pr: 901, path: "src/café.ts", patternKind: "banned-call-or-timer" },
+        { pr: 901, path: "src/worker.ts", patternKind: "banned-call-or-timer" },
+      ],
     );
   } finally {
     rmSync(repoDir, { recursive: true, force: true });

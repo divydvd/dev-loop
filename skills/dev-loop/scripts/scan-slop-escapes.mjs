@@ -18,12 +18,7 @@ const DELAY_CALL_RE = /\b(?:setTimeout|postDelayed|requestAnimationFrame|request
 const EXCUSE_WORDS_RE = /\b(?:workaround|hack|temporary\s+fix|fine\s+for\s+now|do\s+not\s+remove|don't\s+remove|too\s+risky\s+to|kludge)\b/i;
 const TIMING_RACE_COMMENT_RE = /\b(?:race|flicker|wait\s+for|settle|frame|focus|timing)\b/i;
 const JS_REGEX_KW_RE = /\b(?:return|case|throw|typeof|void|delete|in|of|yield|await)$/, REGEX_PRECEDERS = "=(,[!&|:?;{+-*~^%";
-const REMEDIATIONS = {
-  "suppression-added": "Fix the underlying type, lint, or nullability fault instead of adding a suppression directive (cite an upstream tracker URL/ID only for verified external platform bugs).",
-  "symptom-delay-hack": "Replace fixed timer/sleep delays with deterministic state, lifecycle, callback, or coroutine synchronization.",
-  "excuse-comment": "Fix the root cause and state the verified invariant instead of leaving an unanchored workaround/hack comment.",
-  "comment-bloat-block": "Remove line-by-line narration comments (>=5 consecutive comment lines); keep code self-explanatory or extract a named helper.",
-};
+const REMEDIATIONS = { "suppression-added": "Fix the underlying type, lint, or nullability fault instead of adding a suppression directive (cite an upstream tracker URL/ID only for verified external platform bugs).", "symptom-delay-hack": "Replace fixed timer/sleep delays with deterministic state, lifecycle, callback, or coroutine synchronization.", "excuse-comment": "Fix the root cause and state the verified invariant instead of leaving an unanchored workaround/hack comment.", "comment-bloat-block": "Remove line-by-line narration comments (>=5 consecutive comment lines); keep code self-explanatory or extract a named helper." };
 function runGit(repoRoot, args) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
   return execFileSync("git", args, { cwd: repoRoot, env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
@@ -44,16 +39,26 @@ export function sanitizeSnippet(raw, maxChars = 160) {
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 
-function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, stack: [] }) {
+function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, inQuote: "", stack: [] }) {
   const line = String(rawLine ?? "").slice(0, 4096), allowHash = HASH_COMMENT_FILE_RE.test(relPath);
   const isRust = /\.rs$/i.test(relPath), isJs = /\.[cm]?[jt]sx?$/i.test(relPath);
-  let code = "", lastSig = "", inBlock = !allowHash && Boolean(state.inBlock);
+  let code = "", lastSig = "", inBlock = !allowHash && Boolean(state.inBlock), inQuote = state.inQuote || "";
   const stack = isJs && Array.isArray(state.stack) ? [...state.stack] : [], comments = [];
+  const scanStr = (q, idx) => {
+    let esc = false;
+    for (; idx < line.length; idx += 1) { if (esc) esc = false; else if (line[idx] === "\\") esc = true; else if (line[idx] === q) return { idx, closed: true, esc: false }; }
+    return { idx, closed: false, esc };
+  };
   for (let i = 0; i < line.length; i += 1) {
     if (inBlock) {
       const end = line.indexOf("*/", i);
       if (end < 0) { comments.push(line.slice(i)); break; }
       comments.push(line.slice(i, end + 2)); i = end + 1; inBlock = false; continue;
+    }
+    if (inQuote) {
+      const s = scanStr(inQuote, i);
+      if (!s.closed) { inQuote = s.esc ? inQuote : ""; break; }
+      i = s.idx; inQuote = ""; code += " "; lastSig = '"'; continue;
     }
     if (stack.at(-1) === "tmpl") {
       if (line[i] === "\\") i += 1;
@@ -65,25 +70,22 @@ function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, s
     if (isJs && ch === "`") { stack.push("tmpl"); continue; }
     if (isJs && typeof stack.at(-1) === "number") {
       if (ch === "{") stack[stack.length - 1] += 1;
-      else if (ch === "}") {
-        if (stack.at(-1) === 0) { stack[stack.length - 1] = "tmpl"; code += " "; lastSig = ")"; continue; }
-        stack[stack.length - 1] -= 1;
-      }
+      else if (ch === "}") { if (stack.at(-1) === 0) { stack[stack.length - 1] = "tmpl"; code += " "; lastSig = ")"; continue; } stack[stack.length - 1] -= 1; }
     }
     if (ch === "'" && isRust) {
       const m = line.slice(i).match(/^'(?:\\.|[^'\\])'/);
       if (m) { code += " "; lastSig = "'"; i += m[0].length - 1; } else { code += ch; lastSig = ch; }
     } else if (ch === '"' || ch === "'" || ch === "`") {
-      for (i += 1; i < line.length && line[i] !== ch; i += 1) if (line[i] === "\\") i += 1;
-      code += " "; lastSig = '"';
+      const s = scanStr(ch, i + 1);
+      i = s.idx; code += " "; lastSig = '"';
+      if (!s.closed && ch !== "`" && s.esc) inQuote = ch;
     } else if (!allowHash && ch === "/" && next === "/") { comments.push(line.slice(i)); break; }
     else if (!allowHash && ch === "/" && next === "*") {
       const end = line.indexOf("*/", i + 2);
       if (end < 0) { comments.push(line.slice(i)); inBlock = true; break; }
       comments.push(line.slice(i, end + 2)); i = end + 1;
-    } else if (allowHash && ch === "#" && next !== "!" && next !== "[" && (i === 0 || /\s/.test(line[i - 1]))) {
-      comments.push(line.slice(i)); break;
-    } else if (ch === "/" && (lastSig === "" || REGEX_PRECEDERS.includes(lastSig) || JS_REGEX_KW_RE.test(code.trimEnd()))) {
+    } else if (allowHash && ch === "#" && next !== "!" && next !== "[" && (i === 0 || /\s/.test(line[i - 1]))) { comments.push(line.slice(i)); break; }
+    else if (ch === "/" && (lastSig === "" || REGEX_PRECEDERS.includes(lastSig) || JS_REGEX_KW_RE.test(code.trimEnd()))) {
       let j = i + 1;
       const maxJ = Math.min(line.length, i + 512);
       for (let inClass = false; j < maxJ; j += 1) {
@@ -99,9 +101,8 @@ function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, s
       } else { code += ch; lastSig = ch; }
     } else { code += ch; if (!/\s/.test(ch)) lastSig = ch; }
   }
-  return { code, commentText: comments.join(" "), state: { inBlock, stack } };
+  return { code, commentText: comments.join(" "), state: { inBlock, inQuote, stack } };
 }
-
 function readPostImageLines(realRepoRoot, head, relPath) {
   try {
     if (head !== "WORKTREE") return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
@@ -116,10 +117,10 @@ function unquoteGitPath(raw) {
   if (!(s.startsWith('"') && s.endsWith('"'))) return s.trim();
   const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
   for (let i = 1; i < s.length - 1; i += 1) {
-    if (s[i] !== "\\") { bytes.push(...Buffer.from(s[i])); continue; }
-    const oct = s.slice(i + 1).match(/^[0-7]{1,3}/);
-    if (oct) { bytes.push(parseInt(oct[0], 8)); i += oct[0].length; }
-    else { const c = s[++i] ?? ""; bytes.push(...(c in esc ? [esc[c]] : Buffer.from(c))); }
+    const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
+    if (o) { bytes.push(parseInt(o[0], 8)); i += o[0].length; }
+    else if (s[i] === "\\") { const c = s[++i] ?? ""; bytes.push(...(c in esc ? [esc[c]] : Buffer.from(c))); }
+    else bytes.push(...Buffer.from(s[i]));
   }
   return Buffer.from(bytes).toString("utf8");
 }
@@ -130,11 +131,7 @@ function parseUnifiedZeroDiff(diffText) {
     if (oldRem > 0 || newRem > 0) {
       if (rawLine.startsWith("-") && oldRem > 0) { oldRem -= 1; continue; }
       if (rawLine.startsWith("+") && newRem > 0) {
-        if (currentFile) {
-          let list = addedByFile.get(currentFile);
-          if (!list) addedByFile.set(currentFile, (list = []));
-          list.push({ line: nextLine, text: rawLine.slice(1) });
-        }
+        if (currentFile) { let l = addedByFile.get(currentFile); if (!l) addedByFile.set(currentFile, (l = [])); l.push({ line: nextLine, text: rawLine.slice(1) }); }
         nextLine += 1; newRem -= 1; continue;
       }
       if (rawLine.startsWith("\\")) continue;
@@ -142,12 +139,19 @@ function parseUnifiedZeroDiff(diffText) {
     }
     if (rawLine.startsWith("diff --git ")) { currentFile = null; nextLine = 0; }
     else if (rawLine.startsWith("+++ ")) { const t = unquoteGitPath(rawLine.slice(4)); currentFile = t === "/dev/null" ? null : t.startsWith("b/") ? t.slice(2) : t; }
-    else if (rawLine.startsWith("@@ ")) {
-      const m = rawLine.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-      if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; nextLine = +m[2]; newRem = m[3] === undefined ? 1 : +m[3]; }
-    }
+    else if (rawLine.startsWith("@@ ")) { const m = rawLine.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/); if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; nextLine = +m[2]; newRem = m[3] === undefined ? 1 : +m[3]; } }
   }
   return addedByFile;
+}
+function stripAbortTimeout(code) {
+  let out = "", last = 0, m;
+  for (const re = /\bAbortSignal\.timeout\s*\(/g; (m = re.exec(code)); ) {
+    out += code.slice(last, m.index);
+    let i = m.index + m[0].length;
+    for (let d = 1; i < code.length && d > 0; i += 1) d += code[i] === "(" ? 1 : code[i] === ")" ? -1 : 0;
+    last = re.lastIndex = i;
+  }
+  return out + code.slice(last);
 }
 function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   const findings = [], allowHash = HASH_COMMENT_FILE_RE.test(relPath);
@@ -155,7 +159,7 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
     const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), severity = strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
     findings.push({ file: relPath, line, ruleId, severity, citedExternalRef, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true });
   };
-  let runLines = [], lexState = { inBlock: false, stack: [] }, carryRef = "";
+  let runLines = [], lexState = { inBlock: false, inQuote: "", stack: [] }, carryRef = "";
   const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, ""); runLines = []; };
   const parsedLines = postImageLines.map((raw) => {
     const r = splitCodeAndComments(raw, relPath, lexState), out = { ...r, prevRef: carryRef };
@@ -165,7 +169,7 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   });
   for (const entry of addedEntries) {
     const { line, text } = entry, { code, commentText, prevRef = "" } = parsedLines[line - 1] ?? splitCodeAndComments(text, relPath);
-    const commentRefs = `${prevRef} ${commentText}`, delayCode = code.replace(/\bAbortSignal\.timeout\s*\([^)]*\)/g, "");
+    const commentRefs = `${prevRef} ${commentText}`, delayCode = stripAbortTimeout(code);
     const hasSuppression = CODE_SUPPRESSION_RE.test(code) || COMMENT_SUPPRESSION_RE.test(commentText);
     if (hasSuppression) pushFinding(line, "suppression-added", text, commentRefs);
     if (DELAY_CALL_RE.test(delayCode) && (/\b\d+\b/.test(delayCode) || TIMING_RACE_COMMENT_RE.test(commentRefs))) pushFinding(line, "symptom-delay-hack", text, commentRefs);
@@ -209,12 +213,10 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false 
 }
 function parseCliArgs(argv) {
   const opts = { repoRoot: process.cwd(), base: "", head: "HEAD", strict: false, json: false };
-  const readVal = (i, flag) => { const v = argv[i + 1]; if (!v || v.startsWith("-")) throw new Error(`Missing or invalid value for ${flag}`); return v; };
+  const valMap = { "--repo-root": "repoRoot", "--base": "base", "--head": "head" };
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--repo-root") opts.repoRoot = readVal(i++, arg);
-    else if (arg === "--base") opts.base = readVal(i++, arg);
-    else if (arg === "--head") opts.head = readVal(i++, arg);
+    const arg = argv[i], key = valMap[arg];
+    if (key) { const v = argv[++i]; if (!v || v.startsWith("-")) throw new Error(`Missing or invalid value for ${arg}`); opts[key] = v; }
     else if (arg === "--strict") opts.strict = true;
     else if (arg === "--json") opts.json = true;
     else throw new Error(`Unknown argument: ${arg}`);
@@ -226,11 +228,8 @@ export function runScanSlopEscapesCli(argv = process.argv.slice(2), io = {}) {
   try {
     const opts = parseCliArgs(argv), res = scanSlopEscapes(opts);
     if (opts.json) stdout(JSON.stringify(res, null, 2));
-    else if (res.findings.length === 0) stdout(`scan-slop-escapes (${res.mode}): clean (${res.scannedFilesCount} file(s) scanned)`);
-    else {
-      stdout(`scan-slop-escapes (${res.mode}): ${res.findingsCount} finding(s) across ${res.scannedFilesCount} file(s)`);
-      for (const f of res.findings) stdout(`- ${f.file}:${f.line} [${f.ruleId}, ${f.severity}, citedExternalRef=${f.citedExternalRef}] ${f.snippet}\n  Fix: ${f.remediation}`);
-    }
+    else if (!res.findings.length) stdout(`scan-slop-escapes (${res.mode}): clean (${res.scannedFilesCount} file(s) scanned)`);
+    else { stdout(`scan-slop-escapes (${res.mode}): ${res.findingsCount} finding(s) across ${res.scannedFilesCount} file(s)`); for (const f of res.findings) stdout(`- ${f.file}:${f.line} [${f.ruleId}, ${f.severity}, citedExternalRef=${f.citedExternalRef}] ${f.snippet}\n  Fix: ${f.remediation}`); }
     return opts.strict && res.blockingCount > 0 ? 1 : 0;
   } catch (err) { stderr(`scan-slop-escapes error: ${err instanceof Error ? err.message : String(err)}`); return 2; }
 }
