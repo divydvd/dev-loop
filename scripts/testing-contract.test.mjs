@@ -604,5 +604,80 @@ test("happy-flow video is required for visible-flow readiness while privacy/host
   }
 });
 
+test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay on-demand (+0 startup bytes, <= 5.5 KB)", () => {
+  const featureMap = read("skills/dev-loop/assets/feature-map.md");
+  const core = read("com.github.copilot/rules/core.mdc");
+  const contextDoc = read("dev-loop-context.md");
+  const currentProfile = read("skills/dev-loop/assets/project-profile.md");
+
+  assert.ok(featureMap.length > 0, "missing skills/dev-loop/assets/feature-map.md");
+  assert.equal(core.trimEnd().split("\n").length, 44, "core.mdc must stay at 44 lines");
+  assert.doesNotMatch(core, /feature-map/i, "core.mdc must not load feature-map at startup");
+  assert.doesNotMatch(contextDoc, /feature-map/i, "dev-loop-context.md must not load feature-map at startup");
+  assert.match(featureMap, /never.*startup|\+0 startup bytes/i, "feature-map.md must state on-demand loading (+0 startup bytes)");
+
+  for (const requiredHeadingOrColumn of [
+    "Feature ID & User goal",
+    "Entry path (user POV)",
+    "Stable selectors",
+    "States to exercise",
+    "Verification CLI command",
+    "Required proof",
+    "Known gotchas",
+  ]) {
+    assert.ok(featureMap.includes(requiredHeadingOrColumn), `feature-map.md missing column/section: ${requiredHeadingOrColumn}`);
+  }
+
+  assert.match(featureMap, /regression-matrix\.md/);
+  assert.match(featureMap, /docs\/flows\/<flow>\.md/);
+  for (const selectorToken of ["testTag", "accessibilityIdentifier", "contentDescription", "role"]) {
+    assert.ok(featureMap.includes(selectorToken), `feature-map.md missing semantic selector token: ${selectorToken}`);
+  }
+  assert.match(featureMap, /CSS class chains/i);
+  assert.match(featureMap, /Nth-child/i);
+  assert.match(featureMap, /coordinates/i);
+  assert.match(featureMap, /Test tool feedback/);
+  for (const stateToken of ["empty", "loading", "happy path", "error/offline", "permission/incognito/locked", "undo/cancel"]) {
+    assert.match(featureMap, new RegExp(stateToken.replace("/", "\\/"), "i"), `feature-map.md missing state: ${stateToken}`);
+  }
+  assert.match(featureMap, /happy-flow video/i);
+  assert.match(featureMap, /Step-6|Step 6/i);
+  for (const gotcha of ["keyboard focus theft", "IME visibility", "auth boundary"]) {
+    assert.match(featureMap, new RegExp(gotcha, "i"), `feature-map.md missing gotcha example: ${gotcha}`);
+  }
+
+  assert.ok(
+    Buffer.byteLength(currentProfile, "utf8") <= 5500,
+    `project-profile.md must stay <= 5500 bytes (got ${Buffer.byteLength(currentProfile, "utf8")})`,
+  );
+  const regressionSection = currentProfile.split("### Regression matrix")[1]?.split("### ")[0] ?? "";
+  assert.ok(
+    regressionSection.includes(
+      '- **Feature map (optional):** <`docs/testing/feature-map.md` (from `assets/feature-map.md`, loaded at test planning/verify, +0 startup bytes); or "none">',
+    ),
+    "project-profile.md ### Regression matrix must include the exact Feature map (optional) bullet",
+  );
+});
+
+test("M2-T2: testing.md defines on-demand feature-map loading and zero-dependency 5-subcommand Verification CLI contract", () => {
+  const currentGuidance = read("skills/dev-loop/references/testing.md");
+
+  assert.ok(currentGuidance.includes("assets/feature-map.md"), "testing.md must link assets/feature-map.md");
+  assert.ok(currentGuidance.includes("docs/testing/feature-map.md"), "testing.md must reference docs/testing/feature-map.md");
+  assert.match(currentGuidance, /never.*startup|\+0 startup bytes/i);
+  assert.match(currentGuidance, /without.*new dependencies|no new dependencies|zero.*dependencies/i);
+
+  for (const subcommand of ["`doctor`", "`launch`", "`drive <feature-id>`", "`evidence`", "`cleanup`"]) {
+    assert.ok(currentGuidance.includes(subcommand), `testing.md missing Verification CLI subcommand: ${subcommand}`);
+  }
+  assert.match(currentGuidance, /exits?\s+`?2`?\s+on\s+`?BLOCKED`?/i, "doctor must exit 2 on BLOCKED");
+  assert.match(currentGuidance, /safe identity check|identity check/i, "launch must check target identity safely");
+  assert.match(currentGuidance, /stable selectors.*synthetic data|synthetic data.*stable selectors/is, "drive must use stable selectors and synthetic data");
+  assert.match(currentGuidance, /outside the repo/i, "evidence must stay outside the repo");
+  assert.match(currentGuidance, /without deleting saved evidence|do not delete saved evidence/i, "cleanup must preserve saved evidence");
+  assert.match(currentGuidance, /pkill.*killall|killall.*pkill/is, "cleanup must forbid name-based pkill/killall");
+});
+
+
 
 

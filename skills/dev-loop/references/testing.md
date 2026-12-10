@@ -77,6 +77,18 @@ For stale or missing test references, find and verify a replacement or record th
 An old passing entry cannot establish current coverage. Required failed, blocked, unrun, or uncovered cases keep their normal readiness effect.
 Establishing a project's initial baseline is a project adoption task; this generic template does not supply its actual flows.
 
+## User-POV feature map and verification CLI
+When `AGENTS.md` configures `Feature map (optional)` (default `docs/testing/feature-map.md`, initialized from `assets/feature-map.md`), load it only when planning or verifying UI or user-visible flows (never at session startup; `+0` startup bytes).
+Each mapped feature records its `Feature ID & User goal` (linked to `regression-matrix.md` case IDs and `docs/flows/<flow>.md` when present), `Entry path (user POV)`, `Stable selectors`, `States to exercise`, `Verification CLI command`, `Required proof`, and `Known gotchas`.
+Drive UI checks through stable semantic selectors (`testTag`, `accessibilityIdentifier`, `contentDescription`, or ARIA `role` + accessible name). Do not use brittle CSS class chains, `Nth-child` indices, or raw screen coordinates unless you document a temporary `Test tool feedback` gap.
+
+For projects with UI, device, browser, or server flows, expose or follow a lightweight, tool-agnostic **Verification CLI subcommand pattern** in the repo's existing runtime without requiring new dependencies:
+- `doctor`: preflight the environment, check single device or server readiness and unlocked state, and exit `2` on `BLOCKED` (`0` when ready, `1` on check failure). Note: `doctor` exits `2` on `BLOCKED` so callers separate missing prerequisites from product failures.
+- `launch`: build, install, or open the target under a safe identity check (package name, version, or bound local port and origin).
+- `drive <feature-id>`: exercise the feature from its user-POV entry path through stable selectors using synthetic data across required states (`empty`, `loading`, `happy path`, `error/offline`, `permission/incognito/locked` boundary, `undo/cancel`).
+- `evidence`: capture structured assertions, logs or reason codes, validated-screen screenshots, and the final Step-6 happy-flow video in a folder outside the repo.
+- `cleanup`: restore test settings and synthetic data, release device or server grants, and stop only recorded child PIDs (`kill <pid>`) without deleting saved evidence and without name-based `pkill` or `killall`.
+
 ## Assess relevant categories
 Assess categories separately from case execution. Combine related categories when they share a reason.
 Give exclusions a reason; an excluded category is not a passed case.
