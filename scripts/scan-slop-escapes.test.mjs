@@ -581,5 +581,74 @@ test("T9: handles quoted secrets with spaces/separators, multiline JS templates 
   );
 });
 
+test("T10: covers PEM payloads, optional/Go/raw/triple-quoted secret redaction, >4KB comments, Python/Kotlin multiline strings, => regexes, L/underscored delays, and interHunkContext", (t) => {
+  for (const [sample, leaked] of [
+    [
+      'const signingKey = "-----BEGIN EC PRIVATE KEY-----\\nMHcCAQEEII9fsecretpayloadbytes123456\\n-----END EC PRIVATE KEY-----"; // workaround',
+      /MHcCAQEEII9fsecretpayloadbytes123456|BEGIN EC PRIVATE KEY/,
+    ],
+    ['apiKey?: string = "super_secret_val_123456"; // workaround', /super_secret_val_123456/],
+    ['password := "supersecretvalue123" //nolint:gosec', /supersecretvalue123/],
+    ['password = r"fixture_password_123456789" # noqa: S105', /fixture_password_123456789/],
+    ['val password = """fixture_password_123456789""" // workaround', /fixture_password_123456789/],
+    ['let secret = r#"fixture_password_123456789"#; // workaround', /fixture_password_123456789/],
+    ['// workaround -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAsecretkeybytes', /MIIEowIBAAKCAQEAsecretkeybytes|BEGIN RSA PRIVATE KEY/],
+  ]) {
+    const out = sanitizeSnippet(sample);
+    assert.doesNotMatch(out, leaked, `leaked Round-2 secret in: ${out}`);
+    assert.match(out, /\[REDACTED\]/);
+  }
+
+  const { repoDir } = makeFixtureRepo(t, {
+    "src/interHunk.ts": ["export const l1 = 1;", "export const mid = 2;", "export const l3 = 3;", ""].join("\n"),
+  });
+  git(repoDir, ["config", "diff.interHunkContext", "5"]);
+
+  commitFiles(repoDir, {
+    "src/interHunk.ts": [
+      "export const l1 = 10;",
+      "export const mid = 2;",
+      "setTimeout(() => {}, 1_000);",
+      "",
+    ].join("\n"),
+    "src/longCommentAndArrow.ts": [
+      `/* ${"padding ".repeat(600)} */`,
+      "setTimeout(() => {}, 250);",
+      "export const matches = text => /@Suppress/.test(text);",
+      "",
+    ].join("\n"),
+    "src/docstrings.py": [
+      "def explain():",
+      '    """',
+      "    Example: # noqa: F401 and # workaround inside docstring",
+      '    """',
+      "    return 1  # noqa: F401",
+      "",
+    ].join("\n"),
+    "src/Delays.kt": [
+      "fun demo() {",
+      '  val doc = """',
+      "    // workaround inside Kotlin raw string",
+      '  """',
+      "  Thread.sleep(100L)",
+      "  delay(250L)",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  assert.deepEqual(
+    res.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, severity: f.severity })),
+    [
+      { file: "src/Delays.kt", line: 5, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: "src/Delays.kt", line: 6, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: "src/docstrings.py", line: 5, ruleId: "suppression-added", severity: "blocking" },
+      { file: "src/interHunk.ts", line: 3, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: "src/longCommentAndArrow.ts", line: 2, ruleId: "symptom-delay-hack", severity: "blocking" },
+    ],
+  );
+});
+
 
 
