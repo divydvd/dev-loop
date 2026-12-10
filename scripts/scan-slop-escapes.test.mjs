@@ -555,7 +555,17 @@ test("T9: handles quoted secrets with spaces/separators, multiline JS templates 
       "    return 1  # noqa: F401",
       "",
     ].join("\n"),
+    "src/😀\tfile.py": [
+      "def smile():",
+      "    return 2  # noqa: F401",
+      "",
+    ].join("\n"),
   });
+
+  for (const protoArg of ["constructor", "toString", "__proto__"]) {
+    const badCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", "main", "--head", "HEAD", protoArg, "ignored"]);
+    assert.equal(badCli.status, 2, `must reject inherited prototype key ${protoArg}`);
+  }
 
   const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
   assert.deepEqual(
@@ -566,6 +576,7 @@ test("T9: handles quoted secrets with spaces/separators, multiline JS templates 
       { file: "src/multilineTemplate.ts", line: 19, ruleId: "symptom-delay-hack", severity: "blocking" },
       { file: "src/multilineTemplate.ts", line: 24, ruleId: "symptom-delay-hack", severity: "blocking" },
       { file: 'src/quo"ted\tfile.py', line: 2, ruleId: "suppression-added", severity: "blocking" },
+      { file: "src/😀\tfile.py", line: 2, ruleId: "suppression-added", severity: "blocking" },
     ],
   );
 });

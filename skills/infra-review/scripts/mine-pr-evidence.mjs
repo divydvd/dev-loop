@@ -111,8 +111,8 @@ function cleanHeaderPath(raw) {
   for (let i = 1; i < s.length - 1; i += 1) {
     const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
     if (o) { bytes.push(parseInt(o[0], 8)); i += o[0].length; }
-    else if (s[i] === "\\") { const c = s[++i] ?? ""; bytes.push(...(c in esc ? [esc[c]] : Buffer.from(c))); }
-    else bytes.push(...Buffer.from(s[i]));
+    else if (s[i] === "\\") { const cp = s.codePointAt(++i) ?? 0; bytes.push(...(Object.hasOwn(esc, s[i]) ? [esc[s[i]]] : Buffer.from(String.fromCodePoint(cp)))); if (cp > 0xffff) i += 1; }
+    else { const cp = s.codePointAt(i); bytes.push(...Buffer.from(String.fromCodePoint(cp))); if (cp > 0xffff) i += 1; }
   }
   return Buffer.from(bytes).toString("utf8").replace(/^[ab]\//, "");
 }
