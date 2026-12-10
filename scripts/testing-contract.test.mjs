@@ -137,7 +137,7 @@ test("required gaps block ready claims while optional limits remain explicit", (
 
 test("CI runs the testing contract alongside existing suites", () => {
   const workflow = read(".github/workflows/check.yml");
-  for (const suite of ["testing-contract", "scan-flow-drift", "independent-review", "branch-maintenance", "device-handoff", "collect-metrics", "mine-pr-evidence", "run-benchmark", "portability-contract"]) {
+  for (const suite of ["testing-contract", "scan-flow-drift", "scan-slop-escapes", "independent-review", "branch-maintenance", "device-handoff", "collect-metrics", "mine-pr-evidence", "run-benchmark", "portability-contract"]) {
     assert.ok(workflow.includes(`node --test scripts/${suite}.test.mjs`), `missing CI suite: ${suite}`);
   }
 });
@@ -541,6 +541,11 @@ test("T-IR9: PR evidence rule miner, review checklist template, and Step-5 check
     /after updating.*counters.*re-run.*--checklist|recompute.*staleRules.*after.*counter/is,
     "rule-miner.md must recompute staleRules after weekly counter updates",
   );
+  assert.match(ruleMiner, /GRADUATE_TO_CHECK:\s*automatable-mechanically/);
+  assert.match(ruleMiner, /\(shadow:\s*<script-path>\)|\(shadow:/);
+  assert.match(ruleMiner, /activeRulesReadyForGraduation/);
+  assert.match(choose, /GRADUATE_TO_CHECK/);
+  assert.match(output, /GRADUATE_TO_CHECK|\(shadow:/);
 
   // Checklist template + project profile + Step-5-only loading (+0 startup bytes)
   assert.ok(checklistTemplate.includes("## Active rules"));
