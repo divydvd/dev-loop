@@ -67,13 +67,13 @@ function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, i
       if (ch === "{") stack[stack.length - 1] += 1;
       else if (ch === "}") { if (stack.at(-1) === 0) { stack[stack.length - 1] = "tmpl"; code += " "; lastSig = ")"; continue; } stack[stack.length - 1] -= 1; }
     }
-    if (isRust && ch === "r" && /^r#*"/.test(line.slice(i, i + 10))) {
-      const hm = line.slice(i + 1, i + 10).match(/^#*/)[0], d = `"${hm}`, end = line.indexOf(d, i + 2 + hm.length);
-      code += " "; lastSig = '"'; if (end < 0) { inQuote = `r:${d}`; break; } i = end + d.length - 1; continue;
+    if (isRust && (ch === "r" || (ch === "b" && next === "r"))) {
+      let j = i + (ch === "b" ? 2 : 1); while (line[j] === "#" && j - i <= 260) j += 1;
+      if (line[j] === '"') { const d = `"${"#".repeat(j - i - (ch === "b" ? 2 : 1))}`, end = line.indexOf(d, j + 1); code += " "; lastSig = '"'; if (end < 0) { inQuote = `r:${d}`; break; } i = end + d.length - 1; continue; }
     }
     if ((ch === '"' || ch === "'") && line.startsWith(ch.repeat(3), i) && (isPy || ch === '"')) {
-      const q3 = ch.repeat(3), raw3 = !isPy || /[rR]/.test(line.slice(Math.max(0, i - 2), i)); let end = raw3 ? line.indexOf(q3, i + 3) : scanPy3(q3, i + 3);
-      if (raw3 && end >= 0 && q3 === '"""') while (line[end + 3] === '"') end += 1;
+      const q3 = ch.repeat(3), raw3 = !isPy; let end = raw3 ? line.indexOf(q3, i + 3) : scanPy3(q3, i + 3);
+      if (raw3 && end >= 0) while (line[end + 3] === '"') end += 1;
       code += " "; lastSig = '"'; if (end < 0) { inQuote = raw3 ? `r:${q3}` : q3; break; } i = end + 2; continue;
     }
     if (ch === "'" && isRust) { const m = line.slice(i, i + 8).match(/^'(?:\\.|[^'\\])'/); if (m) { code += " "; lastSig = "'"; i += m[0].length - 1; } else { code += ch; lastSig = ch; } }
