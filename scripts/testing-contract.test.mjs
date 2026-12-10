@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+
+import { scanFlowDrift } from "../skills/flow-docs/scripts/scan-flow-drift.mjs";
 
 const read = (path) => {
   const url = new URL(`../${path}`, import.meta.url);
@@ -677,6 +682,127 @@ test("M2-T2: testing.md defines on-demand feature-map loading and zero-dependenc
   assert.match(currentGuidance, /without deleting saved evidence|do not delete saved evidence/i, "cleanup must preserve saved evidence");
   assert.match(currentGuidance, /pkill.*killall|killall.*pkill/is, "cleanup must forbid name-based pkill/killall");
 });
+
+test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exclusions, user-POV stateDiagram-v2, and drift-clean flow docs", () => {
+  const currentGuidance = read("skills/dev-loop/references/testing.md");
+  const flowSkill = read("skills/flow-docs/SKILL.md");
+  const flowTemplate = read("skills/flow-docs/assets/flow-doc.md");
+
+  const assessSection = currentGuidance.split("## Assess relevant categories")[1]?.split("## Build and reassess")[0] ?? "";
+  assert.match(assessSection, /### Stateful models and statecharts/, "testing.md must include ### Stateful models and statecharts");
+
+  for (const lifecycle of [
+    "editor buffer/selection/undo",
+    "sync/queue retries",
+    "quota/entitlement transitions",
+    "parser/serializer round-trips",
+    "ledger/session state machines",
+  ]) {
+    assert.ok(assessSection.includes(lifecycle), `testing.md missing stateful lifecycle trigger: ${lifecycle}`);
+  }
+
+  assert.match(assessSection, /deterministic PRNG seed/i);
+  assert.match(assessSection, /reference model/i);
+  assert.match(assessSection, /without installing new packages by default/i);
+  assert.match(assessSection, /explicit exclusion reason.*test matrix/is);
+  assert.match(assessSection, /3\+.*user-visible states/i);
+  assert.match(assessSection, /2\+.*interacting async actors/i);
+  assert.match(assessSection, /stateDiagram-v2/);
+  assert.match(assessSection, /500/);
+  assert.match(assessSection, /not private helper/i);
+  assert.match(assessSection, /shortest counterexample transition path/i);
+
+  assert.match(flowSkill, /stateDiagram-v2/);
+  assert.match(flowSkill, /3\+.*user-visible states|2\+.*interacting async actors/i);
+  assert.match(flowSkill, /500/);
+  assert.match(flowSkill, /not private helper/i);
+  assert.match(flowTemplate, /stateDiagram-v2/);
+
+  // Verify scanFlowDrift accepts a multi-state flow doc containing a user-POV stateDiagram-v2 block with slash/dot labels
+  const tmpRepo = mkdtempSync(join(tmpdir(), "m2-flow-statechart-"));
+  try {
+    const cleanEnv = {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") {
+        cleanEnv[k] = v;
+      }
+    }
+    mkdirSync(join(tmpRepo, "src"), { recursive: true });
+    mkdirSync(join(tmpRepo, "docs/flows"), { recursive: true });
+    writeFileSync(join(tmpRepo, "src/syncQueue.mjs"), "export const sync = () => true;\n");
+    writeFileSync(
+      join(tmpRepo, "docs/flows/INDEX.md"),
+      "# Flows\n\n| Flow | Doc | Key files | Last verified |\n| --- | --- | --- | --- |\n| Sync queue | [sync-queue.md](sync-queue.md) | `src/syncQueue.mjs` | 2026-12-10 |\n",
+    );
+    const renderedDoc = flowTemplate
+      .replace("# <Flow name>", "# Sync queue")
+      .replace("<YYYY-MM-DD>", "2026-12-10")
+      .replace("<a user action or a system event> → `<file>` `<function>`", "Edit offline → `src/syncQueue.mjs` `sync`")
+      .replace("1. <step> (`<file>`)\n2. <step> (`<file>`)", "1. Enqueue edit (`src/syncQueue.mjs`)")
+      .replace("| `<path>` | <what it does in this flow> |", "| `src/syncQueue.mjs` | Drives queue state transitions |")
+      .replace("Unit: `<test class or command>`", "Unit: `src/syncQueue.mjs`")
+      .replace("- [<flow>](<flow>.md)", "- None");
+    writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), renderedDoc);
+
+    execFileSync("git", ["init"], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+
+    const report = scanFlowDrift({ repoRoot: tmpRepo });
+    assert.equal(report.docs.length, 1);
+    assert.deepEqual(report.docs[0].deadRefs, []);
+    assert.deepEqual(report.docs[0].issues, []);
+    assert.deepEqual(report.indexIssues, []);
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test("M2-T4: application-checks.md maps M2 rules/checks and all 6 manifests + CHANGELOG.md include >= 0.5.31", () => {
+  const appChecks = read("docs/reference/application-checks.md");
+  const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+
+  assert.match(ruleMap, /feature-map\.md/);
+  assert.match(ruleMap, /stateDiagram-v2|stateful/i);
+  for (const id of ["M2-FM1", "M2-CLI1", "M2-ST1", "M2-SC1"]) {
+    assert.ok(appChecks.includes(id), `docs/reference/application-checks.md missing application check ${id}`);
+  }
+
+  const pluginJson = JSON.parse(read("plugin.json"));
+  const ghMarket = JSON.parse(read(".github/plugin/marketplace.json"));
+  const claudePlugin = JSON.parse(read(".claude-plugin/plugin.json"));
+  const claudeMarket = JSON.parse(read(".claude-plugin/marketplace.json"));
+  const geminiExt = JSON.parse(read("gemini-extension.json"));
+  const pkgJson = JSON.parse(read("package.json"));
+
+  const [maj, min, pat] = pluginJson.version.split(".").map(Number);
+  assert.ok(
+    maj > 0 || min > 5 || (maj === 0 && min === 5 && pat >= 31),
+    `expected plugin.json version >= 0.5.31, got ${pluginJson.version}`,
+  );
+  for (const [label, ver] of [
+    [".github/plugin/marketplace.json metadata", ghMarket.metadata?.version],
+    [".github/plugin/marketplace.json plugins[0]", ghMarket.plugins?.[0]?.version],
+    [".claude-plugin/plugin.json", claudePlugin.version],
+    [".claude-plugin/marketplace.json metadata", claudeMarket.metadata?.version],
+    [".claude-plugin/marketplace.json plugins[0]", claudeMarket.plugins?.[0]?.version],
+    ["gemini-extension.json", geminiExt.version],
+    ["package.json", pkgJson.version],
+  ]) {
+    assert.equal(ver, pluginJson.version, `${label} must match plugin.json version ${pluginJson.version}`);
+  }
+
+  const changelog = read("CHANGELOG.md");
+  assert.match(changelog, /^## 0\.5\.31 \(2026-12-10\)$/m, "CHANGELOG.md must include ## 0.5.31 (2026-12-10)");
+});
+
 
 
 

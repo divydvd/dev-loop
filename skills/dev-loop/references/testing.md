@@ -104,9 +104,17 @@ Give exclusions a reason; an excluded category is not a passed case.
 | migration and compatibility | Do old data, saved state, and supported versions still work? |
 | performance | Does a requirement or concrete risk need a measured workload or limit? |
 
-Use property tests, fuzzing, mutation tests, or other advanced methods only for concrete risks with suitable existing tools.
+Use fuzzing, mutation tests, or external frameworks only for concrete risks with suitable existing tools; stateful lifecycle models run directly in the repo's existing test runner (see below).
 Do not add universal coverage thresholds or promise exhaustive coverage.
 Missing information is a coverage gap, not an exclusion justified by convenience.
+
+### Stateful models and statecharts
+When a substantive change modifies a **stateful lifecycle** (`editor buffer/selection/undo`, `sync/queue retries`, `quota/entitlement transitions`, `parser/serializer round-trips`, or `ledger/session state machines`), require one of these two records:
+1. A **stateful model/property test**: generate action sequences with a deterministic PRNG seed in the repo's existing test runner (or an already-installed property library) and check state invariants against a reference model after every action, without installing new packages by default. Absence of an external property library (such as `fast-check`) does not justify two static examples; a small seeded PRNG loop in the existing runner satisfies this requirement.
+2. An **explicit exclusion reason** in the saved test matrix explaining why fixed example cases suffice for the changed state space.
+
+When a spec, flow doc, or bug fix addresses a multi-state user flow (`3+` user-visible states or `2+` interacting async actors), include a **user-POV Mermaid `stateDiagram-v2`** (`<= 500` states; name states after what the user or caller observes, not private helper methods).
+For a state-transition bug fix, record the **shortest counterexample transition path** in the test matrix or PR body and lock it with a regression test.
 
 ## Build and reassess
 Update affected cases and evidence when requirements, source, setup, or consumers change.
