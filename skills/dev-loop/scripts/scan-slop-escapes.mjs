@@ -9,7 +9,7 @@ import { isProductionFile } from "./prepare-review-panel.mjs";
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 const HASH_COMMENT_FILE_RE = /(?:^|\/)(?:Dockerfile|Makefile|CMakeLists\.txt)$|\.(?:py|pyi|sh|bash|zsh|rb|pl|pm|r|ya?ml|conf|ini|cfg|env|mk|cmake)$/i;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/g;
-const LABELED_SECRET_RE = /((?:Bearer|Basic)\s+|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*["']?)(?![A-Za-z_$][A-Za-z0-9_$.]*\s*\()[^\s"',;()]{8,}/gi;
+const LABELED_SECRET_RE = /(?:\b(Bearer|Basic)\s+|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)(?:\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*["'`]|["']?\s*[:=]\s*["'`]?)))(?![A-Za-z_$][A-Za-z0-9_$.]*\s*\()(?![A-Za-z0-9_$.<>[\]?&'|: ]*\s*=\s*[A-Za-z0-9_$"'`([{])[^\s"'`,;()]{8,}/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
 const CODE_SUPPRESSION_RE = /(?:@(?:\w+:)?Suppress(?:Warnings)?\b|#!?\[allow\()/;
 const COMMENT_SUPPRESSION_RE = /\b(?:eslint-disable(?:-next-line|-line)?|biome-ignore|nolint|noinspection|noqa)\b|@ts-(?:ignore|expect-error)\b|\btype:\s*ignore\b/;
@@ -47,16 +47,21 @@ export function isScannableCodeFile(relPath) {
 
 export function sanitizeSnippet(raw, maxChars = 160) {
   const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim()
-    .replace(RAW_SECRET_RE, "[REDACTED]").replace(LABELED_SECRET_RE, "$1[REDACTED]");
+    .replace(RAW_SECRET_RE, "[REDACTED]").replace(LABELED_SECRET_RE, (_, scheme, lhs) => (scheme ? `${scheme} [REDACTED]` : `${lhs}[REDACTED]`));
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 
-function splitCodeAndComments(rawLine, relPath = "") {
+function splitCodeAndComments(rawLine, relPath = "", inBlock = false) {
   const line = String(rawLine ?? "").slice(0, 4096);
   const allowHash = HASH_COMMENT_FILE_RE.test(relPath), isRust = /\.rs$/i.test(relPath);
-  let code = "", lastSig = "";
+  let code = "", lastSig = "", i = 0, nextInBlock = !allowHash && inBlock;
   const comments = [];
-  for (let i = 0; i < line.length; i += 1) {
+  if (nextInBlock) {
+    const end = line.indexOf("*/");
+    if (end < 0) return { code: "", commentText: line, inBlock: true };
+    comments.push(line.slice(0, end + 2)); i = end + 2; nextInBlock = false;
+  }
+  for (; i < line.length; i += 1) {
     const ch = line[i], next = line[i + 1] ?? "";
     if (ch === "'" && isRust) {
       const m = line.slice(i).match(/^'(?:\\.|[^'\\])'/);
@@ -64,10 +69,10 @@ function splitCodeAndComments(rawLine, relPath = "") {
     } else if (ch === '"' || ch === "'" || ch === "`") {
       for (i += 1; i < line.length && line[i] !== ch; i += 1) if (line[i] === "\\") i += 1;
       code += " "; lastSig = '"';
-    } else if (ch === "/" && next === "/") { comments.push(line.slice(i)); break; }
-    else if (ch === "/" && next === "*") {
+    } else if (!allowHash && ch === "/" && next === "/") { comments.push(line.slice(i)); break; }
+    else if (!allowHash && ch === "/" && next === "*") {
       const end = line.indexOf("*/", i + 2);
-      if (end < 0) { comments.push(line.slice(i)); break; }
+      if (end < 0) { comments.push(line.slice(i)); nextInBlock = true; break; }
       comments.push(line.slice(i, end + 2)); i = end + 1;
     } else if (allowHash && ch === "#" && next !== "!" && next !== "[" && (i === 0 || /\s/.test(line[i - 1]))) {
       comments.push(line.slice(i)); break;
@@ -87,7 +92,7 @@ function splitCodeAndComments(rawLine, relPath = "") {
       } else { code += ch; lastSig = ch; }
     } else { code += ch; if (!/\s/.test(ch)) lastSig = ch; }
   }
-  return { code, commentText: comments.join(" ") };
+  return { code, commentText: comments.join(" "), inBlock: nextInBlock };
 }
 
 function readPostImageLines(realRepoRoot, head, relPath) {
@@ -107,18 +112,18 @@ function parseUnifiedZeroDiff(diffText) {
   let currentFile = null, nextLine = 0, oldRem = 0, newRem = 0;
   for (const rawLine of diffText.split(/\r?\n/)) {
     if (oldRem > 0 || newRem > 0) {
-      if (rawLine.startsWith("-") && oldRem > 0) oldRem -= 1;
-      else if (rawLine.startsWith("+") && newRem > 0) {
+      if (rawLine.startsWith("-") && oldRem > 0) { oldRem -= 1; continue; }
+      if (rawLine.startsWith("+") && newRem > 0) {
         if (currentFile) {
           const list = addedByFile.get(currentFile) ?? [];
           list.push({ line: nextLine, text: rawLine.slice(1) });
           addedByFile.set(currentFile, list);
         }
-        nextLine += 1; newRem -= 1;
-      } else if (rawLine.startsWith("\\")) continue;
-      else { oldRem = 0; newRem = 0; }
+        nextLine += 1; newRem -= 1; continue;
+      }
+      if (rawLine.startsWith("\\")) continue;
+      oldRem = 0; newRem = 0;
     }
-    if (oldRem > 0 || newRem > 0) continue;
     if (rawLine.startsWith("diff --git ")) { currentFile = null; nextLine = 0; }
     else if (rawLine.startsWith("+++ ")) {
       const t = rawLine.slice(4).trim();
@@ -143,11 +148,18 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
     if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, "");
     runLines = [];
   };
+  const parsedLines = [];
+  let blk = false, carryRef = "";
+  for (const raw of postImageLines) {
+    const r = splitCodeAndComments(raw, relPath, blk);
+    parsedLines.push({ ...r, prevRef: carryRef });
+    carryRef = r.commentText && !r.code.trim() ? `${carryRef} ${r.commentText}`.trim().slice(-1024) : "";
+    blk = r.inBlock;
+  }
   for (const entry of addedEntries) {
     const { line, text } = entry;
-    const prevComment = line >= 2 ? splitCodeAndComments(postImageLines[line - 2] ?? "", relPath).commentText : "";
-    const { code, commentText } = splitCodeAndComments(text, relPath);
-    const commentRefs = `${prevComment} ${commentText}`;
+    const { code, commentText, prevRef = "" } = parsedLines[line - 1] ?? splitCodeAndComments(text, relPath, false);
+    const commentRefs = `${prevRef} ${commentText}`;
     const hasSuppression = CODE_SUPPRESSION_RE.test(code) || COMMENT_SUPPRESSION_RE.test(commentText);
     if (hasSuppression) pushFinding(line, "suppression-added", text, commentRefs);
     if (DELAY_CALL_RE.test(code) && !ABORT_TIMEOUT_RE.test(code) && (/\b\d+\b/.test(code) || TIMING_RACE_COMMENT_RE.test(commentRefs))) {

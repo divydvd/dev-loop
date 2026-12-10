@@ -332,7 +332,16 @@ test("T7: rejects hyphen-prefixed CLI/API refs, supports shallow/disjoint histor
   t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
   writeFileSync(join(outsideDir, "secret.ts"), "// https://issuetracker.google.com/issues/99999\n// @ts-ignore\n", "utf8");
 
+  // Seed multi-hunk base file so Hunk 1 and Hunk 2 are separated by unchanged context lines
+  const baseMulti = Array.from({ length: 20 }, (_, i) => `export const anchor${i} = ${i};`).join("\n") + "\n";
+  commitFiles(repoDir, { "src/MultiHunkSpoof.ts": baseMulti }, "seed multi-hunk base");
+  const multiBaseSha = git(repoDir, ["rev-parse", "HEAD"]).trim();
+
   git(repoDir, ["config", "diff.mnemonicPrefix", "true"]);
+  const updatedMultiLines = baseMulti.trimEnd().split("\n");
+  updatedMultiLines.splice(2, 0, "++ /dev/null");
+  updatedMultiLines.splice(10, 0, "++ count;");
+  updatedMultiLines.push("// @ts-ignore");
   commitFiles(repoDir, {
     "src/[id]/page.tsx": [
       "export function Counter(x: number) {",
@@ -344,6 +353,7 @@ test("T7: rejects hyphen-prefixed CLI/API refs, supports shallow/disjoint histor
       "}",
       "",
     ].join("\n"),
+    "src/MultiHunkSpoof.ts": `${updatedMultiLines.join("\n")}\n`,
   });
 
   // Hyphen-prefixed git options must exit 2
@@ -356,12 +366,15 @@ test("T7: rejects hyphen-prefixed CLI/API refs, supports shallow/disjoint histor
     assert.equal(cliRes.status, 2, `expected exit 2 for ${badArgs.join(" ")}`);
   }
 
-  // Bracket path + column-0 ++ lines + mnemonicPrefix must preserve file and line 5
-  const strictRes = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
-  assert.equal(strictRes.blockingCount, 1);
+  // Bracket path + column-0 ++ lines (including final line of hunk 1/2 in MultiHunkSpoof.ts) + mnemonicPrefix must preserve file and line
+  const strictRes = scanSlopEscapes({ repoRoot: repoDir, base: multiBaseSha, head: "HEAD", strict: true });
+  assert.equal(strictRes.blockingCount, 2);
   assert.deepEqual(
     strictRes.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, severity: f.severity })),
-    [{ file: "src/[id]/page.tsx", line: 5, ruleId: "suppression-added", severity: "blocking" }],
+    [
+      { file: "src/MultiHunkSpoof.ts", line: 23, ruleId: "suppression-added", severity: "blocking" },
+      { file: "src/[id]/page.tsx", line: 5, ruleId: "suppression-added", severity: "blocking" },
+    ],
   );
 
   // Symlinked directory inside WORKTREE pointing outside repoRoot must not read outside files
@@ -424,13 +437,35 @@ test("T8: enforces comment-only citations, language-aware #/JSX/Rust/keyword-reg
       "package demo",
       "",
     ].join("\n"),
+    "src/BlockComments.ts": [
+      "/**",
+      " * Docs mentioning setTimeout(retry, 300) and @Suppress(\"DEPRECATION\") must not fire.",
+      " */",
+      "export const docSafe = 1;",
+      "/*",
+      " * Upstream bug: https://issuetracker.google.com/issues/555555",
+      " */",
+      "// @ts-ignore",
+      "export const citedViaMultilineBlock = 2;",
+      "/*",
+      "  eslint-disable no-alert",
+      "*/",
+      "/*",
+      "  temporary fix for layout race",
+      "*/",
+      "export const endBlock = 3;",
+      "",
+    ].join("\n"),
   });
 
   const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
-  // Code URL string literal must NOT set citedExternalRef=true; JSX closing tag, timeoutId handle, #![allow], @file:Suppress, and Rust &'static trailing comment must all fire; CSS #id, TS #private, and return /@Suppress/ must produce 0 false positives.
+  // Code URL string literal must NOT set citedExternalRef=true; multi-line block comments must preserve state for JSDoc safety, multi-line citations, and multi-line suppressions/excuses.
   assert.deepEqual(
     res.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, citedExternalRef: f.citedExternalRef, severity: f.severity })),
     [
+      { file: "src/BlockComments.ts", line: 8, ruleId: "suppression-added", citedExternalRef: true, severity: "advisory" },
+      { file: "src/BlockComments.ts", line: 11, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
+      { file: "src/BlockComments.ts", line: 14, ruleId: "excuse-comment", citedExternalRef: false, severity: "blocking" },
       { file: "src/UseSite.kt", line: 1, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
       { file: "src/View.tsx", line: 2, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
       { file: "src/View.tsx", line: 4, ruleId: "symptom-delay-hack", citedExternalRef: false, severity: "blocking" },
@@ -440,17 +475,26 @@ test("T8: enforces comment-only citations, language-aware #/JSX/Rust/keyword-reg
     ],
   );
 
-  // Secret redaction & control-char normalization + O(N) runtime bound
-  const redactedJson = sanitizeSnippet('// workaround {"api_key": "super_secret_val_123456"}\r## Injected');
-  assert.doesNotMatch(redactedJson, /super_secret_val_123456|\r/);
-  assert.match(redactedJson, /\[REDACTED\]/);
+  // Secret redaction (including typed declarations) & control-char normalization + O(N) runtime bound
+  for (const [sample, leaked] of [
+    ['// workaround {"api_key": "super_secret_val_123456"}\r## Injected', /super_secret_val_123456|\r/],
+    ['const apiKey: string = "my_super_secret_api_key_999"; // @ts-ignore', /my_super_secret_api_key_999/],
+    ['api_secret: str = "prod_hmac_signing_key_abcdef"  # noqa: S105', /prod_hmac_signing_key_abcdef/],
+    ['val authToken: CharSequence = "super_secret_val_123456" // workaround', /super_secret_val_123456/],
+    ['let secret_token: &\'static str = "rust_secret_token_987654";', /rust_secret_token_987654/],
+  ]) {
+    const out = sanitizeSnippet(sample);
+    assert.doesNotMatch(out, leaked, `leaked secret in: ${out}`);
+    assert.match(out, /\[REDACTED\]/);
+  }
+  assert.match(sanitizeSnippet('val authToken: CharSequence = "super_secret_val_123456"'), /CharSequence = "\[REDACTED\]"/);
 
   const redactedBasic = sanitizeSnippet("// @ts-ignore Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==");
   assert.doesNotMatch(redactedBasic, /dXNlcjpwYXNzd29yZDEyMzQ1Ng==/);
   assert.match(redactedBasic, /Basic \[REDACTED\]/);
 
-  const unredactedCall = sanitizeSnippet("const focusToken = requestAnimationFrame(restoreFocus); // wait for frame");
-  assert.match(unredactedCall, /requestAnimationFrame\(restoreFocus\)/);
+  const unredactedCall = sanitizeSnippet("const focusToken: AnimationFrameId = requestAnimationFrame(restoreFocus); // wait for frame");
+  assert.match(unredactedCall, /AnimationFrameId = requestAnimationFrame\(restoreFocus\)/);
 
   const t0 = performance.now();
   sanitizeSnippet(`// workaround ${"token_".repeat(20_000)}`);
