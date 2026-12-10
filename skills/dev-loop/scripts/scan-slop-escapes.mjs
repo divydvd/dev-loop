@@ -9,7 +9,8 @@ import { isProductionFile } from "./prepare-review-panel.mjs";
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 const HASH_COMMENT_FILE_RE = /(?:^|\/)(?:Dockerfile|Makefile|CMakeLists\.txt)$|\.(?:py|pyi|sh|bash|zsh|rb|pl|pm|r|ya?ml|conf|ini|cfg|env|mk|cmake)$/i;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/g;
-const LABELED_SECRET_RE = /(?:\b(Bearer|Basic)\s+|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)(?:\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*["'`]|["']?\s*(?:=\s*["'`]?|:\s*(?:["'`]|(?![A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*[A-Za-z0-9_$"'`([{]))))))(?![A-Za-z_$][A-Za-z0-9_$.]*\s*\()[^\s"'`,;()]{8,}/gi;
+const TYPED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*)(["'`])([^\s"'`,;()]{8,})\2/gi;
+const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*["'`]?)([^\s"'`,;()]{8,})/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
 const CODE_SUPPRESSION_RE = /(?:@(?:\w+:)?Suppress(?:Warnings)?\b|#!?\[allow\()/;
 const COMMENT_SUPPRESSION_RE = /\b(?:eslint-disable(?:-next-line|-line)?|biome-ignore|nolint|noinspection|noqa)\b|@ts-(?:ignore|expect-error)\b|\btype:\s*ignore\b/;
@@ -47,7 +48,8 @@ export function isScannableCodeFile(relPath) {
 
 export function sanitizeSnippet(raw, maxChars = 160) {
   const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim()
-    .replace(RAW_SECRET_RE, "[REDACTED]").replace(LABELED_SECRET_RE, (_, scheme, lhs) => (scheme ? `${scheme} [REDACTED]` : `${lhs}[REDACTED]`));
+    .replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(TYPED_SECRET_RE, "$1$2[REDACTED]$2")
+    .replace(LABELED_SECRET_RE, (m, lhs, _v, off, s) => (!/["'`]$/.test(lhs) && /^(\(|[^>=\r\n]{0,32}>\s*=|\s*=)/.test(s.slice(off + m.length)) ? m : `${lhs}[REDACTED]`));
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 

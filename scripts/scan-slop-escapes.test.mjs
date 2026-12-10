@@ -486,6 +486,10 @@ test("T8: enforces comment-only citations, language-aware #/JSX/Rust/keyword-reg
     ['const apiKey: string = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; // @ts-ignore', /AAAAAAAAAAAAAAAAAAAA/],
     ['const sasToken = "sv=2024-01-01&sig=supersecretvalue12345"; // workaround', /supersecretvalue12345/],
     ['const connSecret: string = "AccountKey=supersecretvalue12345=="; // @ts-ignore', /supersecretvalue12345/],
+    ['const hdr2 = "X-Api-Key: YWRtaW46c2VjcmV0MTIz="; // @ts-ignore', /YWRtaW46c2VjcmV0MTIz=/],
+    ['const hdr3 = "Authorization: YWRtaW46c2VjcmV0MTIz="; // @ts-ignore', /YWRtaW46c2VjcmV0MTIz=/],
+    ['const hdr4 = "api_key: sv=2024-01-01&sig=supersecretvalue12345"; // workaround', /supersecretvalue12345/],
+    ['# workaround password: AccountKey=supersecretvalue12345==', /supersecretvalue12345/],
   ]) {
     const out = sanitizeSnippet(sample);
     assert.doesNotMatch(out, leaked, `leaked secret in: ${out}`);
