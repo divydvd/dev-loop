@@ -1212,5 +1212,58 @@ test("T11: extracts deduplicated, sanitized mechanicalCandidates (<= 5) from add
   assert.ok(timerFixup);
   assert.equal(timerFixup.patternKind, "banned-call-or-timer");
   assert.equal(timerFixup.path, "src/worker.ts");
+
+  // Prose-only triggers with **bold** in Check or catch-all ** must NOT enter activeRulesReadyForGraduation;
+  // diffHunk '+' lines on addressed threads MUST feed mechanicalCandidates; bare \r and C0 chars are stripped.
+  const edgePacket = minePrEvidence({
+    repo: "owner/repo",
+    from: "2026-11-10",
+    to: "2026-11-16",
+    checklistText: [
+      "## Active rules",
+      "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-BOLD | ui-a11y | general UI | Prefer **clear** labels on forms. | no | 2026-10-01 | 2 | 3 | #10 |",
+      "| R-CATCHALL | arch-correctness | `**` | Prefer small modules. | no | 2026-10-01 | 2 | 3 | #11 |",
+      "| R-PATH | arch-correctness | src/api/** | Ban raw suppressions. | no | 2026-10-01 | 2 | 2 | #12 |",
+    ].join("\n"),
+    prs: [
+      {
+        number: 810,
+        title: "feat: dialog focus",
+        body: "",
+        mergedAt: "2026-11-14T10:00:00Z",
+        headRefOid: "4444444444444444444444444444444444444444",
+        files: [{ path: "src/dialog.kt", additions: 5, deletions: 0 }],
+      },
+    ],
+    commentsByPr: {
+      810: [
+        {
+          id: 901,
+          path: "src/dialog.kt",
+          diff_hunk: "@@ -1,2 +1,3 @@\n fun show() {\n+  handler.postDelayed({ focus() }, 200)\n }",
+          body: "Please synchronize with animation callback instead.\r\x07Injected",
+          created_at: "2026-11-14T09:00:00Z",
+          user: { login: "rev", type: "User" },
+        },
+        {
+          id: 902,
+          in_reply_to_id: 901,
+          path: "src/dialog.kt",
+          body: "Fixed.",
+          created_at: "2026-11-14T09:10:00Z",
+          user: { login: "dev", type: "User" },
+        },
+      ],
+    },
+    execGh: () => {
+      throw new Error("unexpected gh call");
+    },
+  });
+  assert.deepEqual(edgePacket.activeRulesReadyForGraduation.map((r) => r.id), ["R-PATH"]);
+  assert.equal(edgePacket.mechanicalCandidates.length, 1);
+  assert.equal(edgePacket.mechanicalCandidates[0].patternKind, "banned-call-or-timer");
+  assert.doesNotMatch(edgePacket.mechanicalCandidates[0].summary, /[\r\x07]/);
 });
 

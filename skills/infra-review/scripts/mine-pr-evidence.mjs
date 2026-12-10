@@ -34,7 +34,7 @@ export function isProductionPath(rawPath) {
 
 export function sanitizeUntrustedText(rawText) {
   if (rawText === null || rawText === undefined) return "";
-  let cleaned = String(rawText).replace(/\r\n/g, "\n"), prev;
+  let cleaned = String(rawText).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ""), prev;
   do {
     prev = cleaned;
     cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "").replace(DIRECTIVE_TAG_RE, "");
@@ -97,9 +97,14 @@ export function parseChecklist(markdownText) {
   return { maxRules: MAX_ACTIVE_RULES, activeRuleCount, remainingSlots, activeRules, staleRules };
 }
 
+function hasConcreteTrigger(triggers) {
+  const parts = String(triggers || "").split(",").map((s) => s.replace(/`/g, "").trim()).filter(Boolean);
+  return parts.some((tok) => !/^(?:\*+|\*\*\/\*|-|all|none)$/i.test(tok) && (/[/*.]/.test(tok) || /`[^`]+`/.test(triggers)));
+}
+
 function selectGraduationReadyRules(activeRules) {
   return activeRules
-    .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && /`[^`]+`|\*\*/.test(`${r.triggers} ${r.check}`))
+    .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && hasConcreteTrigger(r.triggers))
     .map(({ id, domain, triggers, check, confirmedCatches, sourcePrs }) => ({ id, domain, triggers, check, confirmedCatches, sourcePrs }));
 }
 
@@ -113,7 +118,10 @@ function extractMechanicalCandidates(addressedThreads, fixupSignals) {
     out.push({ untrusted: true, pr, path, patternKind: hit[0], summary: sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200) });
   };
   for (const f of fixupSignals) pushCandidate(f.prNumber, f.prodFiles[0] || "", `${f.title}\n${f.body}\n${f.diff || ""}`, `${f.title} — ${f.body}`.trim());
-  for (const t of addressedThreads) pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}`, t.body);
+  for (const t of addressedThreads) {
+    const hunkAdded = String(t.diffHunk || "").split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).join("\n");
+    pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}\n${hunkAdded}`, t.body);
+  }
   return out;
 }
 

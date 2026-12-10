@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { isScannableCodeFile, scanSlopEscapes } from "../skills/dev-loop/scripts/scan-slop-escapes.mjs";
+import { isScannableCodeFile, sanitizeSnippet, scanSlopEscapes } from "../skills/dev-loop/scripts/scan-slop-escapes.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT_CLI_PATH = join(REPO_ROOT, "scripts/scan-slop-escapes.mjs");
@@ -324,4 +325,136 @@ test("T6: ignores suppression, delay, and excuse tokens inside string and regex 
   assert.equal(res.findingsCount, 0);
   assert.equal(res.blockingCount, 0);
 });
+
+test("T7: rejects hyphen-prefixed CLI/API refs, supports shallow/disjoint history, diff.mnemonicPrefix, bracket paths, hunk ++ lines, and symlink containment", (t) => {
+  const { repoDir } = makeFixtureRepo(t);
+  const outsideDir = mkdtempSync(join(tmpdir(), "slop-outside-"));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  writeFileSync(join(outsideDir, "secret.ts"), "// https://issuetracker.google.com/issues/99999\n// @ts-ignore\n", "utf8");
+
+  git(repoDir, ["config", "diff.mnemonicPrefix", "true"]);
+  commitFiles(repoDir, {
+    "src/[id]/page.tsx": [
+      "export function Counter(x: number) {",
+      "++x;",
+      "++ b/../../outside/secret.ts",
+      "++ /dev/null",
+      "// @ts-ignore",
+      "  return x;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  // Hyphen-prefixed git options must exit 2
+  for (const badArgs of [
+    ["--repo-root", repoDir, "--base", "--octopus", "--head", "HEAD", "--strict"],
+    ["--repo-root", repoDir, "--base", "--strict"],
+    ["--repo-root", repoDir, "--base", "main", "--head", "-a"],
+  ]) {
+    const cliRes = runCli(ROOT_CLI_PATH, badArgs);
+    assert.equal(cliRes.status, 2, `expected exit 2 for ${badArgs.join(" ")}`);
+  }
+
+  // Bracket path + column-0 ++ lines + mnemonicPrefix must preserve file and line 5
+  const strictRes = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  assert.equal(strictRes.blockingCount, 1);
+  assert.deepEqual(
+    strictRes.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, severity: f.severity })),
+    [{ file: "src/[id]/page.tsx", line: 5, ruleId: "suppression-added", severity: "blocking" }],
+  );
+
+  // Symlinked directory inside WORKTREE pointing outside repoRoot must not read outside files
+  symlinkSync(outsideDir, join(repoDir, "src/linked-out"));
+  const wtRes = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "WORKTREE", strict: true });
+  assert.equal(wtRes.findings.some((f) => f.file.includes("linked-out")), false);
+
+  // Disjoint orphan history (git merge-base exits 1) falls back to base commit cleanly
+  git(repoDir, ["checkout", "--orphan", "orphan-branch"]);
+  git(repoDir, ["rm", "-rf", "."]);
+  commitFiles(repoDir, { "src/orphan.ts": "// @ts-ignore\nexport const v = 1;\n" }, "orphan commit");
+  const orphanRes = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  assert.equal(orphanRes.blockingCount, 1);
+  assert.equal(orphanRes.findings[0].file, "src/orphan.ts");
+});
+
+test("T8: enforces comment-only citations, language-aware #/JSX/Rust/keyword-regex parsing, assigned timer handles, and O(N) sanitization", (t) => {
+  const { repoDir } = makeFixtureRepo(t);
+  commitFiles(repoDir, {
+    "src/View.tsx": [
+      'const API = "https://api.example.com/v1";',
+      "// @ts-ignore",
+      "export function View() {",
+      "  const timeoutId = setTimeout(() => fetch(API), 250);",
+      "  return <div><span>ok</span></div>; // eslint-disable-line no-console",
+      "}",
+      "",
+    ].join("\n"),
+    "src/styles.css": [
+      "body { margin: 0; }",
+      "#a { color: red; }",
+      "#b { color: blue; }",
+      "#c { color: green; }",
+      "#d { color: black; }",
+      "#e { color: white; }",
+      "#f { color: gray; }",
+      "",
+    ].join("\n"),
+    "src/PrivateFields.ts": [
+      "export class Box {",
+      "  #a = 1;",
+      "  #b = 2;",
+      "  #c = 3;",
+      "  #d = 4;",
+      "  #e = 5;",
+      "  #f = 6;",
+      "  check(s: string) { return /@Suppress/.test(s); }",
+      "}",
+      "",
+    ].join("\n"),
+    "src/lifetime.rs": [
+      "#![allow(dead_code)]",
+      "pub fn label(s: &'static str) -> &'static str { // workaround for borrow",
+      "  s",
+      "}",
+      "",
+    ].join("\n"),
+    "src/UseSite.kt": [
+      "@file:Suppress(\"DEPRECATION\")",
+      "package demo",
+      "",
+    ].join("\n"),
+  });
+
+  const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  // Code URL string literal must NOT set citedExternalRef=true; JSX closing tag, timeoutId handle, #![allow], @file:Suppress, and Rust &'static trailing comment must all fire; CSS #id, TS #private, and return /@Suppress/ must produce 0 false positives.
+  assert.deepEqual(
+    res.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, citedExternalRef: f.citedExternalRef, severity: f.severity })),
+    [
+      { file: "src/UseSite.kt", line: 1, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
+      { file: "src/View.tsx", line: 2, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
+      { file: "src/View.tsx", line: 4, ruleId: "symptom-delay-hack", citedExternalRef: false, severity: "blocking" },
+      { file: "src/View.tsx", line: 5, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
+      { file: "src/lifetime.rs", line: 1, ruleId: "suppression-added", citedExternalRef: false, severity: "blocking" },
+      { file: "src/lifetime.rs", line: 2, ruleId: "excuse-comment", citedExternalRef: false, severity: "blocking" },
+    ],
+  );
+
+  // Secret redaction & control-char normalization + O(N) runtime bound
+  const redactedJson = sanitizeSnippet('// workaround {"api_key": "super_secret_val_123456"}\r## Injected');
+  assert.doesNotMatch(redactedJson, /super_secret_val_123456|\r/);
+  assert.match(redactedJson, /\[REDACTED\]/);
+
+  const redactedBasic = sanitizeSnippet("// @ts-ignore Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==");
+  assert.doesNotMatch(redactedBasic, /dXNlcjpwYXNzd29yZDEyMzQ1Ng==/);
+  assert.match(redactedBasic, /Basic \[REDACTED\]/);
+
+  const unredactedCall = sanitizeSnippet("const focusToken = requestAnimationFrame(restoreFocus); // wait for frame");
+  assert.match(unredactedCall, /requestAnimationFrame\(restoreFocus\)/);
+
+  const t0 = performance.now();
+  sanitizeSnippet(`// workaround ${"token_".repeat(20_000)}`);
+  assert.ok(performance.now() - t0 < 100, "sanitizeSnippet must remain O(N) on 120 KB line");
+});
+
 
