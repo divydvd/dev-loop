@@ -303,3 +303,25 @@ test("T5: scans untracked WORKTREE files, preserves multi-hunk line numbers, red
   const missingBaseCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir]);
   assert.equal(missingBaseCli.status, 2);
 });
+
+test("T6: ignores suppression, delay, and excuse tokens inside string and regex literals", (t) => {
+  const { repoDir } = makeFixtureRepo(t, {
+    "src/scanner.mjs": "export const VERSION = 1;\n",
+  });
+
+  commitFiles(repoDir, {
+    "src/scanner.mjs": [
+      "export const VERSION = 1;",
+      "export const SUPP_RE = /@Suppress(?:Warnings)?\\b|eslint-disable\\b|@ts-ignore\\b|#\\s*noqa\\b|\\/\\/\\s*nolint\\b/;",
+      'export const RULE_PAIR = ["suppression", /(?:@Suppress|biome-ignore|#\\[allow\\()/];',
+      'export const DOC_EXAMPLE = "setTimeout(fn, 300) // workaround for focus race";',
+      'export const URL_WITH_HASH = "https://example.com/docs#workaround";',
+      "",
+    ].join("\n"),
+  });
+
+  const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  assert.equal(res.findingsCount, 0);
+  assert.equal(res.blockingCount, 0);
+});
+
