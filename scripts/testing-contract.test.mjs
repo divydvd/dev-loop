@@ -651,6 +651,51 @@ test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay o
     /<verify-cli>\s+launch\s*&&\s*<verify-cli>\s+drive\s+<FM-01>\s*&&\s*<verify-cli>\s+evidence\s*&&\s*<verify-cli>\s+cleanup/,
     "feature-map.md example must not short-circuit evidence and cleanup via && when launch or drive fails",
   );
+  const cliLineMatch = featureMap.match(/- \*\*Verification CLI command:\*\* `([^`]+)`/);
+  assert.ok(cliLineMatch, "feature-map.md must include a backticked Verification CLI command template");
+  const tmpBin = mkdtempSync(join(tmpdir(), "m2-cli-template-"));
+  try {
+    const driverPath = join(tmpBin, "verify-cli.sh");
+    const logPath = join(tmpBin, "calls.log");
+    writeFileSync(
+      driverPath,
+      [
+        "#!/bin/sh",
+        'echo "$1" >> "$CALLS_LOG"',
+        'case "$1" in',
+        '  doctor) exit "${DOCTOR_EC:-0}" ;;',
+        '  launch) exit "${LAUNCH_EC:-0}" ;;',
+        '  drive) exit "${DRIVE_EC:-0}" ;;',
+        '  evidence) exit "${EVIDENCE_EC:-0}" ;;',
+        '  cleanup) exit "${CLEANUP_EC:-0}" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const snippet = cliLineMatch[1].replaceAll("<verify-cli>", `"${driverPath}"`).replaceAll("<FM-01>", "FM-01");
+    const runSnippet = (extraEnv) => {
+      rmSync(logPath, { force: true });
+      try {
+        execFileSync("sh", ["-ec", `${snippet}\necho AFTER >> "$CALLS_LOG"`], {
+          env: { ...process.env, CALLS_LOG: logPath, ...extraEnv },
+          stdio: "ignore",
+        });
+        return { code: 0, calls: readFileSync(logPath, "utf8").trim().split("\n") };
+      } catch (err) {
+        const calls = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+        return { code: err.status, calls };
+      }
+    };
+
+    assert.deepEqual(runSnippet({ DOCTOR_EC: "2" }), { code: 2, calls: ["doctor"] });
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1" }), { code: 1, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({ EVIDENCE_EC: "3" }), { code: 3, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({ CLEANUP_EC: "4" }), { code: 4, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({}), { code: 0, calls: ["doctor", "launch", "drive", "evidence", "cleanup", "AFTER"] });
+  } finally {
+    rmSync(tmpBin, { recursive: true, force: true });
+  }
   for (const stateToken of ["empty", "loading", "happy path", "error/offline", "permission/incognito/locked", "undo/cancel"]) {
     assert.match(featureMap, new RegExp(stateToken.replace("/", "\\/"), "i"), `feature-map.md missing state: ${stateToken}`);
   }
@@ -785,6 +830,15 @@ test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exc
     assert.deepEqual(report.docs[0].deadRefs, []);
     assert.deepEqual(report.docs[0].issues, []);
     assert.deepEqual(report.indexIssues, []);
+
+    // Explicit Key files rows (| `sync/queue` |) and ./error/offline/ path markers must still be tracked as real paths
+    const docWithExplicitDir = renderedDoc.replace(
+      "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |",
+      "| `src/syncQueue.mjs` | Drives transitions |\n| `sync/queue` | Missing directory |\n| `./error/offline/` | Explicit relative path |",
+    );
+    writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), docWithExplicitDir);
+    const explicitReport = scanFlowDrift({ repoRoot: tmpRepo });
+    assert.deepEqual(explicitReport.docs[0].deadRefs.sort(), ["error/offline", "sync/queue"]);
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }
@@ -799,6 +853,11 @@ test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 loca
   for (const id of ["M2-FM1", "M2-CLI1", "M2-ST1", "M2-SC1"]) {
     assert.ok(appChecks.includes(id), `docs/reference/application-checks.md missing application check ${id}`);
   }
+  const m2Fm1Row = appChecks.split("| M2-FM1 |")[1]?.split("\n")[0] ?? "";
+  const m2Cli1Row = appChecks.split("| M2-CLI1 |")[1]?.split("\n")[0] ?? "";
+  assert.match(m2Fm1Row, /accessibilityLabel/);
+  assert.match(m2Fm1Row, /same PR/i);
+  assert.match(m2Cli1Row, /finally|trap/i);
 
   const localOsPathRe = /\/(?:Users|home|Volumes)\/|C:\\Users\\/;
   for (const relPath of [
