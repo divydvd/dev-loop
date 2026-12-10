@@ -9,62 +9,67 @@ import { isProductionFile } from "./prepare-review-panel.mjs";
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 const HASH_COMMENT_FILE_RE = /(?:^|\/)(?:Dockerfile|Makefile|CMakeLists\.txt)$|\.(?:py|pyi|sh|bash|zsh|rb|pl|pm|r|ya?ml|conf|ini|cfg|env|mk|cmake)$/i;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/g;
-const TYPED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*)(["'`])([^\s"'`,;()]{8,})\2/gi;
-const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*["'`]?)([^\s"'`,;()]{8,})/gi;
+const TYPED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)\s*:\s*(?!["'`])[A-Za-z0-9_$.<>[\]?&'|: ,]{1,48}=\s*)(["'`])(?:\\.|(?!\2)[^\\]){8,}(\2|$)/gi;
+const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*)(?:(["'`])(?:\\.|(?!\2)[^\\]){8,}(\2|$)|(?!\[REDACTED\])([^\s"'`,;()]{8,}))/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
 const CODE_SUPPRESSION_RE = /(?:@(?:\w+:)?Suppress(?:Warnings)?\b|#!?\[allow\()/;
 const COMMENT_SUPPRESSION_RE = /\b(?:eslint-disable(?:-next-line|-line)?|biome-ignore|nolint|noinspection|noqa)\b|@ts-(?:ignore|expect-error)\b|\btype:\s*ignore\b/;
 const DELAY_CALL_RE = /\b(?:setTimeout|postDelayed|requestAnimationFrame|requestIdleCallback)\s*\(|\bThread\.sleep\s*\(|\bdelay\s*\(\s*\d+/;
-const ABORT_TIMEOUT_RE = /\bAbortSignal\.timeout\s*\(/;
 const EXCUSE_WORDS_RE = /\b(?:workaround|hack|temporary\s+fix|fine\s+for\s+now|do\s+not\s+remove|don't\s+remove|too\s+risky\s+to|kludge)\b/i;
 const TIMING_RACE_COMMENT_RE = /\b(?:race|flicker|wait\s+for|settle|frame|focus|timing)\b/i;
-const JS_REGEX_KW_RE = /\b(?:return|case|throw|typeof|void|delete|in|of|yield|await)$/;
-const REGEX_PRECEDERS = "=(,[!&|:?;{+-*~^%";
-
+const JS_REGEX_KW_RE = /\b(?:return|case|throw|typeof|void|delete|in|of|yield|await)$/, REGEX_PRECEDERS = "=(,[!&|:?;{+-*~^%";
 const REMEDIATIONS = {
   "suppression-added": "Fix the underlying type, lint, or nullability fault instead of adding a suppression directive (cite an upstream tracker URL/ID only for verified external platform bugs).",
   "symptom-delay-hack": "Replace fixed timer/sleep delays with deterministic state, lifecycle, callback, or coroutine synchronization.",
   "excuse-comment": "Fix the root cause and state the verified invariant instead of leaving an unanchored workaround/hack comment.",
   "comment-bloat-block": "Remove line-by-line narration comments (>=5 consecutive comment lines); keep code self-explanatory or extract a named helper.",
 };
-
 function runGit(repoRoot, args) {
-  const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
-  for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
   return execFileSync("git", args, { cwd: repoRoot, env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 }
-
 function validateRef(ref, flag) {
   const s = typeof ref === "string" ? ref.trim() : "";
   if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw new Error(`Invalid or missing ${flag}: ${ref}`);
   return s;
 }
-
 export function isScannableCodeFile(relPath) {
   const norm = String(relPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
   return Boolean(norm) && isProductionFile(norm) && !NON_CODE_EXT_RE.test(norm);
 }
-
 export function sanitizeSnippet(raw, maxChars = 160) {
   const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim()
-    .replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(TYPED_SECRET_RE, "$1$2[REDACTED]$2")
-    .replace(LABELED_SECRET_RE, (m, lhs, _v, off, s) => (!/["'`]$/.test(lhs) && /^(\(|[^>=\r\n]{0,32}>\s*=|\s*=)/.test(s.slice(off + m.length)) ? m : `${lhs}[REDACTED]`));
+    .replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(TYPED_SECRET_RE, "$1$2[REDACTED]$3")
+    .replace(LABELED_SECRET_RE, (m, lhs, q, qEnd, _v, off, s) => (q ? `${lhs}${q}[REDACTED]${qEnd}` : !/["'`]$/.test(lhs) && /^(\(|[^>=\r\n]{0,32}>\s*=|\s*=)/.test(s.slice(off + m.length)) ? m : `${lhs}[REDACTED]`));
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 
-function splitCodeAndComments(rawLine, relPath = "", inBlock = false) {
-  const line = String(rawLine ?? "").slice(0, 4096);
-  const allowHash = HASH_COMMENT_FILE_RE.test(relPath), isRust = /\.rs$/i.test(relPath);
-  let code = "", lastSig = "", i = 0, nextInBlock = !allowHash && inBlock;
-  const comments = [];
-  if (nextInBlock) {
-    const end = line.indexOf("*/");
-    if (end < 0) return { code: "", commentText: line, inBlock: true };
-    comments.push(line.slice(0, end + 2)); i = end + 2; nextInBlock = false;
-  }
-  for (; i < line.length; i += 1) {
+function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, stack: [] }) {
+  const line = String(rawLine ?? "").slice(0, 4096), allowHash = HASH_COMMENT_FILE_RE.test(relPath);
+  const isRust = /\.rs$/i.test(relPath), isJs = /\.[cm]?[jt]sx?$/i.test(relPath);
+  let code = "", lastSig = "", inBlock = !allowHash && Boolean(state.inBlock);
+  const stack = isJs && Array.isArray(state.stack) ? [...state.stack] : [], comments = [];
+  for (let i = 0; i < line.length; i += 1) {
+    if (inBlock) {
+      const end = line.indexOf("*/", i);
+      if (end < 0) { comments.push(line.slice(i)); break; }
+      comments.push(line.slice(i, end + 2)); i = end + 1; inBlock = false; continue;
+    }
+    if (stack.at(-1) === "tmpl") {
+      if (line[i] === "\\") i += 1;
+      else if (line[i] === "`") { stack.pop(); code += " "; lastSig = '"'; }
+      else if (line[i] === "$" && line[i + 1] === "{") { stack[stack.length - 1] = 0; code += " "; lastSig = "("; i += 1; }
+      continue;
+    }
     const ch = line[i], next = line[i + 1] ?? "";
+    if (isJs && ch === "`") { stack.push("tmpl"); continue; }
+    if (isJs && typeof stack.at(-1) === "number") {
+      if (ch === "{") stack[stack.length - 1] += 1;
+      else if (ch === "}") {
+        if (stack.at(-1) === 0) { stack[stack.length - 1] = "tmpl"; code += " "; lastSig = ")"; continue; }
+        stack[stack.length - 1] -= 1;
+      }
+    }
     if (ch === "'" && isRust) {
       const m = line.slice(i).match(/^'(?:\\.|[^'\\])'/);
       if (m) { code += " "; lastSig = "'"; i += m[0].length - 1; } else { code += ch; lastSig = ch; }
@@ -74,7 +79,7 @@ function splitCodeAndComments(rawLine, relPath = "", inBlock = false) {
     } else if (!allowHash && ch === "/" && next === "/") { comments.push(line.slice(i)); break; }
     else if (!allowHash && ch === "/" && next === "*") {
       const end = line.indexOf("*/", i + 2);
-      if (end < 0) { comments.push(line.slice(i)); nextInBlock = true; break; }
+      if (end < 0) { comments.push(line.slice(i)); inBlock = true; break; }
       comments.push(line.slice(i, end + 2)); i = end + 1;
     } else if (allowHash && ch === "#" && next !== "!" && next !== "[" && (i === 0 || /\s/.test(line[i - 1]))) {
       comments.push(line.slice(i)); break;
@@ -94,21 +99,30 @@ function splitCodeAndComments(rawLine, relPath = "", inBlock = false) {
       } else { code += ch; lastSig = ch; }
     } else { code += ch; if (!/\s/.test(ch)) lastSig = ch; }
   }
-  return { code, commentText: comments.join(" "), inBlock: nextInBlock };
+  return { code, commentText: comments.join(" "), state: { inBlock, stack } };
 }
 
 function readPostImageLines(realRepoRoot, head, relPath) {
   try {
-    if (head === "WORKTREE") {
-      const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath);
-      if (!abs.startsWith(prefix) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) return null;
-      const buf = readFileSync(abs);
-      return buf.includes(0) ? null : buf.toString("utf8").split(/\r?\n/);
-    }
-    return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
+    if (head !== "WORKTREE") return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
+    const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath);
+    if (!abs.startsWith(prefix) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) return null;
+    const buf = readFileSync(abs);
+    return buf.includes(0) ? null : buf.toString("utf8").split(/\r?\n/);
   } catch { return []; }
 }
-
+function unquoteGitPath(raw) {
+  const s = raw.replace(/\r$/, "");
+  if (!(s.startsWith('"') && s.endsWith('"'))) return s.trim();
+  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
+  for (let i = 1; i < s.length - 1; i += 1) {
+    if (s[i] !== "\\") { bytes.push(...Buffer.from(s[i])); continue; }
+    const oct = s.slice(i + 1).match(/^[0-7]{1,3}/);
+    if (oct) { bytes.push(parseInt(oct[0], 8)); i += oct[0].length; }
+    else { const c = s[++i] ?? ""; bytes.push(...(c in esc ? [esc[c]] : Buffer.from(c))); }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
 function parseUnifiedZeroDiff(diffText) {
   const addedByFile = new Map();
   let currentFile = null, nextLine = 0, oldRem = 0, newRem = 0;
@@ -117,9 +131,9 @@ function parseUnifiedZeroDiff(diffText) {
       if (rawLine.startsWith("-") && oldRem > 0) { oldRem -= 1; continue; }
       if (rawLine.startsWith("+") && newRem > 0) {
         if (currentFile) {
-          const list = addedByFile.get(currentFile) ?? [];
+          let list = addedByFile.get(currentFile);
+          if (!list) addedByFile.set(currentFile, (list = []));
           list.push({ line: nextLine, text: rawLine.slice(1) });
-          addedByFile.set(currentFile, list);
         }
         nextLine += 1; newRem -= 1; continue;
       }
@@ -127,48 +141,36 @@ function parseUnifiedZeroDiff(diffText) {
       oldRem = 0; newRem = 0;
     }
     if (rawLine.startsWith("diff --git ")) { currentFile = null; nextLine = 0; }
-    else if (rawLine.startsWith("+++ ")) {
-      const t = rawLine.slice(4).trim();
-      currentFile = t === "/dev/null" ? null : t.startsWith("b/") ? t.slice(2) : t;
-    } else if (rawLine.startsWith("@@ ")) {
+    else if (rawLine.startsWith("+++ ")) { const t = unquoteGitPath(rawLine.slice(4)); currentFile = t === "/dev/null" ? null : t.startsWith("b/") ? t.slice(2) : t; }
+    else if (rawLine.startsWith("@@ ")) {
       const m = rawLine.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
       if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; nextLine = +m[2]; newRem = m[3] === undefined ? 1 : +m[3]; }
     }
   }
   return addedByFile;
 }
-
 function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   const findings = [], allowHash = HASH_COMMENT_FILE_RE.test(relPath);
   const pushFinding = (line, ruleId, text, commentRefs) => {
-    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs);
-    const severity = strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
+    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), severity = strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
     findings.push({ file: relPath, line, ruleId, severity, citedExternalRef, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true });
   };
-  let runLines = [];
-  const flushRun = () => {
-    if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, "");
-    runLines = [];
-  };
-  const parsedLines = [];
-  let blk = false, carryRef = "";
-  for (const raw of postImageLines) {
-    const r = splitCodeAndComments(raw, relPath, blk);
-    parsedLines.push({ ...r, prevRef: carryRef });
+  let runLines = [], lexState = { inBlock: false, stack: [] }, carryRef = "";
+  const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, ""); runLines = []; };
+  const parsedLines = postImageLines.map((raw) => {
+    const r = splitCodeAndComments(raw, relPath, lexState), out = { ...r, prevRef: carryRef };
     carryRef = r.commentText && !r.code.trim() ? `${carryRef} ${r.commentText}`.trim().slice(-1024) : "";
-    blk = r.inBlock;
-  }
+    lexState = r.state;
+    return out;
+  });
   for (const entry of addedEntries) {
-    const { line, text } = entry;
-    const { code, commentText, prevRef = "" } = parsedLines[line - 1] ?? splitCodeAndComments(text, relPath, false);
-    const commentRefs = `${prevRef} ${commentText}`;
+    const { line, text } = entry, { code, commentText, prevRef = "" } = parsedLines[line - 1] ?? splitCodeAndComments(text, relPath);
+    const commentRefs = `${prevRef} ${commentText}`, delayCode = code.replace(/\bAbortSignal\.timeout\s*\([^)]*\)/g, "");
     const hasSuppression = CODE_SUPPRESSION_RE.test(code) || COMMENT_SUPPRESSION_RE.test(commentText);
     if (hasSuppression) pushFinding(line, "suppression-added", text, commentRefs);
-    if (DELAY_CALL_RE.test(code) && !ABORT_TIMEOUT_RE.test(code) && (/\b\d+\b/.test(code) || TIMING_RACE_COMMENT_RE.test(commentRefs))) {
-      pushFinding(line, "symptom-delay-hack", text, commentRefs);
-    }
+    if (DELAY_CALL_RE.test(delayCode) && (/\b\d+\b/.test(delayCode) || TIMING_RACE_COMMENT_RE.test(commentRefs))) pushFinding(line, "symptom-delay-hack", text, commentRefs);
     if (commentText && EXCUSE_WORDS_RE.test(commentText) && !hasSuppression) pushFinding(line, "excuse-comment", text, commentRefs);
-    if (/^\s*\/\/(?!\/|!)/.test(text) || (allowHash && /^\s*#(?!\!|\[)/.test(text))) {
+    if (commentText && !code.trim() && (/^\s*\/\/(?!\/|!)/.test(text) || (allowHash && /^\s*#(?!\!|\[)/.test(text)))) {
       if (runLines.length === 0 || runLines[runLines.length - 1].line !== line - 1) flushRun();
       runLines.push(entry);
     } else flushRun();
@@ -176,26 +178,17 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   flushRun();
   return findings.sort((a, b) => a.line - b.line);
 }
-
 export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false }) {
   if (!repoRoot || !existsSync(repoRoot)) throw new Error(`Repository root does not exist: ${repoRoot}`);
-  const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head");
-  const realRepoRoot = realpathSync(resolve(repoRoot));
+  const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head"), realRepoRoot = realpathSync(resolve(repoRoot));
   const baseSha = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanBase}^{commit}`]).trim();
-  const headCommit = cleanHead === "WORKTREE" ? runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).trim()
-    : runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead}^{commit}`]).trim();
+  const headCommit = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead === "WORKTREE" ? "HEAD" : cleanHead}^{commit}`]).trim();
   let mergeBaseSha = baseSha;
   try { mergeBaseSha = runGit(realRepoRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
-
-  const targetArgs = cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"];
-  const diffText = runGit(realRepoRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", ...targetArgs]);
-  const addedByFile = new Map();
-  for (const [file, entries] of parseUnifiedZeroDiff(diffText).entries()) {
-    if (isScannableCodeFile(file)) addedByFile.set(file, entries);
-  }
+  const diffArgs = ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", ...(cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"])];
+  const addedByFile = new Map([...parseUnifiedZeroDiff(runGit(realRepoRoot, diffArgs)).entries()].filter(([f]) => isScannableCodeFile(f)));
   if (cleanHead === "WORKTREE") {
-    const untracked = runGit(realRepoRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean).filter(isScannableCodeFile);
-    for (const relPath of untracked) {
+    for (const relPath of runGit(realRepoRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean).filter(isScannableCodeFile)) {
       if (addedByFile.has(relPath)) continue;
       const lines = readPostImageLines(realRepoRoot, "WORKTREE", relPath);
       if (!lines) continue;
@@ -203,45 +196,33 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false 
       addedByFile.set(relPath, lines.map((text, idx) => ({ line: idx + 1, text })));
     }
   }
-  const sortedFiles = [], findings = [];
+  const sortedFiles = [], findings = [], byRule = {};
   for (const relPath of [...addedByFile.keys()].sort()) {
     const postLines = readPostImageLines(realRepoRoot, cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, relPath);
     if (postLines === null) continue;
     sortedFiles.push(relPath);
     findings.push(...scanAddedFileLines(relPath, addedByFile.get(relPath), postLines, Boolean(strict)));
   }
-  const byRule = {};
   let blockingCount = 0;
-  for (const f of findings) {
-    byRule[f.ruleId] = (byRule[f.ruleId] ?? 0) + 1;
-    if (strict && f.severity === "blocking") blockingCount += 1;
-  }
+  for (const f of findings) { byRule[f.ruleId] = (byRule[f.ruleId] ?? 0) + 1; if (strict && f.severity === "blocking") blockingCount += 1; }
   return { mode: strict ? "strict" : "shadow", base: cleanBase, head: cleanHead, mergeBaseSha, scannedFilesCount: sortedFiles.length, findingsCount: findings.length, blockingCount, byRule, findings };
 }
-
-function readOptValue(argv, i, flag) {
-  const val = argv[i + 1];
-  if (!val || val.startsWith("-")) throw new Error(`Missing or invalid value for ${flag}`);
-  return val;
-}
-
 function parseCliArgs(argv) {
   const opts = { repoRoot: process.cwd(), base: "", head: "HEAD", strict: false, json: false };
+  const readVal = (i, flag) => { const v = argv[i + 1]; if (!v || v.startsWith("-")) throw new Error(`Missing or invalid value for ${flag}`); return v; };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--repo-root") opts.repoRoot = readOptValue(argv, i++, arg);
-    else if (arg === "--base") opts.base = readOptValue(argv, i++, arg);
-    else if (arg === "--head") opts.head = readOptValue(argv, i++, arg);
+    if (arg === "--repo-root") opts.repoRoot = readVal(i++, arg);
+    else if (arg === "--base") opts.base = readVal(i++, arg);
+    else if (arg === "--head") opts.head = readVal(i++, arg);
     else if (arg === "--strict") opts.strict = true;
     else if (arg === "--json") opts.json = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return opts;
 }
-
 export function runScanSlopEscapesCli(argv = process.argv.slice(2), io = {}) {
-  const stdout = io.stdout ?? ((line) => process.stdout.write(`${line}\n`));
-  const stderr = io.stderr ?? ((line) => process.stderr.write(`${line}\n`));
+  const stdout = io.stdout ?? ((line) => process.stdout.write(`${line}\n`)), stderr = io.stderr ?? ((line) => process.stderr.write(`${line}\n`));
   try {
     const opts = parseCliArgs(argv), res = scanSlopEscapes(opts);
     if (opts.json) stdout(JSON.stringify(res, null, 2));
@@ -251,16 +232,10 @@ export function runScanSlopEscapesCli(argv = process.argv.slice(2), io = {}) {
       for (const f of res.findings) stdout(`- ${f.file}:${f.line} [${f.ruleId}, ${f.severity}, citedExternalRef=${f.citedExternalRef}] ${f.snippet}\n  Fix: ${f.remediation}`);
     }
     return opts.strict && res.blockingCount > 0 ? 1 : 0;
-  } catch (err) {
-    stderr(`scan-slop-escapes error: ${err instanceof Error ? err.message : String(err)}`);
-    return 2;
-  }
+  } catch (err) { stderr(`scan-slop-escapes error: ${err instanceof Error ? err.message : String(err)}`); return 2; }
 }
-
 export function isDirectCli(metaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
-  try { return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1)); }
-  catch { return fileURLToPath(metaUrl) === resolve(argv1); }
+  try { return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1)); } catch { return fileURLToPath(metaUrl) === resolve(argv1); }
 }
-
 if (isDirectCli(import.meta.url, process.argv[1])) process.exitCode = runScanSlopEscapesCli();

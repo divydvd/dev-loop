@@ -110,14 +110,27 @@ function selectGraduationReadyRules(activeRules) {
 
 function extractMechanicalCandidates(addressedThreads, fixupSignals) {
   const seen = new Set(), out = [];
+  const cleanHeaderPath = (raw) => raw.trim().replace(/^"(.*)"$/, (_, s) => s.replace(/\\(["\\tnr])/g, (__, c) => ({ t: "\t", n: "\n", r: "\r" }[c] ?? c))).replace(/^[ab]\//, "");
   const pushCandidate = (pr, path, probeText, summarySource) => {
-    if (!pr || !path || out.length >= MAX_MECHANICAL_CANDIDATES) return;
+    if (!pr || !path || !isProductionPath(path) || out.length >= MAX_MECHANICAL_CANDIDATES) return;
     const hit = MECHANICAL_PATTERNS.find(([, re]) => re.test(probeText));
     if (!hit || seen.has(`${pr}:${path}:${hit[0]}`)) return;
     seen.add(`${pr}:${path}:${hit[0]}`);
     out.push({ untrusted: true, pr, path, patternKind: hit[0], summary: sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200) });
   };
-  for (const f of fixupSignals) pushCandidate(f.prNumber, f.prodFiles[0] || "", `${f.title}\n${f.body}\n${f.diff || ""}`, `${f.title} — ${f.body}`.trim());
+  for (const f of fixupSignals) {
+    const summary = `${f.title} — ${f.body}`.trim();
+    let curPath = "", curLines = [];
+    const flushDiffFile = () => { if (curPath && curLines.length) pushCandidate(f.prNumber, curPath, curLines.join("\n"), summary); curPath = ""; curLines = []; };
+    for (const line of String(f.diff || "").split("\n")) {
+      if (line.startsWith("diff --git ")) flushDiffFile();
+      else if (line.startsWith("--- ") && !curPath) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
+      else if (line.startsWith("+++ ")) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
+      else if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) curLines.push(line.slice(1));
+    }
+    flushDiffFile();
+    if (f.prodFiles.length === 1) pushCandidate(f.prNumber, f.prodFiles[0], `${f.title}\n${f.body}`, summary);
+  }
   for (const t of addressedThreads) {
     const hunkAdded = String(t.diffHunk || "").split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).join("\n");
     pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}\n${hunkAdded}`, t.body);

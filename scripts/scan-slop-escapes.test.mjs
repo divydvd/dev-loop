@@ -509,4 +509,60 @@ test("T8: enforces comment-only citations, language-aware #/JSX/Rust/keyword-reg
   assert.ok(performance.now() - t0 < 100, "sanitizeSnippet must remain O(N) on 120 KB line");
 });
 
+test("T9: handles quoted secrets with spaces/separators, multiline JS templates with interpolations, C-quoted Git paths, and mixed AbortSignal.timeout + setTimeout lines", (t) => {
+  for (const [sample, leaked] of [
+    ['const password = "correct horse battery staple"; // workaround', /correct|horse|battery|staple/],
+    ['const password = "escaped \\"quote\\" secret phrase"; // workaround', /escaped|quote|secret phrase/],
+    ['const connSecret: string = "AccountName=demo;AccountKey=supersecretvalue12345=="; // @ts-ignore', /AccountName|AccountKey|supersecretvalue/],
+  ]) {
+    const out = sanitizeSnippet(sample);
+    assert.doesNotMatch(out, leaked, `leaked quoted secret in: ${out}`);
+    assert.match(out, /"\[REDACTED\]"/);
+  }
+
+  const { repoDir } = makeFixtureRepo(t);
+  commitFiles(repoDir, {
+    "src/multilineTemplate.ts": [
+      "export const docFixture = `",
+      "  // @ts-ignore",
+      "  /*",
+      "  // line 1",
+      "  // line 2",
+      "  // line 3",
+      "  // line 4",
+      "  // line 5",
+      "`;",
+      "export function afterTemplate() {",
+      "  setTimeout(afterTemplate, 250);",
+      "}",
+      "export const withInterp = `",
+      "  safe header",
+      "  ${setTimeout(afterTemplate, 300)}",
+      "`;",
+      "export function mixedTimeout(url: string) {",
+      "  fetch(url, { signal: AbortSignal.timeout(5000) });",
+      "  setTimeout(() => fetch(url, { signal: AbortSignal.timeout(5000) }), 250);",
+      "}",
+      "",
+    ].join("\n"),
+    'src/quo"ted\tfile.py': [
+      "def load():",
+      "    return 1  # noqa: F401",
+      "",
+    ].join("\n"),
+  });
+
+  const res = scanSlopEscapes({ repoRoot: repoDir, base: "main", head: "HEAD", strict: true });
+  assert.deepEqual(
+    res.findings.map((f) => ({ file: f.file, line: f.line, ruleId: f.ruleId, severity: f.severity })),
+    [
+      { file: "src/multilineTemplate.ts", line: 11, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: "src/multilineTemplate.ts", line: 15, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: "src/multilineTemplate.ts", line: 19, ruleId: "symptom-delay-hack", severity: "blocking" },
+      { file: 'src/quo"ted\tfile.py', line: 2, ruleId: "suppression-added", severity: "blocking" },
+    ],
+  );
+});
+
+
 

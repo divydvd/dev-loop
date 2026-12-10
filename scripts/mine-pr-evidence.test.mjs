@@ -1267,3 +1267,74 @@ test("T11: extracts deduplicated, sanitized mechanicalCandidates (<= 5) from add
   assert.doesNotMatch(edgePacket.mechanicalCandidates[0].summary, /[\r\x07]/);
 });
 
+test("T12: attributes fix-up mechanicalCandidates per diff file and skips ambiguous multi-file title/body-only matches", () => {
+  const repoDir = initGitRepo();
+  try {
+    writeFileSync(join(repoDir, "src/a.ts"), "export const a = 1;\n");
+    writeFileSync(join(repoDir, "src/worker.ts"), "export function run() {\n  setTimeout(run, 250);\n}\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add a and worker"]);
+    const baseOid = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src/a.ts"), "export const a = 2;\n");
+    writeFileSync(join(repoDir, "src/worker.ts"), "export function run() {\n  queueMicrotask(run);\n}\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "fix: stabilize worker sync"]);
+    const fixOid = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const packet = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10",
+      to: "2026-11-16",
+      checkoutDir: repoDir,
+      prs: [
+        {
+          number: 900,
+          title: "feat: add a and worker",
+          body: "",
+          mergedAt: "2026-11-09T10:00:00Z",
+          headRefOid: baseOid,
+          files: [
+            { path: "src/a.ts", additions: 1, deletions: 0 },
+            { path: "src/worker.ts", additions: 3, deletions: 0 },
+          ],
+        },
+        {
+          number: 901,
+          title: "fix: stabilize worker sync",
+          body: "Fixes #900.",
+          mergedAt: "2026-11-12T10:00:00Z",
+          headRefOid: fixOid,
+          files: [
+            { path: "src/a.ts", additions: 1, deletions: 1 },
+            { path: "src/worker.ts", additions: 1, deletions: 1 },
+          ],
+        },
+        {
+          number: 902,
+          title: "fix: remove postDelayed after #900",
+          body: "Fixes #900 by removing postDelayed.",
+          mergedAt: "2026-11-13T10:00:00Z",
+          headRefOid: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+          files: [
+            { path: "src/a.ts", additions: 1, deletions: 1 },
+            { path: "src/b.ts", additions: 1, deletions: 1 },
+          ],
+        },
+      ],
+      commentsByPr: {},
+      execGh: () => {
+        throw new Error("unexpected gh call");
+      },
+    });
+
+    assert.deepEqual(
+      packet.mechanicalCandidates.map((c) => ({ pr: c.pr, path: c.path, patternKind: c.patternKind })),
+      [{ pr: 901, path: "src/worker.ts", patternKind: "banned-call-or-timer" }],
+    );
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+
