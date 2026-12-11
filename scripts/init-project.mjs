@@ -14,7 +14,7 @@ const GEMINI_COMMANDS = [
   "gemini extensions install https://github.com/obra/superpowers", "gemini extensions install https://github.com/divydvd/dev-loop",
   "gemini extensions enable superpowers", "gemini extensions enable dev-loop",
 ];
-const USAGE = "Usage: dev-loop init --host <copilot|claude|gemini> [--dir <path>] [--force] [-h|--help]";
+const USAGE = "Usage: dev-loop init --host <copilot|claude|gemini> [--dir <path>] [--force] [--dry-run] [-h|--help]";
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const defaultFsOps = { openSync, writeFileSync, fchmodSync, closeSync, linkSync, renameSync, rmSync, nonce: () => randomBytes(8).toString("hex") };
 
@@ -189,7 +189,12 @@ function commitPlannedWrites(writes, fsOps = {}) {
   }
 }
 
-export function initProject({ host, dir = process.cwd(), force = false, fsOps } = {}) {
+function previewAction(path, content) {
+  if (!existsSync(path)) return "would create";
+  return readFileSync(path).equals(Buffer.from(content, "utf8")) ? "unchanged" : "would update";
+}
+
+export function initProject({ host, dir = process.cwd(), force = false, dryRun = false, fsOps } = {}) {
   if (!VALID_HOSTS.has(host)) throw new Error(`Invalid or missing --host "${host ?? ""}". Expected copilot, claude, or gemini.`);
   const resolvedDir = resolve(dir), dirStat = statSync(resolvedDir, { throwIfNoEntry: false });
   if (!dirStat?.isDirectory()) throw new Error(`Target directory does not exist or is not a directory: ${resolvedDir}`);
@@ -197,14 +202,27 @@ export function initProject({ host, dir = process.cwd(), force = false, fsOps } 
   const flowIndexPath = assertSafeTargetSegments(realRoot, ["docs", "flows", "INDEX.md"]), agentsPath = assertSafeTargetSegments(realRoot, ["AGENTS.md"]);
   const flowTemplate = `${readFileSync(FLOW_INDEX_ASSET, "utf8").replace(/\r\n/g, "\n").trimEnd()}\n`;
   const agentsPlan = planAgentsContent(agentsPath, readFileSync(PROJECT_PROFILE_ASSET, "utf8"), Boolean(force)), flowExists = existsSync(flowIndexPath);
-  commitPlannedWrites([
+  const writeFlowIndex = !flowExists || force;
+  const writes = [
     ...(settingsPlan ? [{ path: settingsPlan.path, content: settingsPlan.content }] : []),
-    ...(!flowExists || force ? [{ path: flowIndexPath, content: flowTemplate }] : []),
+    ...(writeFlowIndex ? [{ path: flowIndexPath, content: flowTemplate }] : []),
     { path: agentsPath, content: agentsPlan.content },
-  ], fsOps);
+  ];
+  let actions;
+  if (dryRun) {
+    const preview = new Map(writes.map(({ path, content }) => [path, previewAction(path, content)]));
+    actions = {
+      settings: settingsPlan ? preview.get(settingsPlan.path) : "none",
+      flowIndex: preview.get(flowIndexPath) ?? "unchanged",
+      agents: preview.get(agentsPath),
+    };
+  } else {
+    commitPlannedWrites(writes, fsOps);
+    actions = { settings: settingsPlan ? settingsPlan.action : "none", flowIndex: !flowExists ? "created" : force ? "overwritten" : "preserved", agents: agentsPlan.action };
+  }
   return {
     host, dir: realRoot, settingsPath: settingsPlan ? settingsPlan.path : null, flowIndexPath, agentsPath, agentsBytes: agentsPlan.bytes,
-    actions: { settings: settingsPlan ? settingsPlan.action : "none", flowIndex: !flowExists ? "created" : force ? "overwritten" : "preserved", agents: agentsPlan.action },
+    actions,
     instructions: host === "gemini" ? [...GEMINI_COMMANDS] : [],
   };
 }
@@ -213,10 +231,10 @@ export function parseInitArgs(argv, cwd = process.cwd()) {
   const args = argv[0] === "init" ? argv.slice(1) : [...argv];
   const { values, positionals } = parseArgs({
     args, allowPositionals: false,
-    options: { host: { type: "string" }, dir: { type: "string" }, force: { type: "boolean", default: false }, help: { type: "boolean", short: "h", default: false } },
+    options: { host: { type: "string" }, dir: { type: "string" }, force: { type: "boolean", default: false }, "dry-run": { type: "boolean", default: false }, help: { type: "boolean", short: "h", default: false } },
   });
   if (positionals.length > 0) throw new Error(`Unexpected positional argument: ${positionals[0]}`);
-  return { host: values.host ?? null, dir: values.dir ? resolve(cwd, values.dir) : cwd, force: values.force, help: values.help };
+  return { host: values.host ?? null, dir: values.dir ? resolve(cwd, values.dir) : cwd, force: values.force, dryRun: values["dry-run"], help: values.help };
 }
 
 export function runInitCli(argv, { cwd = process.cwd(), stdout = (s) => console.log(s), stderr = (s) => console.error(s) } = {}) {
