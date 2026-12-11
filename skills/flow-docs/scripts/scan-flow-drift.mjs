@@ -10,7 +10,7 @@ const KNOWN_EXTENSIONS = new Set(".kt .kts .java .swift .m .mm .c .cc .cpp .h .h
 const EXTENSIONLESS_FILES = new Set("dockerfile makefile procfile gemfile podfile fastfile brewfile justfile rakefile gradlew mvnw caddyfile vagrantfile".split(" "));
 const KNOWN_DOTFILES = new Set(".gitignore .gitattributes .gitmodules .dockerignore .editorconfig .npmrc .nvmrc .yarnrc .prettierrc .eslintrc .stylelintrc .babelrc .env".split(" "));
 const NON_PATH_WORDS = new Set("none null true false yes no tbd todo n/a".split(" "));
-const SLASH_SHORTHANDS = new Set("n/a true/false false/true yes/no no/yes on/off off/on and/or read/write input/output client/server key/value min/max start/stop pass/fail red/green before/after open/close sync/async http/https tcp/udp ci/cd i/o ui/ux r/w".split(" "));
+const SLASH_SHORTHANDS = new Set("n/a true/false false/true yes/no no/yes on/off off/on and/or read/write input/output client/server key/value min/max start/stop pass/fail red/green before/after open/close sync/async http/https tcp/udp ci/cd i/o ui/ux r/w error/offline retry/backoff undo/cancel permission/incognito/locked buffer/selection/undo".split(" "));
 const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|multipart|font)\//i;
 const GIT_REF_PREFIX_RE = /^(?:origin|upstream|refs\/heads|refs\/tags|refs\/remotes)\//;
 const toPosix = (p) => p.replace(/\\/g, "/");
@@ -98,7 +98,8 @@ function normalizeCodePathToken(rawToken, explicitEntry = false) {
   const hadPathMarker = /^(?:\.\/)+|\/+$/.test(rawPosix);
   const cleaned = rawPosix.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
   if (!cleaned || cleaned === "." || cleaned === ".." || !/\p{L}/u.test(cleaned)) return null;
-  if (SLASH_SHORTHANDS.has(cleaned.toLowerCase()) || /^\d+(?:\/\d+)+$/.test(cleaned)) return null;
+  if (/^\d+(?:\/\d+)+$/.test(cleaned)) return null;
+  if (!hadPathMarker && (!explicitEntry || NON_PATH_WORDS.has(cleaned.toLowerCase())) && SLASH_SHORTHANDS.has(cleaned.toLowerCase())) return null;
   if (MIME_PREFIX_RE.test(cleaned) || GIT_REF_PREFIX_RE.test(cleaned)) return null;
   const segRe = /^(?:\[{1,2}(?:\.\.\.)?[\p{L}\p{N}._-]+\]{1,2}(?:\.[A-Za-z0-9]+)*|\([\p{L}\p{N}._-]+\)|[\p{L}\p{N}._+\-@]+)$/u;
   const segments = cleaned.split("/");

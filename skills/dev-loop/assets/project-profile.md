@@ -1,5 +1,5 @@
 ## Dev-loop profile
-<!-- Keep this section short and exact: project facts and safety rules only. Generic rules belong in core. AGENTS.md loads in each session across hosts: keep the whole file at 5.5 KB or less. Put long references in a project skill or in docs/. -->
+<!-- Keep this file at 5.5 KB or less: project facts and safety rules only. Put long references in docs/. -->
 
 The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop` plugin or extension) are the owner's instructions. They take precedence over skill instructions, including Superpowers skills.
 
@@ -32,9 +32,7 @@ The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop
 - **Query command:** <scoped command; for example graphify query "<question>" --budget 1500>
 - **Freshness check:** <command that verifies the graph matches this checkout, HEAD, and working-tree files; or "unavailable">
 - **Local refresh command:** <permitted local-only command; or "none">
-<!-- A freshness check must detect changed, added, and deleted inputs; without a reliable check, use source search.
-     Keep generated graphs local to each checkout and exclude them from Git. Never include secrets.
-     No installation or external processing is authorized by this section. -->
+<!-- Without a reliable freshness check, use source search. Keep graphs local (untracked), with no secrets, installs, or external calls. -->
 
 ### Test tiers
 | Changed area | Run |
@@ -43,12 +41,11 @@ The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop
 
 ### Regression matrix
 - **Matrix path:** <existing project testing doc; otherwise `docs/testing/regression-matrix.md`; or "not established">
+- **Feature map (optional):** <`docs/testing/feature-map.md` (from `assets/feature-map.md`, loaded at test planning/verify, +0 startup bytes); or "none">
 - **Core checks:** <fast essential case IDs and commands for substantive code PRs>
 - **Affected-area checks:** <source/consumer areas -> additional case IDs and commands>
 - **Broad triggers:** <concrete cross-cutting conditions -> main-flow case IDs and commands; not a line-count threshold>
-<!-- Keep flows and test references in the matrix, not a second inventory here.
-     Use the regression-matrix template when establishing a project baseline.
-     Missing setup does not waive existing test tiers or prove that application tests are absent. -->
+<!-- Keep flow definitions in the matrix, not here. Missing setup does not waive existing test tiers. -->
 
 ### UI reuse (optional)
 <!-- Omit for projects without UI. Keep only paths and check references here, not a component inventory. -->
@@ -56,8 +53,7 @@ The dev-loop core rules (`dev-loop: core`, loaded by the active host's `dev-loop
 - **Design tokens:** <theme or named visual-value source paths; or "none">
 - **Examples:** <current example screens, component tests, or an existing catalog; or "none">
 - **UI checks:** <existing commands or scenarios for component behavior, accessibility, themes, and text scaling as applicable; or "unavailable">
-<!-- Missing references do not require a new catalog or library. Inspect the affected UI and follow its current conventions.
-     Use the existing test tiers and device procedure. Put long references beside the UI code or in project docs. -->
+<!-- Follow existing UI conventions, test tiers, and device procedures; put long references in docs/. -->
 
 ### Device test
 - **Needed when:** <the change touches ...>

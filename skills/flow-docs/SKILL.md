@@ -15,7 +15,8 @@ The docs live in `docs/flows/<flow>.md`. The index is `docs/flows/INDEX.md`.
 3. If the scan reports `deadRefs`, `issues`, or `commitsTouchingKeyFiles > 0` (or the "Last verified" line says "not yet"), compare the doc with the code before you trust it. Fix the doc in your PR.
 
 ## Update a flow doc (in the same PR as the code)
-- Update each section that your change makes wrong: the sequence, the key files, the invariants, and the tests.
+- Update each section that your change makes wrong: the sequence, the state diagram, the key files, the invariants, and the tests.
+- When a flow has multi-state behavior (`3+` user-visible states or `2+` interacting async actors) and states or guards drive pitfalls, add or update a compact user-POV Mermaid `stateDiagram-v2` block (`<= 500` states; name states after what the user or caller observes, not private helper methods).
 - Add each new pitfall: `**<symptom>.** Cause: <cause>. Rule: <what to do>. (Found in #<PR>)`.
 - Add each new invariant: a fact that must stay true, and why.
 - Set "Last verified" to today, in the doc and in its index row. Do not write a commit SHA: a squash merge or a rebase merge changes it.
@@ -28,7 +29,7 @@ Write one when a flow meets 2 or more of these conditions:
 - It has invariants that the code does not make clear.
 - It caused a bug before, or a review found a fault in it.
 
-Use `assets/flow-doc.md`. Add a row to the index (`assets/flow-index.md` shows the format). Keep each doc on one flow. Link the related flows. Split a doc that grows to more than about 250 lines.
+Use `assets/flow-doc.md`. Include its `## State diagram (multi-state flows)` `stateDiagram-v2` block when `3+` user-visible states or `2+` interacting async actors drive guards or pitfalls; omit that section on linear flows. Add a row to the index (`assets/flow-index.md` shows the format). Keep each doc on one flow. Link the related flows. Split a doc that grows to more than about 250 lines.
 
 ## Do not
 - Do not put flow details in `AGENTS.md`. Put only the index link there.

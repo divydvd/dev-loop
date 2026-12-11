@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+
+import { scanFlowDrift } from "../skills/flow-docs/scripts/scan-flow-drift.mjs";
 
 const read = (path) => {
   const url = new URL(`../${path}`, import.meta.url);
@@ -609,5 +614,342 @@ test("happy-flow video is required for visible-flow readiness while privacy/host
   }
 });
 
+test("M2-T1: feature-map.md asset and project-profile.md optional pointer stay on-demand (+0 startup bytes, <= 5.5 KB)", async () => {
+  const featureMap = read("skills/dev-loop/assets/feature-map.md");
+  const core = read("com.github.copilot/rules/core.mdc");
+  const contextDoc = read("dev-loop-context.md");
+  const currentProfile = read("skills/dev-loop/assets/project-profile.md");
 
+  assert.ok(featureMap.length > 0, "missing skills/dev-loop/assets/feature-map.md");
+  assert.equal(core.trimEnd().split("\n").length, 44, "core.mdc must stay at 44 lines");
+  assert.doesNotMatch(core, /feature-map/i, "core.mdc must not load feature-map at startup");
+  assert.doesNotMatch(contextDoc, /feature-map/i, "dev-loop-context.md must not load feature-map at startup");
+  assert.match(featureMap, /never.*startup|\+0 startup bytes/i, "feature-map.md must state on-demand loading (+0 startup bytes)");
 
+  for (const requiredHeadingOrColumn of [
+    "Feature ID & User goal",
+    "Entry path (user POV)",
+    "Stable selectors",
+    "States to exercise",
+    "Verification CLI command",
+    "Required proof",
+    "Known gotchas",
+  ]) {
+    assert.ok(featureMap.includes(requiredHeadingOrColumn), `feature-map.md missing column/section: ${requiredHeadingOrColumn}`);
+  }
+
+  assert.match(featureMap, /regression-matrix\.md/);
+  assert.match(featureMap, /docs\/flows\/<flow>\.md/);
+  for (const selectorToken of ["testTag", "accessibilityIdentifier", "accessibilityLabel", "contentDescription", "role"]) {
+    assert.ok(featureMap.includes(selectorToken), `feature-map.md missing semantic selector token: ${selectorToken}`);
+  }
+  assert.match(featureMap, /do not replace.*accessible label|never replace.*accessible label/i);
+  assert.match(featureMap, /CSS class chains/i);
+  assert.match(featureMap, /Nth-child/i);
+  assert.match(featureMap, /coordinates/i);
+  assert.match(featureMap, /Test tool feedback/);
+  assert.match(featureMap, /synthetic data/i);
+  assert.match(featureMap, /Never.*personal data.*secrets|personal data or secrets/i);
+  assert.match(featureMap, /outside the repo/i);
+  assert.doesNotMatch(
+    featureMap,
+    /<verify-cli>\s+launch\s*&&\s*<verify-cli>\s+drive\s+<FM-01>\s*&&\s*<verify-cli>\s+evidence\s*&&\s*<verify-cli>\s+cleanup/,
+    "feature-map.md example must not short-circuit evidence and cleanup via && when launch or drive fails",
+  );
+  const cliLineMatch = featureMap.match(/- \*\*Verification CLI command:\*\* `([^`]+)`/);
+  assert.ok(cliLineMatch, "feature-map.md must include a backticked Verification CLI command template");
+  const tmpBin = mkdtempSync(join(tmpdir(), "m2-cli-template-"));
+  try {
+    const driverPath = join(tmpBin, "verify-cli.sh");
+    const logPath = join(tmpBin, "calls.log");
+    writeFileSync(
+      driverPath,
+      [
+        "#!/bin/sh",
+        'echo "$1" >> "$CALLS_LOG"',
+        'case "$1" in',
+        '  doctor) exit "${DOCTOR_EC:-0}" ;;',
+        '  launch) exit "${LAUNCH_EC:-0}" ;;',
+        '  drive)',
+        '    if [ -n "${DRIVE_READY_FILE:-}" ]; then',
+        '      : > "$DRIVE_READY_FILE"',
+        '      while :; do sleep 0.05; done',
+        '    fi',
+        '    exit "${DRIVE_EC:-0}"',
+        '    ;;',
+        '  evidence) exit "${EVIDENCE_EC:-0}" ;;',
+        '  cleanup) exit "${CLEANUP_EC:-0}" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const snippet = cliLineMatch[1].replaceAll("<verify-cli>", `"${driverPath}"`).replaceAll("<FM-01>", "FM-01");
+    const runSnippet = (extraEnv, shellFlags = "-ec") => {
+      rmSync(logPath, { force: true });
+      try {
+        execFileSync("sh", [shellFlags, `${snippet}\necho AFTER >> "$CALLS_LOG"`], {
+          env: { ...process.env, CALLS_LOG: logPath, ...extraEnv },
+          stdio: "ignore",
+        });
+        return { code: 0, calls: readFileSync(logPath, "utf8").trim().split("\n") };
+      } catch (err) {
+        const calls = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+        return { code: err.status, calls };
+      }
+    };
+
+    assert.deepEqual(runSnippet({ DOCTOR_EC: "2" }), { code: 2, calls: ["doctor"] });
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1" }), { code: 1, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1", CLEANUP_EC: "4" }), {
+      code: 1,
+      calls: ["doctor", "launch", "drive", "evidence", "cleanup"],
+    });
+    assert.deepEqual(runSnippet({ EVIDENCE_EC: "3" }), { code: 3, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({ CLEANUP_EC: "4" }), { code: 4, calls: ["doctor", "launch", "drive", "evidence", "cleanup"] });
+    assert.deepEqual(runSnippet({}), { code: 0, calls: ["doctor", "launch", "drive", "evidence", "cleanup", "AFTER"] });
+    // Under non-errexit caller shell (sh -c), a failing subshell must not exit the caller shell
+    assert.deepEqual(runSnippet({ DRIVE_EC: "1" }, "-c"), {
+      code: 0,
+      calls: ["doctor", "launch", "drive", "evidence", "cleanup", "AFTER"],
+    });
+
+    // Sending SIGTERM to the verification process group during drive must still run evidence and cleanup
+    rmSync(logPath, { force: true });
+    const readyFile = join(tmpBin, "drive.ready");
+    const sigResult = await new Promise((resolve, reject) => {
+      const child = spawn("sh", ["-c", `trap ":" TERM; ${snippet}; echo "RC=$?" >> "$CALLS_LOG"`], {
+        detached: true,
+        env: { ...process.env, CALLS_LOG: logPath, DRIVE_READY_FILE: readyFile },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child.stdout.resume();
+      child.stderr.resume();
+      child.on("error", reject);
+      const poll = setInterval(() => {
+        if (existsSync(readyFile)) {
+          clearInterval(poll);
+          process.kill(-child.pid, "SIGTERM");
+        }
+      }, 15);
+      child.on("close", (code, signal) => {
+        clearInterval(poll);
+        const calls = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+        resolve({ code, signal, calls });
+      });
+    });
+    assert.deepEqual(sigResult.calls, ["doctor", "launch", "drive", "evidence", "cleanup", "RC=143"]);
+  } finally {
+    rmSync(tmpBin, { recursive: true, force: true });
+  }
+  for (const stateToken of ["empty", "loading", "happy path", "error/offline", "permission/incognito/locked", "undo/cancel"]) {
+    assert.match(featureMap, new RegExp(stateToken.replace("/", "\\/"), "i"), `feature-map.md missing state: ${stateToken}`);
+  }
+  assert.match(featureMap, /happy-flow video/i);
+  assert.match(featureMap, /Step-6|Step 6/i);
+  for (const gotcha of ["keyboard focus theft", "IME visibility", "auth boundary"]) {
+    assert.match(featureMap, new RegExp(gotcha, "i"), `feature-map.md missing gotcha example: ${gotcha}`);
+  }
+
+  assert.ok(
+    Buffer.byteLength(currentProfile, "utf8") <= 5500,
+    `project-profile.md must stay <= 5500 bytes (got ${Buffer.byteLength(currentProfile, "utf8")})`,
+  );
+  const regressionSection = currentProfile.split("### Regression matrix")[1]?.split("### ")[0] ?? "";
+  assert.ok(
+    regressionSection.includes(
+      '- **Feature map (optional):** <`docs/testing/feature-map.md` (from `assets/feature-map.md`, loaded at test planning/verify, +0 startup bytes); or "none">',
+    ),
+    "project-profile.md ### Regression matrix must include the exact Feature map (optional) bullet",
+  );
+});
+
+test("M2-T2: testing.md defines on-demand feature-map loading, same-PR maintenance, and failure-safe 5-subcommand Verification CLI contract", () => {
+  const currentGuidance = read("skills/dev-loop/references/testing.md");
+  const cliSection = currentGuidance.split("## User-POV feature map and verification CLI")[1]?.split("## Assess relevant categories")[0] ?? "";
+
+  assert.ok(cliSection.includes("assets/feature-map.md"), "testing.md CLI section must link assets/feature-map.md");
+  assert.ok(cliSection.includes("docs/testing/feature-map.md"), "testing.md CLI section must reference docs/testing/feature-map.md");
+  assert.match(cliSection, /never.*startup|\+0 startup bytes/i);
+  assert.match(cliSection, /same PR/i, "testing.md must require same-PR updates to docs/testing/feature-map.md when UI flows change");
+  assert.match(cliSection, /accessibilityLabel/, "testing.md must include iOS accessibilityLabel");
+  assert.match(cliSection, /do not replace.*accessible label|never replace.*accessible label/i);
+  assert.match(cliSection, /without.*new dependencies|no new dependencies|zero.*dependencies/i);
+
+  for (const subcommand of ["`doctor`", "`launch`", "`drive <feature-id>`", "`evidence`", "`cleanup`"]) {
+    assert.ok(cliSection.includes(subcommand), `testing.md missing Verification CLI subcommand: ${subcommand}`);
+  }
+  assert.match(cliSection, /exits?\s+`?2`?\s+on\s+`?BLOCKED`?/i, "doctor must exit 2 on BLOCKED");
+  assert.match(cliSection, /safe identity check|identity check/i, "launch must check target identity safely");
+  assert.match(cliSection, /stable selectors.*synthetic data|synthetic data.*stable selectors/is, "drive must use stable selectors and synthetic data");
+  assert.match(cliSection, /permission\/incognito\/locked/i, "drive must cover permission/incognito/locked boundaries");
+  const evidenceLine = cliSection.split("- `evidence`:")[1]?.split("\n")[0] ?? "";
+  assert.match(evidenceLine, /outside the repo/i, "evidence must stay outside the repo");
+  assert.match(
+    evidenceLine,
+    /visible\s+(?:UI|flow)|for\s+(?:UI|visible)/i,
+    "evidence must scope screenshots and happy-flow video to visible UI/browser/device flows so headless server flows are not blocked",
+  );
+
+  const cleanupLine = cliSection.split("- `cleanup`:")[1] ?? "";
+  assert.match(cleanupLine, /release.*grants/i, "cleanup must release device or server grants");
+  assert.match(cleanupLine, /kill <pid>/i, "cleanup must stop recorded child PIDs with kill <pid>");
+  assert.match(cleanupLine, /without deleting saved evidence|do not delete saved evidence/i, "cleanup must preserve saved evidence");
+  assert.match(cleanupLine, /without name-based `pkill` or `killall`|do not use.*`pkill`.*`killall`/i, "cleanup must negate pkill/killall");
+  assert.match(cleanupLine, /finally|trap/i, "cleanup and evidence must run unconditionally via finally or trap after doctor passes");
+});
+
+test("M2-T3: stateful lifecycles require seeded PRNG model tests or explicit exclusions, user-POV stateDiagram-v2, and drift-clean flow docs", () => {
+  const currentGuidance = read("skills/dev-loop/references/testing.md");
+  const flowSkill = read("skills/flow-docs/SKILL.md");
+  const flowTemplate = read("skills/flow-docs/assets/flow-doc.md");
+
+  const assessSection = currentGuidance.split("## Assess relevant categories")[1]?.split("## Build and reassess")[0] ?? "";
+  assert.match(assessSection, /### Stateful models and statecharts/, "testing.md must include ### Stateful models and statecharts");
+
+  for (const lifecycle of [
+    "editor buffer/selection/undo",
+    "sync/queue retries",
+    "quota/entitlement transitions",
+    "parser/serializer round-trips",
+    "ledger/session state machines",
+  ]) {
+    assert.ok(assessSection.includes(lifecycle), `testing.md missing stateful lifecycle trigger: ${lifecycle}`);
+  }
+
+  assert.match(assessSection, /deterministic PRNG seed/i);
+  assert.match(assessSection, /reference model/i);
+  assert.match(assessSection, /after every action/i);
+  assert.match(assessSection, /without installing new packages by default/i);
+  assert.match(assessSection, /explicit exclusion reason.*test matrix/is);
+  assert.match(assessSection, /3\+.*user-visible states/i);
+  assert.match(assessSection, /2\+.*interacting async actors/i);
+  assert.match(assessSection, /states or guards drive/i, "testing.md and flow-docs must align on non-linear state/guard condition");
+  assert.match(assessSection, /stateDiagram-v2/);
+  assert.match(assessSection, /500/);
+  assert.match(assessSection, /not private helper/i);
+  assert.match(assessSection, /shortest counterexample transition path/i);
+  assert.match(assessSection, /lock it with a regression test/i);
+
+  assert.match(flowSkill, /stateDiagram-v2/);
+  assert.match(flowSkill, /3\+.*user-visible states|2\+.*interacting async actors/i);
+  assert.match(flowSkill, /500/);
+  assert.match(flowSkill, /not private helper/i);
+  assert.match(flowTemplate, /stateDiagram-v2/);
+
+  // Verify scanFlowDrift accepts a multi-state flow doc containing a user-POV stateDiagram-v2 block AND backticked slash state names in code sections
+  const tmpRepo = mkdtempSync(join(tmpdir(), "m2-flow-statechart-"));
+  try {
+    const cleanEnv = {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") {
+        cleanEnv[k] = v;
+      }
+    }
+    mkdirSync(join(tmpRepo, "src"), { recursive: true });
+    mkdirSync(join(tmpRepo, "docs/flows"), { recursive: true });
+    writeFileSync(join(tmpRepo, "src/syncQueue.mjs"), "export const sync = () => true;\n");
+    writeFileSync(
+      join(tmpRepo, "docs/flows/INDEX.md"),
+      "# Flows\n\n| Flow | Doc | Key files | Last verified |\n| --- | --- | --- | --- |\n| Sync queue | [sync-queue.md](sync-queue.md) | `src/syncQueue.mjs` | 2026-12-10 |\n",
+    );
+    const renderedDoc = flowTemplate
+      .replace("# <Flow name>", "# Sync queue")
+      .replace("<YYYY-MM-DD>", "2026-12-10")
+      .replace("<a user action or a system event> → `<file>` `<function>`", "Edit offline → `src/syncQueue.mjs` `sync`")
+      .replace(
+        "1. <step> (`<file>`)\n2. <step> (`<file>`)",
+        "1. Enqueue edit and handle `Error/Offline`, `retry/backoff`, `undo/cancel`, `buffer/selection/undo`, and `permission/incognito/locked` (`src/syncQueue.mjs`)",
+      )
+      .replace("| `<path>` | <what it does in this flow> |", "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |")
+      .replace("Unit: `<test class or command>`", "Unit: `src/syncQueue.mjs` (`undo/cancel` and `Error/Offline`)")
+      .replace("- [<flow>](<flow>.md)", "- None");
+    writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), renderedDoc);
+
+    execFileSync("git", ["init"], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRepo, env: cleanEnv, stdio: "ignore" });
+
+    const report = scanFlowDrift({ repoRoot: tmpRepo });
+    assert.equal(report.docs.length, 1);
+    assert.deepEqual(report.docs[0].deadRefs, []);
+    assert.deepEqual(report.docs[0].issues, []);
+    assert.deepEqual(report.indexIssues, []);
+
+    // Explicit Key files rows (| `sync/queue` |) and ./error/offline/ path markers must still be tracked as real paths
+    const docWithExplicitDir = renderedDoc.replace(
+      "| `src/syncQueue.mjs` | Drives `Error/Offline` and `retry/backoff` transitions |",
+      "| `src/syncQueue.mjs` | Drives transitions |\n| `sync/queue` | Missing directory |\n| `error/offline` | Bare explicit Key files path |\n| `./retry/backoff/` | Explicit relative path |",
+    );
+    writeFileSync(join(tmpRepo, "docs/flows/sync-queue.md"), docWithExplicitDir);
+    const explicitReport = scanFlowDrift({ repoRoot: tmpRepo });
+    assert.deepEqual(explicitReport.docs[0].deadRefs.sort(), ["error/offline", "retry/backoff", "sync/queue"]);
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 local OS paths, and all 6 manifests + CHANGELOG.md include >= 0.5.31", () => {
+  const appChecks = read("docs/reference/application-checks.md");
+  const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+
+  assert.match(ruleMap, /feature-map\.md/);
+  assert.match(ruleMap, /stateDiagram-v2|stateful/i);
+  for (const id of ["M2-FM1", "M2-CLI1", "M2-ST1", "M2-SC1"]) {
+    assert.ok(appChecks.includes(id), `docs/reference/application-checks.md missing application check ${id}`);
+  }
+  const m2Fm1Row = appChecks.split("| M2-FM1 |")[1]?.split("\n")[0] ?? "";
+  const m2Cli1Row = appChecks.split("| M2-CLI1 |")[1]?.split("\n")[0] ?? "";
+  assert.match(m2Fm1Row, /accessibilityLabel/);
+  assert.match(m2Fm1Row, /same PR/i);
+  assert.match(m2Cli1Row, /finally|trap/i);
+  assert.match(m2Cli1Row, /visible\s+(?:UI|flow)|for\s+(?:UI|visible)/i);
+
+  const localOsPathRe = /\/(?:Users|home|Volumes)\/|C:\\Users\\/;
+  for (const relPath of [
+    "CHANGELOG.md",
+    "docs/reference/application-checks.md",
+    "docs/superpowers/plans/2026-12-10-feature-map-stateful-testing-m2.md",
+    "skills/dev-loop/assets/feature-map.md",
+    "skills/dev-loop/assets/project-profile.md",
+    "skills/dev-loop/references/testing.md",
+    "skills/flow-docs/SKILL.md",
+    "skills/flow-docs/assets/flow-doc.md",
+  ]) {
+    assert.doesNotMatch(read(relPath), localOsPathRe, `${relPath} must not contain local machine OS-username paths`);
+  }
+
+  const pluginJson = JSON.parse(read("plugin.json"));
+  const ghMarket = JSON.parse(read(".github/plugin/marketplace.json"));
+  const claudePlugin = JSON.parse(read(".claude-plugin/plugin.json"));
+  const claudeMarket = JSON.parse(read(".claude-plugin/marketplace.json"));
+  const geminiExt = JSON.parse(read("gemini-extension.json"));
+  const pkgJson = JSON.parse(read("package.json"));
+
+  const [maj, min, pat] = pluginJson.version.split(".").map(Number);
+  assert.ok(
+    maj > 0 || min > 5 || (maj === 0 && min === 5 && pat >= 31),
+    `expected plugin.json version >= 0.5.31, got ${pluginJson.version}`,
+  );
+  for (const [label, ver] of [
+    [".github/plugin/marketplace.json metadata", ghMarket.metadata?.version],
+    [".github/plugin/marketplace.json plugins[0]", ghMarket.plugins?.[0]?.version],
+    [".claude-plugin/plugin.json", claudePlugin.version],
+    [".claude-plugin/marketplace.json metadata", claudeMarket.metadata?.version],
+    [".claude-plugin/marketplace.json plugins[0]", claudeMarket.plugins?.[0]?.version],
+    ["gemini-extension.json", geminiExt.version],
+    ["package.json", pkgJson.version],
+  ]) {
+    assert.equal(ver, pluginJson.version, `${label} must match plugin.json version ${pluginJson.version}`);
+  }
+
+  const changelog = read("CHANGELOG.md");
+  assert.match(changelog, /^## 0\.5\.31 \(2026-12-10\)$/m, "CHANGELOG.md must include ## 0.5.31 (2026-12-10)");
+});
