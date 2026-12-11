@@ -559,6 +559,96 @@ test("13. AC-2 & AC-3: concept-based risky areas and zero-segment globstars ('sr
   assert.equal(nonRiskyRes.mode, "single");
 });
 
+test("32. embeds shadow slopEscapes in routing.json and role/skeptic-judge packets with secret redaction and 20-item packet cap", (t) => {
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "AGENTS.md": [
+      "# Project",
+      "",
+      "### Risky areas",
+      "- `src/billing/ledger.ts`: touches balance accounting.",
+      "",
+    ].join("\n"),
+  });
+
+  const extraSuppressions = Array.from({ length: 20 }, (_, i) => `  // @ts-ignore extra-${i}\n  const x${i} = ${i};`).join("\n");
+  writeAndCommit(repoDir, {
+    "src/billing/ledger.ts": [
+      "export function settleLedger() {",
+      "  // @ts-ignore",
+      "  const bad: number = 'raw';",
+      "  // Upstream Android bug https://issuetracker.google.com/issues/99999",
+      "  setTimeout(settleLedger, 200);",
+      "  // workaround secret Bearer supersecret_token_1234567890abcdef",
+      extraSuppressions,
+      "  return bad;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const packetDir = join(outRoot, "slop-shadow");
+  const cliRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", packetDir, "--json"]);
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.ok(parsed.slopEscapes);
+  assert.equal(parsed.slopEscapes.mode, "shadow");
+  assert.equal(parsed.slopEscapes.findingsCount, 23);
+  assert.equal(parsed.slopEscapes.byRule["suppression-added"], 21);
+  assert.equal(parsed.slopEscapes.byRule["symptom-delay-hack"], 1);
+  assert.equal(parsed.slopEscapes.byRule["excuse-comment"], 1);
+
+  const routingJson = JSON.parse(readFileSync(join(packetDir, "routing.json"), "utf8"));
+  assert.equal(routingJson.slopEscapes.findingsCount, 23);
+
+  const archPacket = readFileSync(join(packetDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(packetDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /## Deterministic Slop-Escape Scan \(Shadow Mode\)/);
+    assert.match(pkt, /src\/billing\/ledger\.ts:2.*suppression-added.*citedExternalRef=`false`/);
+    assert.match(pkt, /src\/billing\/ledger\.ts:5.*symptom-delay-hack.*citedExternalRef=`true`/);
+    assert.doesNotMatch(pkt, /supersecret_token_1234567890abcdef/);
+    assert.match(pkt, /\[REDACTED\]/);
+    assert.match(pkt, /3 additional finding\(s\) omitted/);
+  }
+});
+
+test("33. exempt tier skips slop-escape scan and returns empty shadow object", (t) => {
+  const { repoDir, baseSha } = makeFixtureRepo(t);
+  const readmeLines = readFileSync(join(repoDir, "README.md"), "utf8").replace("teh setup", "the setup");
+  writeAndCommit(repoDir, { "README.md": readmeLines });
+
+  const cliRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--json"]);
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.equal(parsed.mode, "exempt");
+  assert.deepEqual(parsed.slopEscapes, {
+    mode: "shadow",
+    findingsCount: 0,
+    byRule: {},
+    findings: [],
+  });
+
+  // Orphan branch (no merge-base with baseSha) + backtick filename must not crash prepareReviewPanel or break packet code spans
+  git(repoDir, ["checkout", "--orphan", "orphan-panel-test"]);
+  git(repoDir, ["rm", "-rf", "."]);
+  writeAndCommit(
+    repoDir,
+    {
+      "AGENTS.md": "# Project\n",
+      "src/bad`name.ts": "// @ts-ignore\nexport const x = 1;\n",
+    },
+    "orphan panel commit"
+  );
+  const orphanOut = join(tmpdir(), `devloop-orphan-pkt-${process.pid}-${Date.now()}`);
+  t.after(() => rmSync(orphanOut, { recursive: true, force: true }));
+  const orphanCli = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "HEAD", "--out-dir", orphanOut, "--json"]);
+  assert.equal(orphanCli.status, 0, orphanCli.stderr);
+  const orphanParsed = JSON.parse(orphanCli.stdout);
+  const orphanPkt = readFileSync(orphanParsed.packets[0], "utf8");
+  assert.match(orphanPkt, /src\/bad_name\.ts:1/);
+});
+
 test("14. AC-4: operational skills/** references and assets count toward prodLinesChanged and 120 vs 121 threshold", (t) => {
   const { repoDir, baseSha } = makeFixtureRepo(t);
   const h120 = writeAndCommit(repoDir, {

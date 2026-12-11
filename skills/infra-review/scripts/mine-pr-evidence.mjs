@@ -4,7 +4,13 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000;
+const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000, MAX_MECHANICAL_CANDIDATES = 5;
+const SHADOW_MARKER_RE = /\(shadow:\s*[^)]+\)/i;
+const MECHANICAL_PATTERNS = [
+  ["suppression-or-directive", /(?:@Suppress(?:Warnings)?\b|eslint-disable(?:-next-line|-line)?\b|@ts-(?:ignore|expect-error)\b|#\s*noqa\b|biome-ignore\b|noinspection\b)/],
+  ["banned-call-or-timer", /\b(?:runBlocking|Thread\.sleep|postDelayed|setTimeout|GlobalScope)\b/],
+  ["raw-literal-or-import", /\b(?:hardcoded|magic\s+(?:number|string)|use\s+constant|banned\s+import|forbidden\s+import)\b/i],
+];
 const REPO_SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
 const DOC_EXT_RE = /\.(md|mdc|txt|rst|adoc)$/i;
 const DOC_PATH_RE = /^docs\/|(?:^|\/)(README|CHANGELOG|LICENSE|AGENTS|GEMINI)(\.[^/]+)?$/i;
@@ -28,7 +34,7 @@ export function isProductionPath(rawPath) {
 
 export function sanitizeUntrustedText(rawText) {
   if (rawText === null || rawText === undefined) return "";
-  let cleaned = String(rawText).replace(/\r\n/g, "\n"), prev;
+  let cleaned = String(rawText).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ""), prev;
   do {
     prev = cleaned;
     cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "").replace(DIRECTIVE_TAG_RE, "");
@@ -80,15 +86,70 @@ export function parseChecklist(markdownText) {
     const cleanWeeks = activeWeeksRaw.replace(/^`+|`+$/g, "").trim();
     const cleanCatches = confirmedCatchesRaw.replace(/^`+|`+$/g, "").trim();
     activeRules.push({
-      id, domain, triggers, check, safety: !/^no$/i.test(cleanSafety), added,
+      id, domain, triggers, check, safety: !/^no$/i.test(cleanSafety), inShadow: SHADOW_MARKER_RE.test(check), added,
       activeWeeks: /^\d+$/.test(cleanWeeks) ? Number.parseInt(cleanWeeks, 10) : null,
       confirmedCatches: /^\d+$/.test(cleanCatches) ? Number.parseInt(cleanCatches, 10) : null,
       sourcePrs,
     });
   }
   const activeRuleCount = activeRules.length, remainingSlots = Math.max(0, MAX_ACTIVE_RULES - activeRuleCount);
-  const staleRules = activeRules.filter((r) => !r.safety && r.activeWeeks !== null && r.activeWeeks >= 4 && r.confirmedCatches === 0);
+  const staleRules = activeRules.filter((r) => !r.safety && !r.inShadow && r.activeWeeks !== null && r.activeWeeks >= 4 && r.confirmedCatches === 0);
   return { maxRules: MAX_ACTIVE_RULES, activeRuleCount, remainingSlots, activeRules, staleRules };
+}
+
+function hasConcreteTrigger(triggers) {
+  return String(triggers || "").split(",").map((s) => s.replace(/`/g, "").trim()).filter(Boolean)
+    .some((tok) => !/^(?:\*+|\*\*\/\*|-|all|none)$/i.test(tok) && (/[/*.]/.test(tok) || /`[^`]+`/.test(triggers)));
+}
+const selectGraduationReadyRules = (activeRules) => activeRules
+  .filter((r) => !r.inShadow && (r.confirmedCatches ?? 0) >= 2 && hasConcreteTrigger(r.triggers))
+  .map(({ id, domain, triggers, check, confirmedCatches, sourcePrs }) => ({ id, domain, triggers, check, confirmedCatches, sourcePrs }));
+function cleanHeaderPath(raw) {
+  const s = raw.replace(/\r$/, "").trim();
+  if (!(s.startsWith('"') && s.endsWith('"'))) return s.replace(/^[ab]\//, "");
+  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
+  for (let i = 1; i < s.length - 1; i += 1) {
+    const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
+    if (o) { bytes.push(parseInt(o[0], 8)); i += o[0].length; }
+    else if (s[i] === "\\") { const cp = s.codePointAt(++i) ?? 0; bytes.push(...(Object.hasOwn(esc, s[i]) ? [esc[s[i]]] : Buffer.from(String.fromCodePoint(cp)))); if (cp > 0xffff) i += 1; }
+    else { const cp = s.codePointAt(i); bytes.push(...Buffer.from(String.fromCodePoint(cp))); if (cp > 0xffff) i += 1; }
+  }
+  return Buffer.from(bytes).toString("utf8").replace(/^[ab]\//, "");
+}
+function extractMechanicalCandidates(addressedThreads, fixupSignals) {
+  const seen = new Set(), out = [];
+  const pushCandidate = (pr, path, probeText, summarySource) => {
+    if (!pr || !path || !isProductionPath(path) || out.length >= MAX_MECHANICAL_CANDIDATES) return;
+    const hit = MECHANICAL_PATTERNS.find(([, re]) => re.test(probeText));
+    if (!hit || seen.has(`${pr}:${path}:${hit[0]}`)) return;
+    seen.add(`${pr}:${path}:${hit[0]}`);
+    out.push({ untrusted: true, pr, path, patternKind: hit[0], summary: sanitizeUntrustedText(summarySource).replace(/\s+/g, " ").trim().slice(0, 200) });
+  };
+  for (const f of fixupSignals) {
+    const summary = `${f.title} — ${f.body}`.trim();
+    let curPath = "", curLines = [], oldRem = 0, newRem = 0;
+    const flush = () => { if (curPath && curLines.length) pushCandidate(f.prNumber, curPath, curLines.join("\n"), summary); curPath = ""; curLines = []; oldRem = 0; newRem = 0; };
+    for (const line of String(f.diff || "").split("\n")) {
+      if (oldRem > 0 || newRem > 0) {
+        if (line.startsWith("+") && newRem > 0) { curLines.push(line.slice(1)); newRem -= 1; continue; }
+        if (line.startsWith("-") && oldRem > 0) { curLines.push(line.slice(1)); oldRem -= 1; continue; }
+        if (line.startsWith(" ") || (line === "" && oldRem > 0 && newRem > 0)) { if (oldRem > 0) oldRem -= 1; if (newRem > 0) newRem -= 1; continue; }
+        if (line.startsWith("\\")) continue;
+        oldRem = 0; newRem = 0;
+      }
+      if (line.startsWith("diff --git ")) flush();
+      else if (line.startsWith("--- ") && !curPath) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
+      else if (line.startsWith("+++ ")) { const p = cleanHeaderPath(line.slice(4)); if (p !== "/dev/null") curPath = p; }
+      else if (line.startsWith("@@ ")) { const m = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/); if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; newRem = m[2] === undefined ? 1 : +m[2]; } }
+    }
+    flush();
+    if (f.prodFiles.length === 1) pushCandidate(f.prNumber, f.prodFiles[0], `${f.title}\n${f.body}`, summary);
+  }
+  for (const t of addressedThreads) {
+    const hunkAdded = String(t.diffHunk || "").split("\n").filter((l) => l.startsWith("+") && !/^\+\+\+ (?:"?[ab]\/|\/dev\/null)/.test(l)).join("\n");
+    pushCandidate(t.prNumber, t.path, `${t.body}\n${t.replyBody || ""}\n${hunkAdded}`, t.body);
+  }
+  return out;
 }
 
 const EXEC_OPTS = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024 };
@@ -325,21 +386,26 @@ export function minePrEvidence(options = {}) {
   const addressedThreads = prsTruncated ? [] : extractAddressedThreads({ prsInWindow, commentsMap, checkoutDir, execGit });
   const fixupSignals = prsTruncated ? [] : extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit });
   const checklist = parseChecklist(checklistText);
+  const activeRulesReadyForGraduation = selectGraduationReadyRules(checklist.activeRules);
+  const mechanicalCandidates = prsTruncated ? [] : extractMechanicalCandidates(addressedThreads, fixupSignals);
   const status = prsTruncated ? "unavailable" : "ok";
   const eligibleForMining = !prsTruncated && (fixupSignals.length >= 1 || addressedThreads.length >= 2);
   return {
     repo, status, prsTruncated, window: { from: fromIso, to: toIso }, untrusted: true, eligibleForMining,
     summary: {
       mergedPrCount: prsTruncated ? null : prsInWindow.length, addressedThreadCount: prsTruncated ? null : addressedThreads.length, fixupSignalCount: prsTruncated ? null : fixupSignals.length,
+      mechanicalCandidateCount: prsTruncated ? null : mechanicalCandidates.length,
       activeRuleCount: checklist.activeRuleCount, remainingSlots: checklist.remainingSlots, staleRuleCount: checklist.staleRules.length,
+      graduationReadyRuleCount: activeRulesReadyForGraduation.length,
     },
-    addressedThreads, fixupSignals, checklist,
+    addressedThreads, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, checklist,
   };
 }
 
 export function formatEvidenceSummary(p) {
   const s = p.summary, counts = p.prsTruncated ? "Merged PRs: n/a (prs_truncated) | Addressed threads: n/a | 14-day fix-ups: n/a" : `Merged PRs: ${s.mergedPrCount} | Addressed threads: ${s.addressedThreadCount} | 14-day fix-ups: ${s.fixupSignalCount}`;
-  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n`;
+  const mech = p.prsTruncated ? "n/a" : String(s.mechanicalCandidateCount ?? 0);
+  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n- Graduation-ready rules: ${s.graduationReadyRuleCount ?? 0} | Mechanical candidates: ${mech}\n`;
 }
 
 function parseCliArgs(argv) {
