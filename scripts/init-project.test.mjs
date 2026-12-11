@@ -58,6 +58,63 @@ function captureCli(argv, cwd = REPO_ROOT) {
   return { code, stdout: out.join("\n"), stderr: err.join("\n") };
 }
 
+test("init --dry-run reports a fresh Copilot setup without creating files or directories", () => {
+  withTempDir("dev-loop-init-preview-", (dir) => {
+    const args = ["init", "--host", "copilot", "--dir", dir];
+    const preview = captureCli([...args, "--dry-run"]);
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.deepEqual(readdirSync(dir), []);
+    assert.match(preview.stdout, /settings \(would create\).*copilot[\\/]settings\.json/);
+    assert.match(preview.stdout, /flow index \(would create\).*flows[\\/]INDEX\.md/);
+    const applied = captureCli(args);
+    assert.equal(applied.code, 0, applied.stderr);
+    const bytes = readFileSync(join(dir, "AGENTS.md")).length;
+    assert.ok(preview.stdout.includes(`AGENTS.md (would create, ${bytes} B)`));
+  });
+});
+
+test("init --dry-run previews existing AGENTS.md and preserves untouched files", () => {
+  withTempDir("dev-loop-init-preview-merge-", (dir) => {
+    const path = join(dir, "AGENTS.md");
+    const flow = join(dir, "docs", "flows", "INDEX.md");
+    const original = "# Project\r\n\r\nRésumé 🚀\r\n";
+    mkdirSync(dirname(flow), { recursive: true });
+    writeFileSync(flow, "# Custom index\n");
+    writeFileSync(path, original);
+    const args = ["--host", "claude", "--dir", dir];
+    const preview = captureCli([...args, "--dry-run"]);
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(readFileSync(path, "utf8"), original);
+    assert.equal(readFileSync(flow, "utf8"), "# Custom index\n");
+    assert.equal(existsSync(join(dir, ".claude")), false);
+    assert.match(preview.stdout, /flow index \(unchanged\)/);
+    const applied = captureCli(args);
+    assert.equal(applied.code, 0, applied.stderr);
+    const bytes = readFileSync(path).length;
+    assert.ok(preview.stdout.includes(`AGENTS.md (would update, ${bytes} B)`));
+    const forced = captureCli([...args, "--force", "--dry-run"]);
+    assert.equal(forced.code, 0, forced.stderr);
+    assert.match(forced.stdout, /settings \(unchanged\)/);
+    assert.match(forced.stdout, /flow index \(would update\)/);
+    assert.ok(forced.stdout.includes(`AGENTS.md (unchanged, ${bytes} B)`));
+    assert.equal(readFileSync(flow, "utf8"), "# Custom index\n");
+  });
+});
+
+test("init --dry-run rejects an oversized UTF-8 merge without modifying the project", () => {
+  withTempDir("dev-loop-init-preview-limit-", (dir) => {
+    const path = join(dir, "AGENTS.md");
+    const original = `# Project\n\n${"é".repeat(2_750)}\n`;
+    writeFileSync(path, original);
+    const result = captureCli(["--host", "copilot", "--dir", dir, "--dry-run"]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /would exceed 5500 UTF-8 bytes/);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(readdirSync(dir), ["AGENTS.md"]);
+    assert.equal(readFileSync(path, "utf8"), original);
+  });
+});
+
 test("init --host copilot creates .github/copilot/settings.json, docs/flows/INDEX.md, and AGENTS.md <= 5,500 UTF-8 bytes", () => {
   withTempDir("dev-loop-init-copilot-", (dir) => {
     const res = captureCli(["init", "--host", "copilot", "--dir", dir]);

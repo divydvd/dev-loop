@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## Unreleased
+- **Preview project initialization with `dev-loop init --dry-run`.**
+  - **What:** Print the target paths, planned actions, and resulting `AGENTS.md` UTF-8 byte count without writing files.
+  - **Why:** An existing project can check the proposed merge and its size before applying it.
+  - **Check:** Run `node --test scripts/init-project.test.mjs` to check the preview against initialization and verify that an oversized profile leaves the project untouched.
+
 ## 0.5.32 (2026-12-11)
 - **Add the deterministic slop-escape diff scanner (`scan-slop-escapes.mjs`), embed shadow-mode findings in Step-5 review packets, and upgrade `infra-review` Gate 5 to `GRADUATE_TO_CHECK` (Milestone `M1`).**
   - **What:** Add `skills/dev-loop/scripts/scan-slop-escapes.mjs` and repo-root wrapper `scripts/scan-slop-escapes.mjs` to scan added production code lines for `suppression-added`, `symptom-delay-hack`, `excuse-comment`, and `comment-bloat-block`, distinguish concrete external tracker or standard citations (`citedExternalRef: true`) from vague excuses, redact secrets, exit `0` in shadow mode, and exit `1` on uncited findings under `--strict`.

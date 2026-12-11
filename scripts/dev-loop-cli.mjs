@@ -9,7 +9,7 @@ import { isDirectCliExecution, runInitCli } from "./init-project.mjs";
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const USAGE = [
   "Usage: dev-loop <command> [options]",
-  "  init --host copilot|claude|gemini [--dir <path>] [--force]   Initialize a repository for dev-loop",
+  "  init --host copilot|claude|gemini [--dir <path>] [--force] [--dry-run]   Initialize a repository for dev-loop",
   "  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json]  Collect objective dev-loop metrics",
   "  -h, --help      Show help",
   "  -v, --version   Show version",
