@@ -1280,6 +1280,8 @@ test("M1-T1: shallow clone refuses blame-backed survival and churn while preserv
 
     const fixups = detectFixups(prs, { checkoutDir: shallowDir, windowDays: 14 });
     assert.equal(fixups.status, "shallow_clone");
+    assert.equal(fixups.coverage, "partial");
+    assert.deepEqual(fixups.unknownBecause, ["shallow_clone"]);
     assert.deepEqual(fixups.fixupPrNumbers, [11], "explicit_ref match still works on shallow clone");
 
     const rep = collectMetrics({

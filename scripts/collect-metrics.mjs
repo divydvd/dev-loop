@@ -204,7 +204,9 @@ export function detectFixups(prs, { repo = "", checkoutDir = null, windowDays = 
     }
   }
   const status = !hasGit && sorted.some(mayTouchProd) ? "blame_unavailable" : shallow ? "shallow_clone" : missingCommit ? "commit_missing" : "ok";
-  return { status, count: fixupSet.size, fixupPrNumbers: [...fixupSet].sort((a, b) => a - b), regressedPrNumbers: [...regressedSet].sort((a, b) => a - b), details };
+  const unknownBecause = status === "shallow_clone" ? ["shallow_clone"] : status === "blame_unavailable" ? ["checkout_unavailable"] : status === "commit_missing" ? ["commits_missing"] : [];
+  const coverage = status === "ok" ? "complete" : "partial";
+  return { status, coverage, unknownBecause, count: fixupSet.size, fixupPrNumbers: [...fixupSet].sort((a, b) => a - b), regressedPrNumbers: [...regressedSet].sort((a, b) => a - b), details };
 }
 
 function collectLedgerValidatedShas(ledgerData, repo) {
