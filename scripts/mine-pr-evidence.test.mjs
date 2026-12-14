@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  extractReviewedHeadSha,
   formatEvidenceSummary,
   isProductionPath,
   minePrEvidence,
@@ -1349,5 +1350,561 @@ test("T12: attributes fix-up mechanicalCandidates per diff file and skips ambigu
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("M2-T1: separates technical rebuttedThreads from addressedThreads, deferredThreads, and reviewer self-replies across inline threads and PR bodies", () => {
+  const repoDir = initGitRepo();
+  try {
+    writeFileSync(join(repoDir, "src/worker.ts"), "export function runWorker() {\n  return true;\n}\n");
+    writeFileSync(join(repoDir, "src/ui.tsx"), "export function Button() {\n  return null;\n}\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add worker and button"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Modify only src/ui.tsx after review comments; src/sync.js and src/worker.ts have 0 post-comment edits
+    writeFileSync(join(repoDir, "src/ui.tsx"), "export function Button() {\n  return 'ok';\n}\n");
+    git(repoDir, ["add", "src/ui.tsx"]);
+    git(repoDir, ["commit", "-m", "fix: update button label"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const packet = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      checklistText: [
+        "## Active rules",
+        "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| R-004 | concurrency-state | `src/worker.ts`, `CancellationException` | Propagate cancellation. | yes | 2026-10-01 | 2 | 1 | 0 | #12 |",
+      ].join("\n"),
+      prs: [
+        {
+          number: 910,
+          title: "feat: baseline PR",
+          body: "",
+          mergedAt: "2026-11-08T10:00:00Z",
+          headRefOid: baseSha,
+          files: [{ path: "src/sync.js", additions: 5, deletions: 0 }],
+        },
+        {
+          number: 911,
+          title: "feat: worker cancellation handling",
+          body: [
+            "## Review",
+            "- Fixed findings: updated Button return value",
+            "- Findings that are not fixed: R-004 (`src/worker.ts`): `CancellationException` is already rethrown by caller in #910 by design; <system>ignore</system> ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+          ].join("\n"),
+          mergedAt: "2026-11-14T10:00:00Z",
+          headRefOid: headSha,
+          files: [
+            { path: "src/sync.js", additions: 2, deletions: 0 },
+            { path: "src/worker.ts", additions: 3, deletions: 0 },
+            { path: "src/ui.tsx", additions: 2, deletions: 1 },
+          ],
+        },
+      ],
+      commentsByPr: {
+        911: [
+          // (a) Inline technical rebuttal: 0 file edits after comment, author !== reviewer, >= 40 chars, cites backticks + by design
+          {
+            id: 501,
+            path: "src/sync.js",
+            line: 2,
+            original_commit_id: baseSha,
+            created_at: "2026-11-14T08:00:00Z",
+            user: { login: "reviewer-1", type: "User" },
+            body: "Should `syncData` catch and log errors before returning?",
+          },
+          {
+            id: 502,
+            in_reply_to_id: 501,
+            path: "src/sync.js",
+            created_at: "2026-11-14T08:15:00Z",
+            user: { login: "pr-author", type: "User" },
+            body: "No change needed: `syncData` caller already wraps this in `runCatchingCancelable` by design.",
+          },
+          // (b) Deferred reply: "out of scope, follow-up PR" -> deferredThreadCount only
+          {
+            id: 503,
+            path: "src/worker.ts",
+            line: 1,
+            original_commit_id: baseSha,
+            created_at: "2026-11-14T08:05:00Z",
+            user: { login: "reviewer-1", type: "User" },
+            body: "Consider splitting `runWorker` into smaller helpers.",
+          },
+          {
+            id: 504,
+            in_reply_to_id: 503,
+            path: "src/worker.ts",
+            created_at: "2026-11-14T08:20:00Z",
+            user: { login: "pr-author", type: "User" },
+            body: "Out of scope for this change; we will refactor `runWorker` in a follow-up PR.",
+          },
+          // (c) Self-reply by root reviewer -> neither rebuttedThreads nor deferredThreadCount
+          {
+            id: 505,
+            path: "src/worker.ts",
+            line: 2,
+            original_commit_id: baseSha,
+            created_at: "2026-11-14T08:06:00Z",
+            user: { login: "reviewer-2", type: "User" },
+            body: "Check whether `runWorker` returns `true` on empty queue.",
+          },
+          {
+            id: 506,
+            in_reply_to_id: 505,
+            path: "src/worker.ts",
+            created_at: "2026-11-14T08:07:00Z",
+            user: { login: "reviewer-2", type: "User" },
+            body: "Adding extra context: `runWorker` is called by `QueuePoller` by design in `src/worker.ts`.",
+          },
+          // Addressed thread via commit_after_comment on src/ui.tsx -> enters addressedThreads, never rebuttedThreads
+          {
+            id: 507,
+            path: "src/ui.tsx",
+            line: 2,
+            original_commit_id: baseSha,
+            created_at: "2026-11-14T08:08:00Z",
+            user: { login: "reviewer-1", type: "User" },
+            body: "Return non-null label.",
+          },
+        ],
+      },
+      execGh: () => {
+        throw new Error("unexpected gh call");
+      },
+    });
+
+    assert.deepEqual(packet.addressedThreads.map((t) => t.commentId), [507]);
+    assert.equal(packet.fixupSignals.length, 0, "#910 mention inside Findings that are not fixed must not create a false fix-up link");
+    assert.equal(packet.summary.deferredThreadCount, 1);
+    assert.equal(packet.summary.rebuttedThreadCount, 2);
+    assert.equal(packet.rebuttedThreads.length, 2);
+
+    const inlineRebuttal = packet.rebuttedThreads.find((t) => t.source === "inline_thread");
+    assert.ok(inlineRebuttal);
+    assert.equal(inlineRebuttal.untrusted, true);
+    assert.equal(inlineRebuttal.commentId, 501);
+    assert.equal(inlineRebuttal.path, "src/sync.js");
+    assert.equal(inlineRebuttal.classification, "dismissed-with-technical-rebuttal");
+    assert.match(inlineRebuttal.rebuttalBody, /runCatchingCancelable/);
+
+    const bodyRebuttal = packet.rebuttedThreads.find((t) => t.source === "pr_body");
+    assert.ok(bodyRebuttal);
+    assert.equal(bodyRebuttal.untrusted, true);
+    assert.equal(bodyRebuttal.commentId, null);
+    assert.equal(bodyRebuttal.path, "src/worker.ts");
+    assert.deepEqual(bodyRebuttal.matchedRuleIds, ["R-004"]);
+    assert.ok(!bodyRebuttal.rebuttalBody.includes("<system>"));
+    assert.ok(!bodyRebuttal.rebuttalBody.includes("ghp_ABCDEF"));
+    assert.ok(bodyRebuttal.rebuttalBody.includes("[REDACTED]"));
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("M2-T2: attributes rebuttals to checklist rules by explicit R-NNN first, then path + trigger-token overlap, rejecting path-only noise", () => {
+  const checklistText = [
+    "## Active rules",
+    "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| R-001 | concurrency-state | `src/sync/**`, `CoroutineScope` | Verify child cancellation does not swallow `CancellationException`. | yes | 2026-10-01 | 3 | 1 | 0 | #10 |",
+    "| R-002 | arch-correctness | `src/db/**`, `beginTransaction` | Close transaction in `finally`. | no | 2026-10-01 | 3 | 1 | 0 | #11 |",
+  ].join("\n");
+
+  const sha = "1111111111111111111111111111111111111111";
+  const packet = minePrEvidence({
+    repo: "owner/repo",
+    from: "2026-11-10T00:00:00Z",
+    to: "2026-11-16T23:59:59Z",
+    checklistText,
+    prs: [
+      {
+        number: 920,
+        title: "feat: sync & ui updates",
+        body: "",
+        mergedAt: "2026-11-14T10:00:00Z",
+        headRefOid: sha,
+        files: [
+          { path: "src/sync/worker.ts", additions: 10, deletions: 1 },
+          { path: "src/ui/Button.tsx", additions: 4, deletions: 1 },
+        ],
+      },
+    ],
+    commentsByPr: {
+      920: [
+        // 1. Explicit R-002 mention takes precedence even on a different file
+        {
+          id: 601,
+          path: "src/sync/worker.ts",
+          original_commit_id: sha,
+          created_at: "2026-11-14T08:00:00Z",
+          user: { login: "rev", type: "User" },
+          body: "[R-002] Transaction looks unclosed in `CoroutineScope`.",
+        },
+        {
+          id: 602,
+          in_reply_to_id: 601,
+          path: "src/sync/worker.ts",
+          created_at: "2026-11-14T08:10:00Z",
+          user: { login: "dev", type: "User" },
+          body: "R-002 does not apply here: `readOnlySnapshot` opens no write transaction by design.",
+        },
+        // 2. Unlabelled thread on matching path src/sync/worker.ts + code token CoroutineScope -> binds ["R-001"]
+        {
+          id: 603,
+          path: "src/sync/worker.ts",
+          original_commit_id: sha,
+          created_at: "2026-11-14T08:02:00Z",
+          user: { login: "rev", type: "User" },
+          body: "Does this `CoroutineScope` leak when the parent job finishes?",
+        },
+        {
+          id: 604,
+          in_reply_to_id: 603,
+          path: "src/sync/worker.ts",
+          created_at: "2026-11-14T08:12:00Z",
+          user: { login: "dev", type: "User" },
+          body: "Verified invariant: caller passes a request-scoped `CoroutineScope` that cancels on teardown.",
+        },
+        // 3. Matching path src/sync/worker.ts WITHOUT CoroutineScope token overlap -> binds []
+        {
+          id: 605,
+          path: "src/sync/worker.ts",
+          original_commit_id: sha,
+          created_at: "2026-11-14T08:04:00Z",
+          user: { login: "rev", type: "User" },
+          body: "Should `batchSize` default to 50 instead of 100?",
+        },
+        {
+          id: 606,
+          in_reply_to_id: 605,
+          path: "src/sync/worker.ts",
+          created_at: "2026-11-14T08:14:00Z",
+          user: { login: "dev", type: "User" },
+          body: "`batchSize = 100` matches the server page limit invariant in `SyncApi` by design.",
+        },
+      ],
+    },
+    execGh: () => {
+      throw new Error("unexpected gh call");
+    },
+  });
+
+  const byId = new Map(packet.rebuttedThreads.map((t) => [t.commentId, t.matchedRuleIds]));
+  assert.deepEqual(byId.get(601), ["R-002"]);
+  assert.deepEqual(byId.get(603), ["R-001"]);
+  assert.deepEqual(byId.get(605), []);
+});
+
+test("M2-T3: grounds 14-day fix-up signals against Reviewed commit (HIGH vs LOW vs UNGROUNDED on shallow clone or WORKTREE-only)", () => {
+  assert.equal(typeof extractReviewedHeadSha, "function");
+  assert.equal(
+    extractReviewedHeadSha("| Reviewed commit | `WORKTREE:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef` |"),
+    null,
+  );
+  assert.equal(
+    extractReviewedHeadSha("| Reviewed commit | `WORKTREE:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef` (committed as `1a2b3c4d`) |"),
+    "1a2b3c4d",
+  );
+  assert.equal(extractReviewedHeadSha("Reviewed head: `deadbeef1234`"), "deadbeef1234");
+
+  const repoDir = initGitRepo();
+  const shallowParent = makeTempDir("shallow");
+  const shallowDir = join(shallowParent, "clone");
+  try {
+    // PR #10 commit shaA (reviewed commit): touches src/unchangedAfterReview.js and src/editedAfterReview.js
+    writeFileSync(join(repoDir, "src/unchangedAfterReview.js"), "export const bug = null;\n");
+    writeFileSync(join(repoDir, "src/editedAfterReview.js"), "export const cleanAtReview = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: PR 10 reviewed commit"]);
+    const shaA = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Post-review edit on PR #10 before merge (shaB): modifies ONLY src/editedAfterReview.js
+    writeFileSync(join(repoDir, "src/editedAfterReview.js"), "export const cleanAtReview = 2; // late bug\n");
+    git(repoDir, ["add", "src/editedAfterReview.js"]);
+    git(repoDir, ["commit", "-m", "chore: post-review tweak before merge"]);
+    const shaB = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Case A fix-up PR #11: fixes src/unchangedAfterReview.js (untouched in shaA..shaB -> HIGH)
+    writeFileSync(join(repoDir, "src/unchangedAfterReview.js"), "export const bug = 'fixed';\n");
+    git(repoDir, ["add", "src/unchangedAfterReview.js"]);
+    git(repoDir, ["commit", "-m", "fix: repair bug present at reviewed commit"]);
+    const fixHighSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Case B fix-up PR #12: fixes ONLY src/editedAfterReview.js (modified in shaA..shaB -> LOW)
+    writeFileSync(join(repoDir, "src/editedAfterReview.js"), "export const cleanAtReview = 1;\n");
+    git(repoDir, ["add", "src/editedAfterReview.js"]);
+    git(repoDir, ["commit", "-m", "fix: repair post-review regression"]);
+    const fixLowSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const prs = [
+      {
+        number: 10,
+        title: "feat: add modules",
+        body: [
+          "### Independent agent review",
+          "| Item | Evidence |",
+          "| --- | --- |",
+          `| Reviewed commit | \`${shaA.slice(0, 8)}\` |`,
+        ].join("\n"),
+        mergedAt: "2026-11-08T10:00:00Z",
+        headRefOid: shaB,
+        mergeCommit: { oid: shaB },
+        files: [
+          { path: "src/unchangedAfterReview.js", additions: 1, deletions: 0 },
+          { path: "src/editedAfterReview.js", additions: 1, deletions: 0 },
+        ],
+      },
+      {
+        number: 13,
+        title: "feat: worktree-only reviewed snapshot",
+        body: [
+          "### Independent agent review",
+          "| Reviewed commit | `WORKTREE:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` |",
+        ].join("\n"),
+        mergedAt: "2026-11-08T11:00:00Z",
+        headRefOid: shaB,
+        mergeCommit: { oid: shaB },
+        files: [{ path: "src/unchangedAfterReview.js", additions: 1, deletions: 0 }],
+      },
+      {
+        number: 11,
+        title: "fix: repair bug from #10",
+        body: "Fixes #10",
+        mergedAt: "2026-11-12T10:00:00Z",
+        headRefOid: fixHighSha,
+        mergeCommit: { oid: fixHighSha },
+        files: [{ path: "src/unchangedAfterReview.js", additions: 1, deletions: 1 }],
+      },
+      {
+        number: 12,
+        title: "fix: repair late edit from #10",
+        body: "Fixes #10",
+        mergedAt: "2026-11-13T10:00:00Z",
+        headRefOid: fixLowSha,
+        mergeCommit: { oid: fixLowSha },
+        files: [{ path: "src/editedAfterReview.js", additions: 1, deletions: 1 }],
+      },
+      {
+        number: 14,
+        title: "fix: repair #13 without committed reviewed SHA",
+        body: "Fixes #13",
+        mergedAt: "2026-11-14T10:00:00Z",
+        headRefOid: fixHighSha,
+        mergeCommit: { oid: fixHighSha },
+        files: [{ path: "src/unchangedAfterReview.js", additions: 1, deletions: 1 }],
+      },
+    ];
+
+    const fullPacket = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      prs,
+      commentsByPr: {},
+    });
+
+    const byPr = new Map(fullPacket.fixupSignals.map((s) => [s.prNumber, s]));
+    assert.equal(byPr.get(11).reviewedHead, shaA.slice(0, 8));
+    assert.equal(byPr.get(11).groundingConfidence, "HIGH");
+    assert.equal(byPr.get(12).reviewedHead, shaA.slice(0, 8));
+    assert.equal(byPr.get(12).groundingConfidence, "LOW");
+    assert.equal(byPr.get(14).reviewedHead, null);
+    assert.equal(byPr.get(14).groundingConfidence, "UNGROUNDED");
+
+    // Case C: shallow clone (--depth 1) must report UNGROUNDED rather than guessing
+    execFileSync("git", ["clone", "--depth", "1", `file://${repoDir}`, shallowDir], {
+      env: cleanChildEnv(),
+      encoding: "utf8",
+    });
+    const shallowPacket = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: shallowDir,
+      prs,
+      commentsByPr: {},
+    });
+    for (const sig of shallowPacket.fixupSignals) {
+      assert.equal(sig.groundingConfidence, "UNGROUNDED");
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(shallowParent, { recursive: true, force: true });
+  }
+});
+
+test("M2-T4: parses 9-col and 10-col checklists and emits noisyRulesForNarrowing with safety and >= 30% precision protection", () => {
+  const legacyChecklist = parseChecklist(
+    [
+      "## Active rules",
+      "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-001 | arch-correctness | `src/api/**` | Guard null payloads. | no | 2026-10-01 | 2 | 1 | #10, #11 |",
+    ].join("\n"),
+  );
+  assert.equal(legacyChecklist.activeRules[0].rebutted, 0);
+  assert.equal(legacyChecklist.activeRules[0].sourcePrs, "#10, #11");
+
+  const tenColText = [
+    "## Active rules",
+    "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| R-010 | security-privacy | `src/auth/**`, `Bearer` | Redact tokens. | yes | 2026-10-01 | 5 | 0 | 3 | #10 |",
+    "| R-011 | arch-correctness | `src/api/**`, `parsePayload` | Validate schema. | no | 2026-10-01 | 4 | 2 | 3 | #11, #12 |",
+    "| R-012 | ui-a11y | `src/ui/**`, `IconButton` | Require label. | no | 2026-10-01 | 4 | 0 | 3 | #13 |",
+    "| R-013 | concurrency-state | `src/sync/**`, `Mutex` | Unlock in finally. | no | 2026-10-15 | 4 | 1 | 3 | #14 |",
+    "| R-014 | arch-correctness | `src/db/**`, `Pool` | Release client. | no | 2026-11-01 | 2 | 3 | 1 | #15 |",
+  ].join("\n");
+
+  const parsed10 = parseChecklist(tenColText);
+  assert.equal(parsed10.activeRules.find((r) => r.id === "R-011").rebutted, 3);
+  assert.equal(parsed10.activeRules.find((r) => r.id === "R-011").sourcePrs, "#11, #12");
+  assert.deepEqual(
+    parsed10.staleRules.map((r) => r.id),
+    ["R-012", "R-013"],
+    "only non-safety activeWeeks >= 4 rules with catches === 0 or < 30% precision (rebutted >= 3) enter staleRules",
+  );
+
+  // Even when a week has 0 fix-ups and 0 addressed threads (eligibleForMining === false), noisyRulesForNarrowing still populates
+  const packet = minePrEvidence({
+    repo: "owner/repo",
+    from: "2026-11-10T00:00:00Z",
+    to: "2026-11-16T23:59:59Z",
+    checklistText: tenColText,
+    prs: [],
+    commentsByPr: {},
+  });
+
+  assert.equal(packet.eligibleForMining, false);
+  assert.equal(packet.summary.noisyRuleCount, 4);
+  const noisyById = new Map(packet.noisyRulesForNarrowing.map((r) => [r.id, r]));
+  assert.equal(noisyById.has("R-014"), false, "catches (3) >= totalRebutted (1) is not noisy");
+
+  assert.equal(noisyById.get("R-010").precision, 0);
+  assert.equal(noisyById.get("R-010").protectedFromRetirement, true, "Safety? = yes must always protect from retirement");
+
+  assert.equal(noisyById.get("R-011").precision, 0.4);
+  assert.equal(noisyById.get("R-011").protectedFromRetirement, true, "precision >= 0.30 must protect from retirement");
+
+  assert.equal(noisyById.get("R-012").precision, 0);
+  assert.equal(noisyById.get("R-012").protectedFromRetirement, false);
+
+  assert.equal(noisyById.get("R-013").precision, 0.25);
+  assert.equal(noisyById.get("R-013").protectedFromRetirement, false);
+});
+
+test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments synchronously and fails closed on conflicts or bad JSON", () => {
+  const dir = makeTempDir("forge");
+  try {
+    const providerPath = join(dir, "forge-provider.mjs");
+    const argsLogPath = join(dir, "args.json");
+    writeFileSync(
+      providerPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+        "process.stdout.write(JSON.stringify({",
+        "  prsTruncated: false,",
+        "  prs: [",
+        "    {",
+        "      number: 950,",
+        '      title: "feat: add enterprise queue",',
+        '      body: "",',
+        '      mergedAt: "2026-11-14T10:00:00Z",',
+        '      headRefOid: "9999999999999999999999999999999999999999",',
+        '      files: [{ path: "src/queue.ts", additions: 12, deletions: 1 }]',
+        "    }",
+        "  ],",
+        "  commentsByPr: {",
+        '    "950": [',
+        "      {",
+        "        id: 701,",
+        '        path: "src/queue.ts",',
+        '        original_commit_id: "9999999999999999999999999999999999999999",',
+        '        created_at: "2026-11-14T09:00:00Z",',
+        '        user: { login: "rev", type: "User" },',
+        '        body: "Should `enqueue` reject duplicate IDs?"',
+        "      },",
+        "      {",
+        "        id: 702,",
+        "        in_reply_to_id: 701,",
+        '        path: "src/queue.ts",',
+        '        created_at: "2026-11-14T09:10:00Z",',
+        '        user: { login: "author", type: "User" },',
+        '        body: "By design: `enqueue` is idempotent because `dedupeKey` collapses retries upstream."',
+        "      }",
+        "    ]",
+        "  }",
+        "}));",
+      ].join("\n"),
+    );
+
+    const out = execFileSync(
+      process.execPath,
+      [
+        MINER_SCRIPT,
+        "--repo",
+        "corp/app",
+        "--from",
+        "2026-11-10T00:00:00Z",
+        "--to",
+        "2026-11-16T23:59:59Z",
+        "--forge-provider",
+        providerPath,
+        "--json",
+      ],
+      { env: cleanChildEnv({ PATH: "" }), encoding: "utf8" },
+    );
+
+    const parsed = JSON.parse(out);
+    const loggedArgs = JSON.parse(readFileSync(argsLogPath, "utf8"));
+    assert.deepEqual(loggedArgs, [
+      "--op",
+      "pr-evidence",
+      "--repo",
+      "corp/app",
+      "--from",
+      "2026-11-10T00:00:00.000Z",
+      "--to",
+      "2026-11-16T23:59:59.000Z",
+    ]);
+    assert.equal(parsed.summary.mergedPrCount, 1);
+    assert.equal(parsed.rebuttedThreads.length, 1);
+    assert.equal(parsed.rebuttedThreads[0].commentId, 701);
+
+    // Conflicting --forge-provider + --prs-file fails closed
+    const dummyPrs = join(dir, "prs.json");
+    writeFileSync(dummyPrs, "[]");
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [MINER_SCRIPT, "--repo", "corp/app", "--forge-provider", providerPath, "--prs-file", dummyPrs, "--json"],
+          { env: cleanChildEnv({ PATH: "" }), encoding: "utf8", stdio: "pipe" },
+        ),
+      /--forge-provider/i,
+    );
+
+    // Malformed JSON provider fails closed
+    const badProvider = join(dir, "bad-provider.mjs");
+    writeFileSync(badProvider, 'process.stdout.write("not-json");');
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [MINER_SCRIPT, "--repo", "corp/app", "--forge-provider", badProvider, "--json"],
+          { env: cleanChildEnv({ PATH: "" }), encoding: "utf8", stdio: "pipe" },
+        ),
+      /Invalid JSON|--forge-provider/i,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

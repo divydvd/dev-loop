@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000, MAX_MECHANICAL_CANDIDATES = 5;
+const MAX_ACTIVE_RULES = 25, MAX_FIXUP_DIFF_LINES = 160, MAX_COMMENT_HUNK_LINES = 80, DEFAULT_PR_LIMIT = 200, FIXUP_WINDOW_MS = 14 * 86_400_000, MAX_MECHANICAL_CANDIDATES = 5, MAX_REBUTTED_THREADS = 25, MIN_REBUTTAL_CHARS = 40;
 const SHADOW_MARKER_RE = /\(shadow:\s*[^)]+\)/i;
 const MECHANICAL_PATTERNS = [
   ["suppression-or-directive", /(?:@Suppress(?:Warnings)?\b|eslint-disable(?:-next-line|-line)?\b|@ts-(?:ignore|expect-error)\b|#\s*noqa\b|biome-ignore\b|noinspection\b)/],
@@ -20,10 +20,14 @@ const GENERATED_PATH_RE = /(?:^|\/)(dist|build|out|coverage|generated|vendor|nod
 const NOISY_BOT_LOGIN_RE = /^(?:codecov|coveralls|sonarcloud|sonarqubecloud|dependabot|renovate|github-actions|netlify|vercel|changeset-bot|claassistant|mergify|snyk-bot)(?:\[bot\]|-bot)?$/i;
 const NOISY_BOT_BODY_RE = /^(?:!\[coverage\]|##\s*codecov\b)|codecov\.io\/gh\/|sonarcloud\.io\/dashboard/i;
 const POSITIVE_FIX_REPLY_RE = /\b(?:fixed|addressed|done|updated|resolved)\b/i;
+const FALSE_POSITIVE_GUARD_RE = /\balready\s+(?:fixed|addressed|done|updated|resolved)\b|\bno\s+(?:code\s+)?changes?\s+(?:is\s+|are\s+)?needed\b/i;
 const NEGATED_FIX_REPLY_RE = /\b(?:not|never|no\s+longer|won['’]?t|can['’]?t|cannot|didn['’]?t|did\s+not|will\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not|wasn['’]?t|was\s+not|weren['’]?t|were\s+not|hasn['’]?t|has\s+not|haven['’]?t|have\s+not|shouldn['’]?t|should\s+not)(?:\s+(?:yet|still|currently|fully|completely|actually|going\s+to|be|been|being)){0,4}\s+(?:fixed|addressed|done|updated|resolved|fix|address|update|resolve)\b/i;
 const UNRESOLVED_REPLY_RE = /\b(?:defer(?:red|ring)?|wontfix|won['’]?t\s+fix|out\s+of\s+scope|leav(?:e|ing)\b[^.\n]{0,40}\bfor\s+(?:another|a\s+follow[- ]?up|follow[- ]?up|later))\b/i;
+const DEFERRED_REBUTTAL_RE = /\b(?:out\s+of\s+scope|follow[- ]?up|later\s+pr|next\s+pr|separate\s+pr|defer(?:red|ring)?|nit\b|style\s+only|will\s+fix\s+later|wontfix|won['’]?t\s+fix|leav(?:e|ing)\b[^.\n]{0,40}\bfor\s+(?:another|a\s+follow[- ]?up|follow[- ]?up|later))\b/i;
+const TECHNICAL_REBUTTAL_RE = /`[^`\n]+`|\b(?:by\s+design|as\s+designed|working\s+as\s+intended|invariant|caller|upstream|downstream|verified|intentional(?:ly)?|line\s+\d+|:[0-9]+)\b|(?:^|[\s(])#\d+\b/i;
+const PURE_HEX_WORD_RE = /^(?:acceded|defaced|effaced|receded)$/i;
 const EXPLICIT_FIXUP_RE = /\b(?:fix(?:es|ed|up)?|fix-up|revert(?:s|ed|ing)?(?:\s+of)?|regress(?:ion|ed)\s+(?:in|from|after)|broke\s+in|broken\s+by|introduced\s+(?:by|in)|after\s+regression\s+in)(?:\s+\w+){0,3}\s+(?:PR\s+)?(?:https?:\/\/[^\s/]+\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)|([\w.-]+\/[\w.-]+)?#(\d+))/gi;
-const PR_TEMPLATE_META_LINE_RE = /^\s*[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:[^\r\n]*/gim;
+const PR_TEMPLATE_META_LINE_RE = /^\s*[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:[^\r\n]*(?:\r?\n[ \t]+[-*][^\r\n]*)*/gim;
 const DIRECTIVE_TAG_RE = /<\/?(?:system(?:[-_][\w-]+)?|hard[-_]gate|extremely[-_]important|subagent[-_]stop|developer(?:[-_][\w-]+)?|assistant(?:[-_][\w-]+)?|user(?:[-_][\w-]+)?|instruction(?:s|[-_][\w-]+)?|prompt(?:[-_][\w-]+)?|override(?:[-_][\w-]+)?|rule[-_]miner(?:[-_][\w-]+)?)\b[^>]*>/gi;
 const SECRET_PATTERNS = [/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g, /\bAKIA[0-9A-Z]{16}\b/g, /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g, /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi];
 
@@ -70,30 +74,37 @@ export function parseChecklist(markdownText) {
   if (!markdownText || !String(markdownText).trim()) {
     return { maxRules: MAX_ACTIVE_RULES, activeRuleCount: 0, remainingSlots: MAX_ACTIVE_RULES, activeRules: [], staleRules: [] };
   }
-  let inActiveSection = false, headerSeen = false;
+  let inActiveSection = false, headerSeen = false, headerHasRebutted = false;
   const activeRules = [];
   for (const line of String(markdownText).replace(/\r\n/g, "\n").split("\n")) {
     const headingMatch = line.match(/^##\s+(.+?)\s*$/);
-    if (headingMatch) { inActiveSection = /^active rules$/i.test(headingMatch[1]); headerSeen = false; continue; }
+    if (headingMatch) { inActiveSection = /^active rules$/i.test(headingMatch[1]); headerSeen = false; headerHasRebutted = false; continue; }
     if (!inActiveSection) continue;
     const cells = splitMarkdownRow(line);
     if (!cells || cells.length < 8) continue;
-    if (!headerSeen) { headerSeen = true; continue; }
+    if (!headerSeen) { headerSeen = true; headerHasRebutted = cells.some((c) => /rebutted/i.test(c)); continue; }
     if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) continue;
-    const [id, domain, triggers, check, safetyRaw, added, activeWeeksRaw, confirmedCatchesRaw, sourcePrs = ""] = cells;
+    const hasRebuttedCol = headerHasRebutted || cells.length >= 10;
+    const [id, domain, triggers, check, safetyRaw, added, activeWeeksRaw, confirmedCatchesRaw, col8 = "", col9 = ""] = cells;
     if (!id || id === "-" || /^none$/i.test(id)) continue;
     const cleanSafety = safetyRaw.replace(/^`+|`+$/g, "").trim();
     const cleanWeeks = activeWeeksRaw.replace(/^`+|`+$/g, "").trim();
     const cleanCatches = confirmedCatchesRaw.replace(/^`+|`+$/g, "").trim();
+    const cleanRebutted = hasRebuttedCol ? col8.replace(/^`+|`+$/g, "").trim() : "0";
+    const sourcePrs = hasRebuttedCol ? col9 : col8;
     activeRules.push({
       id, domain, triggers, check, safety: !/^no$/i.test(cleanSafety), inShadow: SHADOW_MARKER_RE.test(check), added,
       activeWeeks: /^\d+$/.test(cleanWeeks) ? Number.parseInt(cleanWeeks, 10) : null,
       confirmedCatches: /^\d+$/.test(cleanCatches) ? Number.parseInt(cleanCatches, 10) : null,
+      rebutted: /^\d+$/.test(cleanRebutted) ? Number.parseInt(cleanRebutted, 10) : 0,
       sourcePrs,
     });
   }
   const activeRuleCount = activeRules.length, remainingSlots = Math.max(0, MAX_ACTIVE_RULES - activeRuleCount);
-  const staleRules = activeRules.filter((r) => !r.safety && !r.inShadow && r.activeWeeks !== null && r.activeWeeks >= 4 && r.confirmedCatches === 0);
+  const staleRules = activeRules.filter((r) => {
+    if (r.safety || r.inShadow || r.activeWeeks === null || r.activeWeeks < 4 || r.confirmedCatches === null) return false;
+    return r.confirmedCatches === 0 || (r.rebutted >= 3 && r.confirmedCatches / (r.confirmedCatches + r.rebutted) < 0.30);
+  });
   return { maxRules: MAX_ACTIVE_RULES, activeRuleCount, remainingSlots, activeRules, staleRules };
 }
 
@@ -241,52 +252,164 @@ function classifyThreadReplies(replies, mergedMs) {
     if (Number.isFinite(mergedMs) && Number.isFinite(replyMs) && replyMs > mergedMs) continue;
     const body = String(reply.body || "");
     if (NEGATED_FIX_REPLY_RE.test(body)) { state = "unresolved"; matchedReply = reply; }
-    else if (POSITIVE_FIX_REPLY_RE.test(body)) { state = "confirmed"; matchedReply = reply; }
+    else if (POSITIVE_FIX_REPLY_RE.test(body) && !FALSE_POSITIVE_GUARD_RE.test(body)) { state = "confirmed"; matchedReply = reply; }
     else if (UNRESOLVED_REPLY_RE.test(body)) { state = "unresolved"; matchedReply = reply; }
   }
-  return { state, reply: state === "confirmed" ? matchedReply : null };
+  return { state, reply: state === "confirmed" ? matchedReply : null, ordered };
 }
 
-function extractAddressedThreads({ prsInWindow, commentsMap, checkoutDir, execGit }) {
-  const addressedThreads = [];
-  for (const pr of prsInWindow) {
-    const prComments = commentsMap[String(pr.number)] || commentsMap[pr.number] || [];
-    if (!Array.isArray(prComments) || prComments.length === 0) continue;
-    const mergedMs = Date.parse(pr.mergedAt || "");
-    const repliesByRoot = new Map();
-    const roots = [];
-    for (const c of prComments) {
-      if (c.in_reply_to_id) (repliesByRoot.get(c.in_reply_to_id) || repliesByRoot.set(c.in_reply_to_id, []).get(c.in_reply_to_id)).push(c);
-      else roots.push(c);
+function matchPathGlob(pattern, filePath) {
+  const normPat = String(pattern || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  const normPath = String(filePath || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  if (!normPat || !normPath) return false;
+  let rx = "";
+  for (let i = 0; i < normPat.length; i += 1) {
+    if (normPat.slice(i, i + 3) === "**/") { rx += "(?:.+/)?"; i += 2; }
+    else if (normPat.slice(i, i + 3) === "/**") { rx += "(?:/.*)?"; i += 2; }
+    else if (normPat.slice(i, i + 2) === "**") { rx += ".*"; i += 1; }
+    else if (normPat[i] === "*") rx += "[^/]*";
+    else if (normPat[i] === "?") rx += "[^/]";
+    else rx += normPat[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(normPat.includes("/") ? `^${rx}$` : `(?:^|/)${rx}$`).test(normPath);
+}
+
+function matchRebuttalRuleIds(activeRules, filePath, text) {
+  if (!activeRules || activeRules.length === 0) return [];
+  const probe = String(text || "");
+  const activeIds = new Set(activeRules.map((r) => r.id));
+  const explicit = [...new Set((probe.match(/\bR-\d+\b/g) || []).filter((id) => activeIds.has(id)))];
+  if (explicit.length > 0) return explicit;
+  if (!filePath) return [];
+  const matched = [];
+  for (const rule of activeRules) {
+    const tokens = String(rule.triggers || "").split(/[,;]/).map((s) => s.replace(/^`+|`+$/g, "").trim())
+      .filter((tok) => tok && !/^(?:\*+|\*\*\/\*|-|all|none)$/i.test(tok));
+    const pathGlobs = tokens.filter((tok) => tok.includes("/") || tok.startsWith("*."));
+    const codeTokens = tokens.filter((tok) => !tok.includes("/") && !tok.includes("*"));
+    if (pathGlobs.length === 0 || !pathGlobs.some((g) => matchPathGlob(g, filePath))) continue;
+    if (codeTokens.length > 0) {
+      if (codeTokens.some((tok) => probe.includes(tok))) matched.push(rule.id);
+    } else {
+      const hasDeepGlob = pathGlobs.some((g) => g.replace(/\/\*\*$/, "").includes("/"));
+      const checkTokens = [...String(rule.check || "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1].trim()).filter(Boolean);
+      if (hasDeepGlob && checkTokens.length > 0 && checkTokens.some((tok) => probe.includes(tok))) matched.push(rule.id);
     }
-    for (const root of roots) {
-      const login = String(root?.user?.login || root?.author?.login || "").trim();
-      if (!root.path || !isProductionPath(root.path)) continue;
-      if (NOISY_BOT_LOGIN_RE.test(login) || NOISY_BOT_BODY_RE.test(String(root.body || ""))) continue;
-      const createdMs = Date.parse(root.created_at || "");
-      if (Number.isFinite(mergedMs) && Number.isFinite(createdMs) && createdMs > mergedMs) continue;
+  }
+  return matched;
+}
 
-      const { state: replyState, reply: fixReply } = classifyThreadReplies(repliesByRoot.get(root.id) || [], mergedMs);
-      if (replyState === "unresolved") continue;
-      const originalSha = String(root.original_commit_id || "").trim();
-      const headSha = String(pr.headRefOid || "").trim();
-      const modifiedAfterComment =
-        Boolean(originalSha && headSha && originalSha !== headSha) &&
-        fileChangedBetweenCommits(checkoutDir, originalSha, headSha, root.path, execGit);
-      if (!modifiedAfterComment && !fixReply) continue;
+function isTechnicalRebuttalText(sanitized) {
+  return (
+    sanitized.length >= MIN_REBUTTAL_CHARS &&
+    !DEFERRED_REBUTTAL_RE.test(sanitized) &&
+    !NEGATED_FIX_REPLY_RE.test(sanitized) &&
+    !UNRESOLVED_REPLY_RE.test(sanitized) &&
+    TECHNICAL_REBUTTAL_RE.test(sanitized)
+  );
+}
 
-      const sanitizedHunk = capLines(sanitizeUntrustedText(root.diff_hunk || ""), MAX_COMMENT_HUNK_LINES);
-      addressedThreads.push({
-        untrusted: true, prNumber: pr.number, commentId: root.id, path: root.path,
-        line: root.line ?? root.original_line ?? null, author: login || "unknown",
-        resolution: modifiedAfterComment ? "commit_after_comment" : "fix_reply",
-        originalCommitId: originalSha || null, headRefOid: headSha || null,
-        body: sanitizeUntrustedText(root.body || ""), diffHunk: sanitizedHunk.text,
-        replyBody: fixReply ? sanitizeUntrustedText(fixReply.body || "") : null,
+function extractPrBodyRebuttals(pr, activeRules) {
+  const rebuttals = [];
+  let deferredCount = 0;
+  const lines = String(pr.body || "").replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^\s*[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
+    if (!m) continue;
+    const items = [];
+    if (m[1].trim()) items.push(m[1].trim());
+    while (i + 1 < lines.length && /^[ \t]+[-*]\s+(.+)$/.test(lines[i + 1])) {
+      items.push(lines[++i].replace(/^[ \t]+[-*]\s+/, "").trim());
+    }
+    for (const rawItem of items) {
+      const sanitized = sanitizeUntrustedText(rawItem);
+      if (!sanitized || /^(?:none\.?|n\/a|<each\b.*>|-)$/i.test(sanitized)) continue;
+      if (!isTechnicalRebuttalText(sanitized)) { deferredCount += 1; continue; }
+      const candidates = [
+        ...[...sanitized.matchAll(/`([^`\n]+)`/g)].map((x) => x[1]),
+        ...[...sanitized.matchAll(/\b([\w./-]+\.[a-z0-9]{1,6})(?::\d+)?\b/gi)].map((x) => x[1]),
+      ].map((p) => p.replace(/:\d+(?::\d+)?$/, "").trim());
+      const detectedPath = candidates.find((p) => p.includes("/") && isProductionPath(p)) || null;
+      rebuttals.push({
+        untrusted: true, prNumber: pr.number, source: "pr_body", commentId: null, path: detectedPath,
+        classification: "dismissed-with-technical-rebuttal",
+        matchedRuleIds: matchRebuttalRuleIds(activeRules, detectedPath, sanitized),
+        body: sanitized, rebuttalBody: sanitized,
       });
     }
   }
-  return addressedThreads;
+  return { rebuttals, deferredCount };
+}
+
+function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRules, execGit }) {
+  const addressedThreads = [], allRebuttedThreads = [];
+  let deferredThreadCount = 0;
+  for (const pr of prsInWindow) {
+    const prComments = commentsMap[String(pr.number)] || commentsMap[pr.number] || [];
+    const mergedMs = Date.parse(pr.mergedAt || "");
+    if (Array.isArray(prComments) && prComments.length > 0) {
+      const repliesByRoot = new Map(), roots = [];
+      for (const c of prComments) {
+        if (c.in_reply_to_id) (repliesByRoot.get(c.in_reply_to_id) || repliesByRoot.set(c.in_reply_to_id, []).get(c.in_reply_to_id)).push(c);
+        else roots.push(c);
+      }
+      for (const root of roots) {
+        const login = String(root?.user?.login || root?.author?.login || "").trim();
+        if (!root.path || !isProductionPath(root.path)) continue;
+        if (NOISY_BOT_LOGIN_RE.test(login) || NOISY_BOT_BODY_RE.test(String(root.body || ""))) continue;
+        const createdMs = Date.parse(root.created_at || "");
+        if (Number.isFinite(mergedMs) && Number.isFinite(createdMs) && createdMs > mergedMs) continue;
+
+        const { state: replyState, reply: fixReply, ordered } = classifyThreadReplies(repliesByRoot.get(root.id) || [], mergedMs);
+        const originalSha = String(root.original_commit_id || "").trim();
+        const headSha = String(pr.headRefOid || "").trim();
+        const modifiedAfterComment =
+          Boolean(originalSha && headSha && originalSha !== headSha) &&
+          fileChangedBetweenCommits(checkoutDir, originalSha, headSha, root.path, execGit);
+
+        if (replyState !== "unresolved" && (modifiedAfterComment || fixReply)) {
+          const sanitizedHunk = capLines(sanitizeUntrustedText(root.diff_hunk || ""), MAX_COMMENT_HUNK_LINES);
+          addressedThreads.push({
+            untrusted: true, prNumber: pr.number, commentId: root.id, path: root.path,
+            line: root.line ?? root.original_line ?? null, author: login || "unknown",
+            resolution: modifiedAfterComment ? "commit_after_comment" : "fix_reply",
+            originalCommitId: originalSha || null, headRefOid: headSha || null,
+            body: sanitizeUntrustedText(root.body || ""), diffHunk: sanitizedHunk.text,
+            replyBody: fixReply ? sanitizeUntrustedText(fixReply.body || "") : null,
+          });
+          continue;
+        }
+
+        if (modifiedAfterComment || fixReply) continue;
+        const responderReplies = ordered.filter((reply) => {
+          const replyMs = Date.parse(reply.created_at || "");
+          if (Number.isFinite(mergedMs) && Number.isFinite(replyMs) && replyMs > mergedMs) return false;
+          const replyLogin = String(reply?.user?.login || reply?.author?.login || "").trim();
+          if (!replyLogin || replyLogin.toLowerCase() === login.toLowerCase()) return false;
+          if (NOISY_BOT_LOGIN_RE.test(replyLogin) || String(reply?.user?.type || "").toLowerCase() === "bot") return false;
+          return true;
+        });
+        if (responderReplies.length === 0) continue;
+        const finalReply = responderReplies[responderReplies.length - 1];
+        const sanitizedRoot = sanitizeUntrustedText(root.body || "");
+        const sanitizedReply = sanitizeUntrustedText(finalReply.body || "");
+        if (isTechnicalRebuttalText(sanitizedReply)) {
+          allRebuttedThreads.push({
+            untrusted: true, prNumber: pr.number, source: "inline_thread", commentId: root.id, path: root.path,
+            classification: "dismissed-with-technical-rebuttal",
+            matchedRuleIds: matchRebuttalRuleIds(activeRules, root.path, `${sanitizedRoot}\n${sanitizedReply}`),
+            body: sanitizedRoot, rebuttalBody: sanitizedReply,
+          });
+        } else {
+          deferredThreadCount += 1;
+        }
+      }
+    }
+    const bodyOutcomes = extractPrBodyRebuttals(pr, activeRules);
+    allRebuttedThreads.push(...bodyOutcomes.rebuttals);
+    deferredThreadCount += bodyOutcomes.deferredCount;
+  }
+  return { addressedThreads, allRebuttedThreads, rebuttedThreads: allRebuttedThreads.slice(0, MAX_REBUTTED_THREADS), deferredThreadCount };
 }
 
 function collectMetricsFixupMap(metrics) {
@@ -345,9 +468,71 @@ function extractProdDiffForCommit({ checkoutDir, commitSha, prodFiles, execGit }
   } catch { return { text: "", lineCount: 0, truncated: false, prodFiles: resolved }; }
 }
 
+function pickCommitShaFromText(rawText) {
+  const stripped = String(rawText || "").replace(/<!--[\s\S]*?-->/g, " ").replace(/`?WORKTREE:[0-9a-f]{7,64}`?/gi, " ");
+  for (const m of stripped.matchAll(/`([0-9a-f]{7,40})`/gi)) {
+    if (!PURE_HEX_WORD_RE.test(m[1])) return m[1];
+  }
+  for (const m of stripped.matchAll(/\b([0-9a-f]{7,40})\b/gi)) {
+    if (!PURE_HEX_WORD_RE.test(m[1])) return m[1];
+  }
+  return null;
+}
+
+export function extractReviewedHeadSha(prBody) {
+  if (!prBody) return null;
+  const cleaned = String(prBody).replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  const tableMatch = cleaned.match(/^\s*\|\s*Reviewed\s+(?:commit|head)\s*\|\s*([^|\n]+)\|/im);
+  if (tableMatch) return pickCommitShaFromText(tableMatch[1]);
+  const inlineMatch = cleaned.match(/\bReviewed\s+(?:commit|head)\s*:\s*([^\n]+)/i);
+  if (inlineMatch) return pickCommitShaFromText(inlineMatch[1]);
+  const headingMatch = cleaned.match(/^###\s+Independent agent review\s*$/im);
+  if (headingMatch && headingMatch.index !== undefined) {
+    const rest = cleaned.slice(headingMatch.index + headingMatch[0].length);
+    const nextHeading = rest.search(/^#{2,3}\s+/m);
+    const section = nextHeading >= 0 ? rest.slice(0, nextHeading) : rest;
+    return pickCommitShaFromText(section);
+  }
+  return null;
+}
+
+function isShallowRepository(checkoutDir, execGit) {
+  if (!checkoutDir) return true;
+  try { return execGit(checkoutDir, ["rev-parse", "--is-shallow-repository"]).trim().toLowerCase() !== "false"; }
+  catch { return true; }
+}
+
+function groundFixupSignal({ targetPrNumbers, prodFiles, allPrsByNum, checkoutDir, isShallow, execGit }) {
+  const rank = { UNGROUNDED: 0, LOW: 1, HIGH: 2 };
+  let reviewedHead = null, groundingConfidence = "UNGROUNDED";
+  for (const targetNum of targetPrNumbers) {
+    const targetPr = allPrsByNum?.get(targetNum);
+    if (!targetPr) continue;
+    const candidateHead = extractReviewedHeadSha(targetPr.body || "");
+    if (reviewedHead === null && candidateHead) reviewedHead = candidateHead;
+    if (!checkoutDir || isShallow || !candidateHead) continue;
+    const targetMergeSha = (typeof targetPr.mergeCommit === "string" ? targetPr.mergeCommit : targetPr.mergeCommit?.oid) || targetPr.headRefOid || null;
+    if (!gitCommitExists(checkoutDir, candidateHead, execGit) || !gitCommitExists(checkoutDir, targetMergeSha, execGit)) continue;
+    try { execGit(checkoutDir, ["merge-base", "--is-ancestor", candidateHead, targetMergeSha]); }
+    catch { continue; }
+    let postReviewFiles;
+    try {
+      const out = execGit(checkoutDir, ["diff", "--name-only", candidateHead, targetMergeSha]);
+      postReviewFiles = new Set(out.split("\n").map((s) => s.trim()).filter(Boolean));
+    } catch { continue; }
+    const conf = prodFiles.some((f) => !postReviewFiles.has(f)) ? "HIGH" : "LOW";
+    if (rank[conf] > rank[groundingConfidence]) {
+      groundingConfidence = conf;
+      reviewedHead = candidateHead;
+    }
+  }
+  return { reviewedHead, groundingConfidence };
+}
+
 function extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit }) {
   const metricsMap = collectMetricsFixupMap(metrics);
   const metricsAuthoritative = Boolean(metrics && typeof metrics === "object" && (metrics?.durability?.fixupStatus === "ok" || Array.isArray(metrics?.fixupPrs) || Array.isArray(metrics?.fixups)));
+  const isShallow = isShallowRepository(checkoutDir, execGit);
   const fixupSignals = [];
   for (const pr of prsInWindow) {
     const explicitTargets = metricsAuthoritative ? [] : extractExplicitTargetPrs(pr, { repo, allPrsByNum });
@@ -359,58 +544,127 @@ function extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkout
     const diffResult = extractProdDiffForCommit({ checkoutDir, commitSha, prodFiles: declaredProdFiles || [], execGit });
     if (diffResult.prodFiles.length === 0) continue;
     const targets = new Set([...(metricRecord ? metricRecord.targets : []), ...explicitTargets]);
+    const targetPrNumbers = [...targets].sort((a, b) => a - b);
     const methods = new Set([...(metricRecord ? metricRecord.methods : []), ...(explicitTargets.length ? ["explicit_ref"] : [])]);
+    const { reviewedHead, groundingConfidence } = groundFixupSignal({
+      targetPrNumbers, prodFiles: diffResult.prodFiles, allPrsByNum, checkoutDir, isShallow, execGit,
+    });
     fixupSignals.push({
       untrusted: true, prNumber: pr.number, title: sanitizeUntrustedText(pr.title || ""), body: sanitizeUntrustedText(pr.body || ""),
-      mergedAt: pr.mergedAt || null, commitSha, targetPrNumbers: [...targets].sort((a, b) => a - b), methods: [...methods],
+      mergedAt: pr.mergedAt || null, commitSha, targetPrNumbers, methods: [...methods],
+      reviewedHead, groundingConfidence,
       prodFiles: diffResult.prodFiles, diff: diffResult.text, diffLineCount: diffResult.lineCount, truncated: diffResult.truncated,
     });
   }
   return fixupSignals;
 }
 
+function selectNoisyRulesForNarrowing(activeRules, allRebuttedThreads, prsTruncated) {
+  const newCounts = new Map();
+  if (!prsTruncated) {
+    for (const item of allRebuttedThreads) {
+      for (const ruleId of item.matchedRuleIds || []) newCounts.set(ruleId, (newCounts.get(ruleId) || 0) + 1);
+    }
+  }
+  const noisy = [];
+  for (const r of activeRules) {
+    if (r.inShadow) continue;
+    const confirmedCatches = r.confirmedCatches ?? 0, rebutted = r.rebutted ?? 0;
+    const newlyMatchedRebuttals = newCounts.get(r.id) || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
+    if (totalRebutted < 2 || totalRebutted <= confirmedCatches) continue;
+    const precision = Number((confirmedCatches / (confirmedCatches + totalRebutted)).toFixed(4));
+    noisy.push({
+      id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, safety: r.safety,
+      confirmedCatches, rebutted, newlyMatchedRebuttals, totalRebutted, precision,
+      protectedFromRetirement: Boolean(r.safety || precision >= 0.30),
+    });
+  }
+  return noisy;
+}
+
+function loadForgeProviderEvidence({ forgeProvider, repo, fromIso, toIso }) {
+  if (!repo) throw new Error("--forge-provider requires --repo <owner/repo>.");
+  const providerPath = resolve(String(forgeProvider));
+  if (!existsSync(providerPath)) throw new Error(`Forge provider not found: ${providerPath}`);
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === "NODE_TEST_CONTEXT" || k.startsWith("GIT_") || v === undefined) continue;
+    env[k] = v;
+  }
+  const providerArgs = ["--op", "pr-evidence", "--repo", repo, "--from", fromIso, "--to", toIso];
+  const useNode = /\.(?:mjs|cjs|js)$/i.test(providerPath);
+  const rawOut = execFileSync(useNode ? process.execPath : providerPath, useNode ? [providerPath, ...providerArgs] : providerArgs, {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024, shell: false, env,
+  });
+  let parsed;
+  try { parsed = JSON.parse(rawOut); }
+  catch (err) { throw new Error(`Invalid JSON from --forge-provider (${providerPath}): ${err.message}`); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.prs)) {
+    throw new Error(`Invalid payload from --forge-provider (${providerPath}): expected object with prs array.`);
+  }
+  if (parsed.commentsByPr !== undefined && (!parsed.commentsByPr || typeof parsed.commentsByPr !== "object" || Array.isArray(parsed.commentsByPr))) {
+    throw new Error(`Invalid commentsByPr from --forge-provider (${providerPath}): expected object.`);
+  }
+  return { prs: parsed.prs, prsTruncated: Boolean(parsed.prsTruncated || parsed.truncated), commentsByPr: parsed.commentsByPr || {} };
+}
+
 export function minePrEvidence(options = {}) {
   const repo = options.repo || null;
   if (repo !== null && !REPO_SLUG_RE.test(repo)) throw new Error(`Invalid --repo value: ${repo}. Expected <owner/repo>.`);
+  if (options.forgeProvider && (options.prs || options.prsFile || options.commentsByPr || options.commentsFile)) {
+    throw new Error("Cannot combine --forge-provider with --prs-file or --comments-file.");
+  }
   const toIso = normalizeBoundIso(options.to || new Date().toISOString(), true);
   const fromIso = normalizeBoundIso(options.from || new Date(Date.parse(toIso) - 7 * 86_400_000).toISOString(), false);
   if (Date.parse(fromIso) > Date.parse(toIso)) throw new Error(`Invalid window: --from (${fromIso}) is after --to (${toIso}).`);
   const checkoutDir = options.checkoutDir ? resolve(options.checkoutDir) : null;
   const execGh = options.execGh || defaultExecGh, execGit = options.execGit || defaultExecGit;
   const metrics = options.metrics || (options.metricsFile ? readJsonOptionFile(options.metricsFile, "--metrics-file") : null);
+  const providerData = options.forgeProvider ? loadForgeProviderEvidence({ forgeProvider: options.forgeProvider, repo, fromIso, toIso }) : null;
   const parsedCommentsFile = options.commentsFile ? readJsonOptionFile(options.commentsFile, "--comments-file") : undefined;
   const checklistText = options.checklistText ?? (options.checklistPath && existsSync(options.checklistPath) ? readFileSync(options.checklistPath, "utf8") : null);
-  const { prsInWindow, allPrsByNum, truncated } = loadMergedPrs({ repo, fromIso, toIso, prs: options.prs, prsFile: options.prsFile, prLimit: options.prLimit, execGh });
-  const prsTruncated = Boolean(truncated || options.prsTruncated || metrics?.prsTruncated);
-  const commentsMap = prsTruncated ? {} : normalizeCommentsMap({ prsInWindow, repo, commentsByPr: options.commentsByPr, parsedCommentsFile, execGh });
-  const addressedThreads = prsTruncated ? [] : extractAddressedThreads({ prsInWindow, commentsMap, checkoutDir, execGit });
-  const fixupSignals = prsTruncated ? [] : extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit });
   const checklist = parseChecklist(checklistText);
+  const { prsInWindow, allPrsByNum, truncated } = loadMergedPrs({
+    repo, fromIso, toIso, prs: providerData ? providerData.prs : options.prs, prsFile: options.prsFile, prLimit: options.prLimit, execGh,
+  });
+  const prsTruncated = Boolean(truncated || providerData?.prsTruncated || options.prsTruncated || metrics?.prsTruncated);
+  const commentsMap = prsTruncated ? {} : normalizeCommentsMap({
+    prsInWindow, repo, commentsByPr: providerData ? providerData.commentsByPr : options.commentsByPr, parsedCommentsFile, execGh,
+  });
+  const { addressedThreads, allRebuttedThreads, rebuttedThreads, deferredThreadCount } = prsTruncated
+    ? { addressedThreads: [], allRebuttedThreads: [], rebuttedThreads: [], deferredThreadCount: 0 }
+    : extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRules: checklist.activeRules, execGit });
+  const fixupSignals = prsTruncated ? [] : extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit });
   const activeRulesReadyForGraduation = selectGraduationReadyRules(checklist.activeRules);
+  const noisyRulesForNarrowing = selectNoisyRulesForNarrowing(checklist.activeRules, allRebuttedThreads, prsTruncated);
   const mechanicalCandidates = prsTruncated ? [] : extractMechanicalCandidates(addressedThreads, fixupSignals);
   const status = prsTruncated ? "unavailable" : "ok";
   const eligibleForMining = !prsTruncated && (fixupSignals.length >= 1 || addressedThreads.length >= 2);
   return {
     repo, status, prsTruncated, window: { from: fromIso, to: toIso }, untrusted: true, eligibleForMining,
     summary: {
-      mergedPrCount: prsTruncated ? null : prsInWindow.length, addressedThreadCount: prsTruncated ? null : addressedThreads.length, fixupSignalCount: prsTruncated ? null : fixupSignals.length,
+      mergedPrCount: prsTruncated ? null : prsInWindow.length, addressedThreadCount: prsTruncated ? null : addressedThreads.length,
+      rebuttedThreadCount: prsTruncated ? null : rebuttedThreads.length, deferredThreadCount: prsTruncated ? null : deferredThreadCount,
+      fixupSignalCount: prsTruncated ? null : fixupSignals.length,
       mechanicalCandidateCount: prsTruncated ? null : mechanicalCandidates.length,
       activeRuleCount: checklist.activeRuleCount, remainingSlots: checklist.remainingSlots, staleRuleCount: checklist.staleRules.length,
-      graduationReadyRuleCount: activeRulesReadyForGraduation.length,
+      graduationReadyRuleCount: activeRulesReadyForGraduation.length, noisyRuleCount: noisyRulesForNarrowing.length,
     },
-    addressedThreads, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, checklist,
+    addressedThreads, rebuttedThreads, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, noisyRulesForNarrowing, checklist,
   };
 }
 
 export function formatEvidenceSummary(p) {
-  const s = p.summary, counts = p.prsTruncated ? "Merged PRs: n/a (prs_truncated) | Addressed threads: n/a | 14-day fix-ups: n/a" : `Merged PRs: ${s.mergedPrCount} | Addressed threads: ${s.addressedThreadCount} | 14-day fix-ups: ${s.fixupSignalCount}`;
+  const s = p.summary, counts = p.prsTruncated
+    ? "Merged PRs: n/a (prs_truncated) | Addressed threads: n/a | Rebutted threads: n/a | 14-day fix-ups: n/a"
+    : `Merged PRs: ${s.mergedPrCount} | Addressed threads: ${s.addressedThreadCount} | Rebutted threads: ${s.rebuttedThreadCount ?? 0} | 14-day fix-ups: ${s.fixupSignalCount}`;
   const mech = p.prsTruncated ? "n/a" : String(s.mechanicalCandidateCount ?? 0);
-  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n- Graduation-ready rules: ${s.graduationReadyRuleCount ?? 0} | Mechanical candidates: ${mech}\n`;
+  return `# PR Evidence Packet (${p.repo || "local-fixtures"})\n- Status: ${p.prsTruncated ? "unavailable (prs_truncated)" : p.status}\n- Window: ${p.window.from} .. ${p.window.to}\n- ${counts}\n- Eligible for mining: ${p.eligibleForMining} | Checklist: ${s.activeRuleCount}/${p.checklist.maxRules} active (${s.remainingSlots} remaining, ${s.staleRuleCount} stale)\n- Graduation-ready rules: ${s.graduationReadyRuleCount ?? 0} | Noisy rules: ${s.noisyRuleCount ?? 0} | Mechanical candidates: ${mech}\n`;
 }
 
 function parseCliArgs(argv) {
   const opts = { json: false, help: false };
-  const flagMap = { "--repo": "repo", "--from": "from", "--to": "to", "--checkout": "checkoutDir", "--metrics-file": "metricsFile", "--prs-file": "prsFile", "--comments-file": "commentsFile", "--checklist": "checklistPath" };
+  const flagMap = { "--repo": "repo", "--from": "from", "--to": "to", "--checkout": "checkoutDir", "--metrics-file": "metricsFile", "--prs-file": "prsFile", "--comments-file": "commentsFile", "--checklist": "checklistPath", "--forge-provider": "forgeProvider" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
@@ -433,7 +687,7 @@ function isMainModule(argv1) {
 if (isMainModule(process.argv[1])) {
   const cliOpts = parseCliArgs(process.argv.slice(2));
   if (cliOpts.help) {
-    process.stdout.write("Usage: node skills/infra-review/scripts/mine-pr-evidence.mjs [--repo <owner/repo>] [--from <ISO>] [--to <ISO>] [--checkout <dir>] [--metrics-file <json>] [--prs-file <json>] [--comments-file <json>] [--checklist <path>] [--json]\n");
+    process.stdout.write("Usage: node skills/infra-review/scripts/mine-pr-evidence.mjs [--repo <owner/repo>] [--from <ISO>] [--to <ISO>] [--checkout <dir>] [--metrics-file <json>] [--prs-file <json>] [--comments-file <json>] [--checklist <path>] [--forge-provider <path>] [--json]\n");
   } else {
     const packet = minePrEvidence(cliOpts);
     process.stdout.write(cliOpts.json ? `${JSON.stringify(packet, null, 2)}\n` : formatEvidenceSummary(packet));
