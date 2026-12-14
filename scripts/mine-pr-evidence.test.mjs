@@ -1916,9 +1916,12 @@ test("M2-T6: review-checklist.md template uses 10 columns and rule-miner.md + SK
   const ruleMiner = readFileSync(join(REPO_ROOT, "skills/infra-review/references/rule-miner.md"), "utf8");
   for (const requiredTerm of [
     "rebuttedThreads",
+    "matchedRuleIds",
     "deferredThreadCount",
+    "reviewedHead",
     "groundingConfidence",
     "noisyRulesForNarrowing",
+    "commentsByPr",
     "--forge-provider",
     ".dev-loop/checklists/",
     "domain-not-routed",
