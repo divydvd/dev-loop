@@ -16,11 +16,11 @@ Office teams and company forks need to plug internal tool bindings, compliance r
 ## Acceptance record
 - **Goal:** Let work repositories extend `dev-loop` cleanly via `.dev-loop/pack.json` and `docs/reference/enterprise-blueprint.md` without forking core rules or adding startup tokens.
 - **Done when:**
-  - [ ] `skills/dev-loop/scripts/pack-loader.mjs` (and `scripts/pack-loader.mjs`) returns `null` when `.dev-loop/pack.json` is absent, validates `schemaVersion: 1` (`packId`, `version`, `bindings`, `forgeProvider`, `specialistRoles`, `validators`), blocks `..` traversal, symlink escapes, and reserved role IDs, verifies `SHA-256` `.dev-loop/pack.lock.json` digests when present (or under `--require-lock`), and runs built-in `design-token-literals` diff checks and `shell: false` `command` validators.
-  - [ ] `scripts/dev-loop-cli.mjs` exposes `dev-loop pack validate`, `dev-loop pack lock`, and `dev-loop pack run-validators`, and forwards `pack.forgeProvider` as `--forge-provider` on `dev-loop metrics` when no explicit `--forge-provider` or `--prs-file` flag was passed.
-  - [ ] `skills/dev-loop/scripts/prepare-review-panel.mjs` treats `.dev-loop/**` as operational config (never `exempt` harmless), loads `.dev-loop/pack.json` from committed git trees or `WORKTREE` safely, routes matched custom `specialistRoles` within existing panel caps (folding into `single-reviewer-packet.md` in `--follow-up` `single` and Budget `single` modes, and folding `> 4` overflow into `arch-correctness-packet.md`), cleans stale `<slug>-packet.md` files in `--out-dir`, and updates `skills/dev-loop/references/review-panel.md`.
-  - [ ] `docs/reference/enterprise-blueprint.md` (linked from `README.md`) provides complete, ASD-STE100 recipes for `.dev-loop/pack.json`, `--forge-provider` (Azure DevOps, GitLab, GitHub Enterprise, Jira), static HTML metrics dashboards, and race-free multi-worker leasing via atomic Git ref `CAS` (`git push --force-with-lease origin <old-oid>:refs/dev-loop-leases/<id>`).
-  - [ ] All 6 version manifests sync, `CHANGELOG.md` and `docs/reference/application-checks.md` are updated, `node scripts/check.mjs`, temporary-home Copilot smoke test, and `writing-skills` check pass with `+0` startup bytes.
+  - [x] `skills/dev-loop/scripts/pack-loader.mjs` (and `scripts/pack-loader.mjs`) returns `null` when `.dev-loop/pack.json` is absent, validates `schemaVersion: 1` (`packId`, `version`, `bindings`, `forgeProvider`, `specialistRoles`, `validators`), blocks `..` traversal, symlink escapes, and reserved role IDs, verifies `SHA-256` `.dev-loop/pack.lock.json` digests when present (or under `--require-lock`), and runs built-in `design-token-literals` diff checks and `shell: false` `command` validators.
+  - [x] `scripts/dev-loop-cli.mjs` exposes `dev-loop pack validate`, `dev-loop pack lock`, and `dev-loop pack run-validators`, and forwards `pack.forgeProvider` as `--forge-provider` on `dev-loop metrics` when no explicit `--forge-provider` or `--prs-file` flag was passed.
+  - [x] `skills/dev-loop/scripts/prepare-review-panel.mjs` treats `.dev-loop/**` as operational config (never `exempt` harmless), loads `.dev-loop/pack.json` from committed git trees or `WORKTREE` safely, routes matched custom `specialistRoles` within existing panel caps (folding into `single-reviewer-packet.md` in `--follow-up` `single` and Budget `single` modes, and folding `> 4` overflow into `arch-correctness-packet.md`), cleans stale `<slug>-packet.md` files in `--out-dir`, and updates `skills/dev-loop/references/review-panel.md`.
+  - [x] `docs/reference/enterprise-blueprint.md` (linked from `README.md`) provides complete, ASD-STE100 recipes for `.dev-loop/pack.json`, `--forge-provider` (Azure DevOps, GitLab, GitHub Enterprise, Jira), static HTML metrics dashboards, and race-free multi-worker leasing via atomic Git ref `CAS` (`git push --force-with-lease origin <old-oid>:refs/dev-loop-leases/<id>`).
+  - [x] All 6 version manifests sync, `CHANGELOG.md` and `docs/reference/application-checks.md` are updated, `node scripts/check.mjs`, temporary-home Copilot smoke test, and `writing-skills` check pass with `+0` startup bytes.
 - **Required evidence:**
   - `node --test scripts/pack-loader.test.mjs scripts/prepare-review-panel.test.mjs scripts/dev-loop-cli.test.mjs`
   - `node scripts/check.mjs` and `npm test`
@@ -41,7 +41,7 @@ Office teams and company forks need to plug internal tool bindings, compliance r
 
 | Milestone ID | Observable result | Acceptance checks / evidence | Dependencies / evidence | Branch / base / reason | Remaining behavior / compatibility limits | Status | Tested / reviewed identity | PR / next action |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M3` | `.dev-loop/pack.json` loader, `dev-loop pack` CLI, custom specialist panel routing, and `enterprise-blueprint.md` | `M3-T1`..`M3-T7`, `node scripts/check.mjs`, temp-home smoke test, `writing-skills` check | None (disjoint files: `pack-loader.mjs`, `dev-loop-cli.mjs`, `prepare-review-panel.mjs`, `review-panel.md`, `enterprise-blueprint.md`, `README.md`) | Independent branch from `main` | `M3` forwards `pack.forgeProvider` to `metrics` automatically once `M1` is also merged (passes through cleanly in unit tests before merge) | planned | none | Pause for owner go-ahead, then execute `executing-plans` (`4` tasks) |
+| `M3` | `.dev-loop/pack.json` loader, `dev-loop pack` CLI, custom specialist panel routing, and `enterprise-blueprint.md` | `M3-T1`..`M3-T7` passed (`463/464` CI tests pass, `1` skipped), `node scripts/check.mjs` (`check: no faults`), temp-home Copilot smoke test, `writing-skills` RED/GREEN/REFACTOR (`M3-WS1..3`) | None (disjoint files: `pack-loader.mjs`, `dev-loop-cli.mjs`, `prepare-review-panel.mjs`, `review-panel.md`, `enterprise-blueprint.md`, `README.md`) | Independent branch `divydvd-work-extensibility-pack-m3` from `main` (`7ce7bab`) | Forwards `--forge-provider` natively when `M1` is present and bridges via `--prs-file` standalone before `M1` merges | verified | `divydvd-work-extensibility-pack-m3` (`0.5.33`) | Run Step-5 independent review panel and open PR |
 
 - Overall assignment: Milestone `M3` of 3 planned milestones (`M1`, `M2`, `M3`).
 
@@ -49,13 +49,13 @@ Office teams and company forks need to plug internal tool bindings, compliance r
 
 | Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M3-T1` | Absent `.dev-loop/pack.json` is a zero-overhead no-op; valid pack parses bindings (with secret redaction), specialists, and validators | yes | Repo without `.dev-loop/pack.json` vs repo with valid `pack.json` containing a `ghp_...` token in `bindings` | Absent returns `null`; valid pack returns normalized object with `ghp_...` replaced by `[REDACTED]` | automated | `scripts/pack-loader.test.mjs` | not run | none | none |
-| `M3-T2` | Reject path traversal (`..`), symlink escapes, reserved specialist IDs (`skeptic-judge`, `arch-correctness`), and tampered `pack.lock.json` digests | yes | Packs with `../outside.md`, symlinked checklist outside root, `id: "skeptic-judge"`, and modified checklist after `dev-loop pack lock` | Every unsafe or tampered pack throws with `exitCode = 2` before loading or executing | automated | `scripts/pack-loader.test.mjs`, `scripts/dev-loop-cli.test.mjs` | not run | none | none |
-| `M3-T3` | `design-token-literals` and `command` validators obey `shadow` vs `strict` exit codes | yes | Diff adding `#ff5500` and `14px` in `src/ui/Card.tsx` (flagged), `src/ui/tokens.ts` (exempt token file), and `#ff5500 // https://...` (`citedExternalRef` advisory), plus `command` validator | `shadow` exits `0` with structured findings; `strict` (or `--strict`) exits `1` on uncited UI literals and `0` on token-definition / cited lines | automated | `scripts/pack-loader.test.mjs`, `scripts/dev-loop-cli.test.mjs` | not run | none | none |
-| `M3-T4` | `prepare-review-panel.mjs` routes custom specialists in standard mode, folds in `--follow-up` / Budget `single` mode, caps at `4` specialists, and cleans stale `<slug>-packet.md` files | yes | Repo with `hipaa-audit` + `pci-audit` pack roles tested across standard initial diff, `--follow-up` small diff, Budget `single` diff, and 5-role overflow diff | Standard escalates to `panel` with `hipaa-audit-packet.md`; `--follow-up` & Budget fold into `single-reviewer-packet.md`; 5th role folds into `arch-correctness-packet.md` (`mergedIntoArchCorrectness`); stale custom packet deleted on next run | automated | `scripts/prepare-review-panel.test.mjs` | not run | none | none |
-| `M3-T5` | Edits to `.dev-loop/pack.json`, `.dev-loop/pack.lock.json`, or `.dev-loop/checklists/*.md` are never classified as `exempt` harmless | yes | Commit changing only `.dev-loop/checklists/hipaa.md` wording | `prepareReviewPanel` marks diff non-harmless (`mode !== "exempt"`) | automated | `scripts/prepare-review-panel.test.mjs` | not run | none | none |
-| `M3-T6` | Committed `--head <sha>` reads `.dev-loop/pack.json` and `pack.lock.json` from that git tree (not dirty worktree) | yes | Commit `A` has valid pack; dirty worktree modifies `.dev-loop/pack.json`; run `prepareReviewPanel --head <shaA>` | Uses commit `A`'s git-tree pack and lockfile via `gitConfigOrNull` | automated | `scripts/prepare-review-panel.test.mjs` | not run | none | none |
-| `M3-T7` | `enterprise-blueprint.md` accuracy, `scripts/check.mjs`, temporary Copilot home smoke test, and `writing-skills` check | yes | Run `node scripts/check.mjs`, temp-home Copilot install, and `writing-skills` review of `review-panel.md` | `0` faults, `+0` startup bytes, skill list valid, and blueprint examples match implemented CLI flags | automated / smoke | `scripts/check.mjs`, temp-home CLI, `writing-skills` subagent | not run | none | none |
+| `M3-T1` | Absent `.dev-loop/pack.json` is a zero-overhead no-op; valid pack parses bindings (with secret redaction), specialists, and validators | yes | Repo without `.dev-loop/pack.json` vs repo with valid `pack.json` containing a `ghp_...` token in `bindings` | Absent returns `null`; valid pack returns normalized object with `ghp_...` replaced by `[REDACTED]` | automated | `scripts/pack-loader.test.mjs` | passed | `node --test scripts/pack-loader.test.mjs` (`3/3` pass) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T2` | Reject path traversal (`..`), symlink escapes, reserved specialist IDs (`skeptic-judge`, `arch-correctness`), and tampered `pack.lock.json` digests | yes | Packs with `../outside.md`, symlinked checklist outside root, `id: "skeptic-judge"`, and modified checklist after `dev-loop pack lock` | Every unsafe or tampered pack throws with `exitCode = 2` before loading or executing | automated | `scripts/pack-loader.test.mjs`, `scripts/dev-loop-cli.test.mjs` | passed | `node --test scripts/pack-loader.test.mjs scripts/dev-loop-cli.test.mjs` (`7/7` pass) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T3` | `design-token-literals` and `command` validators obey `shadow` vs `strict` exit codes | yes | Diff adding `#ff5500` and `14px` in `src/ui/Card.tsx` (flagged), `src/ui/tokens.ts` (exempt token file), and `#ff5500 // https://...` (`citedExternalRef` advisory), plus `command` validator | `shadow` exits `0` with structured findings; `strict` (or `--strict`) exits `1` on uncited UI literals and `0` on token-definition / cited lines | automated | `scripts/pack-loader.test.mjs`, `scripts/dev-loop-cli.test.mjs` | passed | `node --test scripts/pack-loader.test.mjs scripts/dev-loop-cli.test.mjs` (`7/7` pass) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T4` | `prepare-review-panel.mjs` routes custom specialists in standard mode, folds in `--follow-up` / Budget `single` mode, caps at `4` specialists, and cleans stale `<slug>-packet.md` files | yes | Repo with `hipaa-audit` + `pci-audit` pack roles tested across standard initial diff, `--follow-up` small diff, Budget `single` diff, and 5-role overflow diff | Standard escalates to `panel` with `hipaa-audit-packet.md`; `--follow-up` & Budget fold into `single-reviewer-packet.md`; 5th role folds into `arch-correctness-packet.md` (`mergedIntoArchCorrectness`); stale custom packet deleted on next run | automated | `scripts/prepare-review-panel.test.mjs` | passed | `node --test scripts/prepare-review-panel.test.mjs` (`36/36` pass, case `34. M3-T4`) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T5` | Edits to `.dev-loop/pack.json`, `.dev-loop/pack.lock.json`, or `.dev-loop/checklists/*.md` are never classified as `exempt` harmless | yes | Commit changing only `.dev-loop/checklists/hipaa.md` wording | `prepareReviewPanel` marks diff non-harmless (`mode !== "exempt"`) | automated | `scripts/prepare-review-panel.test.mjs` | passed | `node --test scripts/prepare-review-panel.test.mjs` (`36/36` pass, case `35. M3-T5 & M3-T6`) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T6` | Committed `--head <sha>` reads `.dev-loop/pack.json` and `pack.lock.json` from that git tree (not dirty worktree) | yes | Commit `A` has valid pack; dirty worktree modifies `.dev-loop/pack.json`; run `prepareReviewPanel --head <shaA>` | Uses commit `A`'s git-tree pack and lockfile via `gitConfigOrNull` | automated | `scripts/prepare-review-panel.test.mjs` | passed | `node --test scripts/prepare-review-panel.test.mjs` (`36/36` pass, case `35. M3-T5 & M3-T6`) | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
+| `M3-T7` | `enterprise-blueprint.md` accuracy, `scripts/check.mjs`, temporary Copilot home smoke test, and `writing-skills` check | yes | Run `node scripts/check.mjs`, temp-home Copilot install, and `writing-skills` review of `review-panel.md` | `0` faults, `+0` startup bytes, skill list valid, and blueprint examples match implemented CLI flags | automated / smoke | `scripts/check.mjs`, temp-home CLI, `writing-skills` subagent | passed | `node scripts/check.mjs` (`check: no faults`), temp-home `copilot instruction/skill list`, `writing-skills` `M3-WS1..3` RED->GREEN->REFACTOR | `divydvd-work-extensibility-pack-m3` (`0.5.33`) |
 
 - Category assessment: boundaries/invalid input -> `M3-T1`, `M3-T2`; permissions/security containment -> `M3-T2`, `M3-T5`, `M3-T6`; existing consumers (`prepare-review-panel.mjs`, `dev-loop-cli.mjs`) -> `M3-T4`, `M3-T6`; migration/no-pack compatibility -> `M3-T1`; UI/device -> excluded (CLI/docs only).
 - Owner waivers: none.
@@ -98,7 +98,7 @@ Office teams and company forks need to plug internal tool bindings, compliance r
   - `runPackValidators({ repoRoot: string, packPath?: string, base: string, head?: string, strict?: boolean, requireLock?: boolean }): { mode: "shadow" | "strict", findingsCount: number, blockingCount: number, results: Array<object> }`
   - `runPackCli(argv?: string[], io?: { cwd?: string, stdout?: (s: string) => void, stderr?: (s: string) => void }): number`
 
-- [ ] **Step 1: Write failing tests in `scripts/pack-loader.test.mjs`**
+- [x] **Step 1: Write failing tests in `scripts/pack-loader.test.mjs`**
 
 Create `scripts/pack-loader.test.mjs` covering `M3-T1`, `M3-T2`, and `M3-T3`:
 - Returns `null` when `.dev-loop/pack.json` is absent; parses valid `schemaVersion: 1` pack and redacts secret patterns in `bindings` values.
@@ -106,21 +106,21 @@ Create `scripts/pack-loader.test.mjs` covering `M3-T1`, `M3-T2`, and `M3-T3`:
 - `writePackLock` writes deterministic `SHA-256` hashes for `.dev-loop/pack.json`, `checklistPath`, `forgeProvider`, and repo-local script arguments in `validators[].argv`; modifying any hashed file causes `loadProjectPack` to throw `Pack lock digest mismatch`.
 - `runPackValidators` flags uncited `#ff5500` and `14px` added lines in `src/ui/Card.tsx` under `design-token-literals`, ignores `src/ui/tokens.ts` and external-ref-cited lines (`advisory`), runs `kind: "command"` via `execFileSync` (`shell: false`), exits `0` for `shadow`, and exits `1` for `strict` or `--strict`.
 
-- [ ] **Step 2: Run `scripts/pack-loader.test.mjs` to verify it fails**
+- [x] **Step 2: Run `scripts/pack-loader.test.mjs` to verify it fails**
 
 Run: `node --test scripts/pack-loader.test.mjs`
 Expected: FAIL with `ERR_MODULE_NOT_FOUND` for `skills/dev-loop/scripts/pack-loader.mjs`.
 
-- [ ] **Step 3: Implement `skills/dev-loop/scripts/pack-loader.mjs` and `scripts/pack-loader.mjs`**
+- [x] **Step 3: Implement `skills/dev-loop/scripts/pack-loader.mjs` and `scripts/pack-loader.mjs`**
 
 Implement schema validation, `realpathSync` containment (or `readFileAtRev` git-tree reader when inspecting a committed SHA), secret redaction on `bindings`, `SHA-256` `pack.lock.json` generation and verification across `pack.json` + `checklistPath` + `forgeProvider` + repo-local validator scripts, `design-token-literals` unified `-U0` diff + untracked `WORKTREE` scanner (matching `#[0-9a-fA-F]{3,8}\b` and `\b\d+px\b` outside `*token*`/`*theme*`/`*palette*` files and comments), `command` validator runner (`execFileSync(argv[0], argv.slice(1), { cwd: realRepoRoot, env: sanitizedEnv, shell: false, timeout: 60_000 })`), and `runPackCli` (`validate`, `lock`, `run-validators`). Create `scripts/pack-loader.mjs` re-exporting `../skills/dev-loop/scripts/pack-loader.mjs`.
 
-- [ ] **Step 4: Run `scripts/pack-loader.test.mjs` to verify it passes**
+- [x] **Step 4: Run `scripts/pack-loader.test.mjs` to verify it passes**
 
 Run: `node --test scripts/pack-loader.test.mjs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add skills/dev-loop/scripts/pack-loader.mjs scripts/pack-loader.mjs scripts/pack-loader.test.mjs
@@ -144,7 +144,7 @@ git commit -m "feat(pack): add contained pack-loader, lockfile verifier, and tok
   - `dev-loop pack <validate|lock|run-validators>` in `scripts/dev-loop-cli.mjs` + automatic `--forge-provider` injection on `dev-loop metrics` when `.dev-loop/pack.json` defines `forgeProvider` and neither `--forge-provider` nor `--prs-file` was supplied.
   - Updated `prepareReviewPanel` returning `packId: string | null`, `matchedPackRoles: string[]`, `mergedIntoArchCorrectness: string[]`, and rendering `## Pack bindings` + custom specialist `checklistPath` rules in review packets.
 
-- [ ] **Step 1: Write failing tests in `scripts/dev-loop-cli.test.mjs` and `scripts/prepare-review-panel.test.mjs`**
+- [x] **Step 1: Write failing tests in `scripts/dev-loop-cli.test.mjs` and `scripts/prepare-review-panel.test.mjs`**
 
 Add tests covering `M3-T4`, `M3-T5`, and `M3-T6`:
 - `runDevLoopCli(["pack", "validate", "--dir", repoDir, "--json"])`, `pack lock`, and `pack run-validators`, plus verifying `dev-loop metrics` forwards `--forge-provider <resolved>` when `pack.json` sets `forgeProvider`.
@@ -155,12 +155,12 @@ Add tests covering `M3-T4`, `M3-T5`, and `M3-T6`:
   - Stale `hipaa-audit-packet.md` in `--out-dir` is removed on a subsequent non-matching run.
   - Commit touching only `.dev-loop/checklists/hipaa.md` is NOT `exempt`, and `--head <commitSha>` loads `pack.json` from `<commitSha>` via `gitConfigOrNull` rather than dirty worktree edits.
 
-- [ ] **Step 2: Run the targeted tests to verify they fail**
+- [x] **Step 2: Run the targeted tests to verify they fail**
 
 Run: `node --test scripts/dev-loop-cli.test.mjs scripts/prepare-review-panel.test.mjs`
 Expected: FAIL on unknown `pack` subcommand and missing `packId` / custom specialist routing in `prepare-review-panel.mjs`.
 
-- [ ] **Step 3: Implement CLI wiring, `prepare-review-panel.mjs` pack integration, and `review-panel.md` documentation**
+- [x] **Step 3: Implement CLI wiring, `prepare-review-panel.mjs` pack integration, and `review-panel.md` documentation**
 
 - Update `scripts/dev-loop-cli.mjs` to route `cmd === "pack"` to `runPackCli(argv.slice(1), io)`, update `USAGE`, and in `cmd === "metrics"` check `loadProjectPack` on `--checkout` (or `io.cwd ?? process.cwd()`) when neither `--forge-provider` nor `--prs-file` is in `argv`: if `runMetricsCli(["--help"])` advertises `--forge-provider` (or `io.metricsRunner` is supplied), forward `["--forge-provider", pack.resolvedForgeProvider]`; otherwise (if `M3` runs on a branch before `M1` merges) invoke `pack.resolvedForgeProvider` (`--op merged-prs`) into a `try/finally` temp JSON file and pass `["--prs-file", tmpJsonPath]` so `M3` works standalone in any merge order.
 - In `skills/dev-loop/scripts/prepare-review-panel.mjs`:
@@ -170,12 +170,12 @@ Expected: FAIL on unknown `pack` subcommand and missing `packId` / custom specia
   - Extend `prepareSafeOutDir` to clean any existing `^[a-z0-9][a-z0-9-]{1,39}-packet\.md$` entry inside `resolvedOutDir`.
 - Document optional `.dev-loop/pack.json` specialist routing in `skills/dev-loop/references/review-panel.md` (~10 ASD-STE100 lines).
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `node --test scripts/pack-loader.test.mjs scripts/dev-loop-cli.test.mjs scripts/prepare-review-panel.test.mjs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add scripts/dev-loop-cli.mjs skills/dev-loop/scripts/prepare-review-panel.mjs skills/dev-loop/references/review-panel.md scripts/dev-loop-cli.test.mjs scripts/prepare-review-panel.test.mjs
@@ -194,7 +194,7 @@ git commit -m "feat(review): wire dev-loop pack CLI and custom specialist panel 
 - Consumes: Exact CLI flags and JSON contracts from `M1`, `M2`, and `M3` (`--forge-provider`, `dev-loop pack validate|lock|run-validators`, `dev-loop metrics --format json`).
 - Produces: Copy-pasteable ASD-STE100 reference blueprint for office adopters and company forks.
 
-- [ ] **Step 1: Write `docs/reference/enterprise-blueprint.md` and add a concise link in `README.md`**
+- [x] **Step 1: Write `docs/reference/enterprise-blueprint.md` and add a concise link in `README.md`**
 
 Author `docs/reference/enterprise-blueprint.md` (with `Abstract`, defined terms, short ASD-STE100 instructions, and `Conclusion`) covering four clean-room patterns:
 1. **`.dev-loop/pack.json` + `.dev-loop/pack.lock.json` quickstart:** Binding company build/deploy scripts, adding compliance/design-system review specialists (`hipaa-audit`, `design-system`), running `design-token-literals` and `command` checks (`dev-loop pack run-validators`), and locking `SHA-256` digests (`dev-loop pack lock`).
@@ -203,12 +203,12 @@ Author `docs/reference/enterprise-blueprint.md` (with `Abstract`, defined terms,
 4. **Race-free multi-worker queue for forks (Atomic Git Ref `CAS`):** Explains why GitHub REST `PATCH /issues/:number` ignores `If-Match` ETags (last-write-wins race), and gives the exact `git push --force-with-lease origin <expected-oid>:refs/dev-loop-leases/<item-id>` lease acquisition, heartbeat renewal, isolated git worktree execution, and circuit-breaker handoff protocol.
 Add a 2-line pointer to `docs/reference/enterprise-blueprint.md` in `README.md`.
 
-- [ ] **Step 2: Run `node scripts/check.mjs` to verify Markdown/link integrity**
+- [x] **Step 2: Run `node scripts/check.mjs` to verify Markdown/link integrity**
 
 Run: `node scripts/check.mjs`
 Expected: `check: no faults`.
 
-- [ ] **Step 3: Commit Task 3**
+- [x] **Step 3: Commit Task 3**
 
 ```bash
 git add docs/reference/enterprise-blueprint.md README.md
@@ -228,15 +228,15 @@ git commit -m "docs(enterprise): add clean-room work extensibility and fleet blu
 - Consumes: Tasks 1–3 deliverables.
 - Produces: Synchronized release metadata, `M3` application check documentation, temporary-home Copilot smoke verification, and `writing-skills` verification.
 
-- [ ] **Step 1: Bump all 6 version manifests and update `CHANGELOG.md` + `docs/reference/application-checks.md`**
+- [x] **Step 1: Bump all 6 version manifests and update `CHANGELOG.md` + `docs/reference/application-checks.md`**
 
 Sync all 6 version manifests to the next patch version (`0.5.33` or `base + 1` after merge), add the `CHANGELOG.md` entry with exact verification commands, and add the `M3` pack containment & specialist routing check to `docs/reference/application-checks.md`.
 
-- [ ] **Step 2: Run `scripts/check.mjs`, `npm test`, temporary-home Copilot smoke test, and `writing-skills` check**
+- [x] **Step 2: Run `scripts/check.mjs`, `npm test`, temporary-home Copilot smoke test, and `writing-skills` check**
 
 Run `node scripts/check.mjs && npm test`, verify `0` diff lines on `com.github.copilot/rules/core.mdc` and `dev-loop-context.md`, install into a temporary Copilot home (`copilot instruction list` and `copilot skill list`), and run a fresh consuming subagent (`writing-skills`) verifying Step-5 panel dispatch with a custom `hipaa-audit` specialist packet.
 
-- [ ] **Step 3: Commit Task 4**
+- [x] **Step 3: Commit Task 4**
 
 ```bash
 git add plugin.json .github/plugin/marketplace.json .claude-plugin/plugin.json .claude-plugin/marketplace.json gemini-extension.json package.json CHANGELOG.md docs/reference/application-checks.md
