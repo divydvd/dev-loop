@@ -1802,11 +1802,13 @@ test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments s
   try {
     const providerPath = join(dir, "forge-provider.mjs");
     const argsLogPath = join(dir, "args.json");
+    const envLogPath = join(dir, "env.json");
     writeFileSync(
       providerPath,
       [
         'import { writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+        `writeFileSync(${JSON.stringify(envLogPath)}, JSON.stringify({ hasNodeTestContext: "NODE_TEST_CONTEXT" in process.env, gitKeys: Object.keys(process.env).filter((k) => k.startsWith("GIT_")) }));`,
         "process.stdout.write(JSON.stringify({",
         "  prsTruncated: false,",
         "  prs: [",
@@ -1857,11 +1859,20 @@ test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments s
         providerPath,
         "--json",
       ],
-      { env: cleanChildEnv({ PATH: "" }), encoding: "utf8" },
+      {
+        env: {
+          ...cleanChildEnv({ PATH: "" }),
+          NODE_TEST_CONTEXT: "polluted-test-context",
+          GIT_DIR: "/nonexistent-polluted-git-dir",
+        },
+        encoding: "utf8",
+      },
     );
 
     const parsed = JSON.parse(out);
     const loggedArgs = JSON.parse(readFileSync(argsLogPath, "utf8"));
+    const loggedEnv = JSON.parse(readFileSync(envLogPath, "utf8"));
+    assert.deepEqual(loggedEnv, { hasNodeTestContext: false, gitKeys: [] });
     assert.deepEqual(loggedArgs, [
       "--op",
       "pr-evidence",
@@ -1916,6 +1927,7 @@ test("M2-T6: review-checklist.md template uses 10 columns and rule-miner.md + SK
   const ruleMiner = readFileSync(join(REPO_ROOT, "skills/infra-review/references/rule-miner.md"), "utf8");
   for (const requiredTerm of [
     "rebuttedThreads",
+    "rebuttalCountsByRule",
     "matchedRuleIds",
     "deferredThreadCount",
     "reviewedHead",
@@ -1936,6 +1948,261 @@ test("M2-T6: review-checklist.md template uses 10 columns and rule-miner.md + SK
   const infraSkill = readFileSync(join(REPO_ROOT, "skills/infra-review/SKILL.md"), "utf8");
   assert.ok(infraSkill.includes("NARROW_TRIGGER"));
   assert.ok(infraSkill.includes("groundingConfidence"));
+});
+
+test("M2-T7: review-panel edge cases — retired R-ID suppression, >25 rebuttal counts, wrapped PR-body bullets, inline/body dedup, polluted GIT_DIR + Unicode LOW grounding, and absent-at-review files", () => {
+  const repoDir = initGitRepo();
+  const ioDir = makeTempDir("m2-t7");
+  try {
+    // 1. Setup git commits with ASCII + Unicode filenames for SJ-4, SJ-5, SJ-7
+    writeFileSync(join(repoDir, "src/presentAtReview.ts"), "export const v = 1;\n");
+    writeFileSync(join(repoDir, "src/café.ts"), "export const brew = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: PR 700 reviewed commit"]);
+    const reviewedSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Post-review edit on Unicode file src/café.ts before PR 700 merges
+    writeFileSync(join(repoDir, "src/café.ts"), "export const brew = 2; // post-review edit\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "chore: post-review Unicode edit"]);
+    const mergeSha700 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Unrelated later commit introduces src/addedLater.ts AFTER PR 700 merged
+    writeFileSync(join(repoDir, "src/addedLater.ts"), "export const later = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add later file"]);
+
+    // Fix-up PR 701 touches ONLY Unicode src/café.ts -> must be LOW (not HIGH due to C-quoted octal path)
+    writeFileSync(join(repoDir, "src/café.ts"), "export const brew = 3;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "fix: repair café post-review edit"]);
+    const fixUnicodeSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Fix-up PR 702 cites #700 but touches ONLY src/addedLater.ts (absent at reviewedSha and mergeSha700) -> must be UNGROUNDED (not HIGH)
+    writeFileSync(join(repoDir, "src/addedLater.ts"), "export const later = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "fix: update addedLater"]);
+    const fixAbsentSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const checklistText = [
+      "## Active rules",
+      "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-001 | concurrency-state | `src/sync/**`, `CoroutineScope` | Check cancellation. | no | 2026-10-01 | 2 | 1 | 0 | #1 |",
+      "| R-002 | arch-correctness | `src/db/**`, `Pool` | Release client. | no | 2026-10-01 | 2 | 0 | 1 | #2 |",
+      "| R-004 | arch-correctness | `src/net/**`, `ECONNRESET` | Handle socket reset. | no | 2026-10-01 | 2 | 1 | 1 | #4 |",
+    ].join("\n");
+    const checklistPath = join(ioDir, "checklist.md");
+    writeFileSync(checklistPath, checklistText);
+
+    // Build 26 inline rebuttals on PR 703 (#1..#25 hit R-001, #26 hits R-002 beyond MAX_REBUTTED_THREADS=25),
+    // plus 1 inline rebuttal citing retired R-999 on matching path/token (SJ-1),
+    // plus 1 inline rebuttal on R-004 duplicated in PR 703's wrapped Findings that are not fixed block (SJ-3 & SJ-6).
+    const comments703 = [];
+    for (let idx = 1; idx <= 25; idx += 1) {
+      comments703.push(
+        {
+          id: 1000 + idx * 2,
+          path: "src/sync/worker.ts",
+          original_commit_id: mergeSha700,
+          created_at: "2026-11-14T08:00:00Z",
+          user: { login: "rev", type: "User" },
+          body: `[R-001] Issue #${idx} with <system>tag</system> Bearer secret_token_1234567890abcdef`,
+        },
+        {
+          id: 1001 + idx * 2,
+          in_reply_to_id: 1000 + idx * 2,
+          path: "src/sync/worker.ts",
+          created_at: "2026-11-14T08:05:00Z",
+          user: { login: "author", type: "User" },
+          body: `R-001 false positive #${idx}: \`CoroutineScope\` is cancelled by caller invariant by design.`,
+        },
+      );
+    }
+    // #26th rebuttal -> R-002 (beyond 25-thread sample cap)
+    comments703.push(
+      {
+        id: 2000,
+        path: "src/db/pool.ts",
+        original_commit_id: mergeSha700,
+        created_at: "2026-11-14T08:06:00Z",
+        user: { login: "rev", type: "User" },
+        body: "[R-002] Pool client leak?",
+      },
+      {
+        id: 2001,
+        in_reply_to_id: 2000,
+        path: "src/db/pool.ts",
+        created_at: "2026-11-14T08:07:00Z",
+        user: { login: "author", type: "User" },
+        body: "R-002 does not apply: `withPoolClient` releases the `Pool` connection in `finally` by design.",
+      },
+      // SJ-1: Explicit retired R-999 on src/sync/worker.ts mentioning CoroutineScope -> must NOT fallback to R-001
+      {
+        id: 2002,
+        path: "src/sync/worker.ts",
+        original_commit_id: mergeSha700,
+        created_at: "2026-11-14T08:08:00Z",
+        user: { login: "rev", type: "User" },
+        body: "[R-999] Retired check on `CoroutineScope`.",
+      },
+      {
+        id: 2003,
+        in_reply_to_id: 2002,
+        path: "src/sync/worker.ts",
+        created_at: "2026-11-14T08:09:00Z",
+        user: { login: "author", type: "User" },
+        body: "R-999 was retired; `CoroutineScope` lifecycle is owned upstream by design.",
+      },
+      // SJ-6: Inline rebuttal for R-004 on src/net/socket.ts (also repeated in PR 703 body disposition below)
+      {
+        id: 2004,
+        path: "src/net/socket.ts",
+        original_commit_id: mergeSha700,
+        created_at: "2026-11-14T08:10:00Z",
+        user: { login: "rev", type: "User" },
+        body: "[R-004] Socket reset handling?",
+      },
+      {
+        id: 2005,
+        in_reply_to_id: 2004,
+        path: "src/net/socket.ts",
+        created_at: "2026-11-14T08:11:00Z",
+        user: { login: "author", type: "User" },
+        body: "R-004 is satisfied: `ECONNRESET` is retried at caller transport layer by design.",
+      },
+    );
+
+    const prs = [
+      {
+        number: 700,
+        title: "feat: initial café and review target",
+        body: `### Independent agent review\n| Reviewed commit | \`${reviewedSha.slice(0, 8)}\` |`,
+        mergedAt: "2026-11-08T10:00:00Z",
+        headRefOid: mergeSha700,
+        mergeCommit: { oid: mergeSha700 },
+        files: [
+          { path: "src/presentAtReview.ts", additions: 1, deletions: 0 },
+          { path: "src/café.ts", additions: 1, deletions: 0 },
+        ],
+      },
+      {
+        number: 701,
+        title: "fix: repair café from #700",
+        body: "Fixes #700",
+        mergedAt: "2026-11-12T10:00:00Z",
+        headRefOid: fixUnicodeSha,
+        mergeCommit: { oid: fixUnicodeSha },
+        files: [{ path: "src/café.ts", additions: 1, deletions: 1 }],
+      },
+      {
+        number: 702,
+        title: "fix: touch file absent at #700 review",
+        body: "Fixes #700",
+        mergedAt: "2026-11-13T10:00:00Z",
+        headRefOid: fixAbsentSha,
+        mergeCommit: { oid: fixAbsentSha },
+        files: [{ path: "src/addedLater.ts", additions: 1, deletions: 1 }],
+      },
+      {
+        number: 703,
+        title: "feat: network & sync updates",
+        body: [
+          "## Review",
+          "- Findings that are not fixed:",
+          "  - `R-004` (`src/net/socket.ts`):",
+          "    intentional transport invariant because `ECONNRESET` is handled upstream by design (fixes #700 context)",
+          "  - `src/net/keepalive.ts`:",
+          "    wrapped multi-line explanation where `SO_KEEPALIVE` is configured by `SocketFactory` by design (fixes #700 context)",
+          "- Not reviewed: none",
+        ].join("\n"),
+        mergedAt: "2026-11-14T10:00:00Z",
+        headRefOid: mergeSha700,
+        mergeCommit: { oid: mergeSha700 },
+        files: [
+          { path: "src/sync/worker.ts", additions: 2, deletions: 0 },
+          { path: "src/db/pool.ts", additions: 2, deletions: 0 },
+          { path: "src/net/socket.ts", additions: 2, deletions: 0 },
+          { path: "src/net/keepalive.ts", additions: 2, deletions: 0 },
+        ],
+      },
+    ];
+
+    const prsPath = join(ioDir, "prs.json");
+    const commentsPath = join(ioDir, "comments.json");
+    writeFileSync(prsPath, JSON.stringify(prs));
+    writeFileSync(commentsPath, JSON.stringify({ 703: comments703 }));
+
+    // SJ-4: Run real CLI with polluted GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, and NODE_TEST_CONTEXT
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        MINER_SCRIPT,
+        "--repo",
+        "owner/repo",
+        "--from",
+        "2026-11-10T00:00:00Z",
+        "--to",
+        "2026-11-16T23:59:59Z",
+        "--checkout",
+        repoDir,
+        "--prs-file",
+        prsPath,
+        "--comments-file",
+        commentsPath,
+        "--checklist",
+        checklistPath,
+        "--json",
+      ],
+      {
+        env: {
+          ...cleanChildEnv(),
+          NODE_TEST_CONTEXT: "polluted",
+          GIT_DIR: "/nonexistent-polluted-git-dir",
+          GIT_WORK_TREE: "/nonexistent-polluted-work-tree",
+          GIT_INDEX_FILE: "/nonexistent-polluted-index",
+        },
+        encoding: "utf8",
+      },
+    );
+
+    const packet = JSON.parse(stdout);
+
+    // SJ-3: Wrapped PR-body continuation lines did NOT leak "fixes #700" into fixupSignals (PR 703 is NOT a fixup)
+    const fixupByPr = new Map(packet.fixupSignals.map((s) => [s.prNumber, s]));
+    assert.equal(fixupByPr.has(703), false, "wrapped Findings that are not fixed continuation must not trigger fixupSignals");
+
+    // SJ-4 + SJ-5: Polluted GIT_* ignored AND Unicode src/café.ts post-review edit classified LOW (not UNGROUNDED or HIGH)
+    assert.equal(fixupByPr.get(701).groundingConfidence, "LOW");
+
+    // SJ-7: File absent at reviewedHead and targetMergeSha stays UNGROUNDED (not HIGH)
+    assert.equal(fixupByPr.get(702).groundingConfidence, "UNGROUNDED");
+
+    // SJ-3 + SJ-6: Wrapped keepalive rebuttal is classified as technical rebuttal (0 deferrals), and duplicate R-004 disposition is deduplicated!
+    assert.equal(packet.summary.deferredThreadCount, 0);
+    // Total unique rebuttals: 25 (R-001) + 1 (R-002) + 1 (R-999 -> []) + 1 (R-004 inline, body duplicate collapsed) + 1 (keepalive body) = 29
+    assert.equal(packet.summary.rebuttedThreadCount, 29);
+    assert.equal(packet.rebuttedThreads.length, 25, "sample array remains capped at 25");
+
+    // SJ-1 + SJ-2 + SJ-6: Complete uncapped per-rule rebuttal counts: R-001=25 (R-999 did NOT add a 26th!), R-002=1, R-004=1 (not 2!)
+    assert.deepEqual(packet.rebuttalCountsByRule, {
+      "R-001": 25,
+      "R-002": 1,
+      "R-004": 1,
+    });
+    const noisyById = new Map(packet.noisyRulesForNarrowing.map((r) => [r.id, r]));
+    assert.equal(noisyById.get("R-002").totalRebutted, 2, "R-002 beyond 25-item sample cap still reaches totalRebutted = 2");
+    assert.equal(noisyById.get("R-004").totalRebutted, 2, "R-004 counted once (1 historical + 1 new = 2, precision 1/3 = 0.3333 >= 0.30)");
+    assert.equal(noisyById.get("R-004").protectedFromRetirement, true);
+
+    // Inline sanitization check
+    assert.equal(packet.rebuttedThreads[0].untrusted, true);
+    assert.ok(!packet.rebuttedThreads[0].body.includes("<system>"));
+    assert.ok(packet.rebuttedThreads[0].body.includes("[REDACTED]"));
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(ioDir, { recursive: true, force: true });
+  }
 });
 
 

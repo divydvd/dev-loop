@@ -164,8 +164,16 @@ function extractMechanicalCandidates(addressedThreads, fixupSignals) {
 }
 
 const EXEC_OPTS = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024 };
-const defaultExecGh = (args) => execFileSync("gh", args, EXEC_OPTS);
-const defaultExecGit = (cwd, args) => execFileSync("git", args, { cwd, ...EXEC_OPTS });
+function buildChildEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === "NODE_TEST_CONTEXT" || k.startsWith("GIT_") || v === undefined) continue;
+    env[k] = v;
+  }
+  return env;
+}
+const defaultExecGh = (args) => execFileSync("gh", args, { ...EXEC_OPTS, env: buildChildEnv() });
+const defaultExecGit = (cwd, args) => execFileSync("git", args, { cwd, ...EXEC_OPTS, env: buildChildEnv() });
 
 function normalizeBoundIso(raw, endOfDay) {
   const s = String(raw || "").trim();
@@ -278,8 +286,8 @@ function matchRebuttalRuleIds(activeRules, filePath, text) {
   if (!activeRules || activeRules.length === 0) return [];
   const probe = String(text || "");
   const activeIds = new Set(activeRules.map((r) => r.id));
-  const explicit = [...new Set((probe.match(/\bR-\d+\b/g) || []).filter((id) => activeIds.has(id)))];
-  if (explicit.length > 0) return explicit;
+  const rawExplicit = [...new Set(probe.match(/\bR-\d+\b/g) || [])];
+  if (rawExplicit.length > 0) return rawExplicit.filter((id) => activeIds.has(id));
   if (!filePath) return [];
   const matched = [];
   for (const rule of activeRules) {
@@ -309,27 +317,43 @@ function isTechnicalRebuttalText(sanitized) {
   );
 }
 
+const indentWidth = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "  ").length;
+
+function stripPrBodyMetaBlocks(rawText) {
+  const lines = String(rawText || "").replace(/\r\n?/g, "\n").split("\n"), kept = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^([ \t]*)[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:/i);
+    if (!m) { kept.push(lines[i]); continue; }
+    const baseIndent = indentWidth(m[1]);
+    while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*#/.test(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) i += 1;
+  }
+  return kept.join("\n").replace(PR_TEMPLATE_META_LINE_RE, "");
+}
+
 function extractPrBodyRebuttals(pr, activeRules) {
-  const rebuttals = [];
+  const rebuttals = [], deferredPaths = [];
   let deferredCount = 0;
   const lines = String(pr.body || "").replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i += 1) {
-    const m = lines[i].match(/^\s*[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
+    const m = lines[i].match(/^([ \t]*)[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
     if (!m) continue;
-    const items = [];
-    if (m[1].trim()) items.push(m[1].trim());
-    while (i + 1 < lines.length && /^[ \t]+[-*]\s+(.+)$/.test(lines[i + 1])) {
-      items.push(lines[++i].replace(/^[ \t]+[-*]\s+/, "").trim());
+    const baseIndent = indentWidth(m[1]), items = [];
+    if (m[2].trim()) items.push(m[2].trim());
+    while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*#/.test(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) {
+      const next = lines[++i], sub = next.match(/^[ \t]+[-*]\s+(.*)$/);
+      if (sub) items.push(sub[1].trim());
+      else if (items.length > 0) items[items.length - 1] = `${items[items.length - 1]} ${next.trim()}`;
+      else items.push(next.trim());
     }
     for (const rawItem of items) {
       const sanitized = sanitizeUntrustedText(rawItem);
       if (!sanitized || /^(?:none\.?|n\/a|<each\b.*>|-)$/i.test(sanitized)) continue;
-      if (!isTechnicalRebuttalText(sanitized)) { deferredCount += 1; continue; }
       const candidates = [
         ...[...sanitized.matchAll(/`([^`\n]+)`/g)].map((x) => x[1]),
         ...[...sanitized.matchAll(/\b([\w./-]+\.[a-z0-9]{1,6})(?::\d+)?\b/gi)].map((x) => x[1]),
       ].map((p) => p.replace(/:\d+(?::\d+)?$/, "").trim());
       const detectedPath = candidates.find((p) => p.includes("/") && isProductionPath(p)) || null;
+      if (!isTechnicalRebuttalText(sanitized)) { deferredCount += 1; deferredPaths.push(detectedPath); continue; }
       rebuttals.push({
         untrusted: true, prNumber: pr.number, source: "pr_body", commentId: null, path: detectedPath,
         classification: "dismissed-with-technical-rebuttal",
@@ -338,7 +362,7 @@ function extractPrBodyRebuttals(pr, activeRules) {
       });
     }
   }
-  return { rebuttals, deferredCount };
+  return { rebuttals, deferredCount, deferredPaths };
 }
 
 function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRules, execGit }) {
@@ -347,6 +371,8 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
   for (const pr of prsInWindow) {
     const prComments = commentsMap[String(pr.number)] || commentsMap[pr.number] || [];
     const mergedMs = Date.parse(pr.mergedAt || "");
+    const prInlineRebuttals = [], prInlineDeferredPaths = new Set();
+    let prInlineDeferredCount = 0;
     if (Array.isArray(prComments) && prComments.length > 0) {
       const repliesByRoot = new Map(), roots = [];
       for (const c of prComments) {
@@ -394,20 +420,38 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
         const sanitizedRoot = sanitizeUntrustedText(root.body || "");
         const sanitizedReply = sanitizeUntrustedText(finalReply.body || "");
         if (isTechnicalRebuttalText(sanitizedReply)) {
-          allRebuttedThreads.push({
+          const entry = {
             untrusted: true, prNumber: pr.number, source: "inline_thread", commentId: root.id, path: root.path,
             classification: "dismissed-with-technical-rebuttal",
             matchedRuleIds: matchRebuttalRuleIds(activeRules, root.path, `${sanitizedRoot}\n${sanitizedReply}`),
             body: sanitizedRoot, rebuttalBody: sanitizedReply,
-          });
+          };
+          prInlineRebuttals.push(entry);
+          allRebuttedThreads.push(entry);
         } else {
+          prInlineDeferredCount += 1;
+          prInlineDeferredPaths.add(root.path);
           deferredThreadCount += 1;
         }
       }
     }
     const bodyOutcomes = extractPrBodyRebuttals(pr, activeRules);
-    allRebuttedThreads.push(...bodyOutcomes.rebuttals);
-    deferredThreadCount += bodyOutcomes.deferredCount;
+    for (const b of bodyOutcomes.rebuttals) {
+      const sameScope = (inl) => !b.path || inl.path === b.path;
+      if (b.matchedRuleIds.length > 0) {
+        const remaining = b.matchedRuleIds.filter((id) => !prInlineRebuttals.some((inl) => sameScope(inl) && inl.matchedRuleIds.includes(id)));
+        if (remaining.length === 0) continue;
+        allRebuttedThreads.push({ ...b, matchedRuleIds: remaining });
+      } else if (b.path && prInlineRebuttals.some((inl) => inl.path === b.path && inl.matchedRuleIds.length === 0)) {
+        continue;
+      } else {
+        allRebuttedThreads.push(b);
+      }
+    }
+    for (const p of bodyOutcomes.deferredPaths) {
+      if ((p && prInlineDeferredPaths.has(p)) || (!p && prInlineDeferredCount > 0)) continue;
+      deferredThreadCount += 1;
+    }
   }
   return { addressedThreads, allRebuttedThreads, rebuttedThreads: allRebuttedThreads.slice(0, MAX_REBUTTED_THREADS), deferredThreadCount };
 }
@@ -437,7 +481,7 @@ function collectMetricsFixupMap(metrics) {
 function extractExplicitTargetPrs(pr, { repo, allPrsByNum }) {
   const targets = new Set();
   const laterMs = Date.parse(pr.mergedAt || "");
-  const cleanedText = `${pr.title || ""}\n${pr.body || ""}`.replace(PR_TEMPLATE_META_LINE_RE, "");
+  const cleanedText = stripPrBodyMetaBlocks(`${pr.title || ""}\n${pr.body || ""}`);
   for (const m of cleanedText.matchAll(EXPLICIT_FIXUP_RE)) {
     const refRepo = m[1] || m[3], targetNum = Number(m[2] || m[4]);
     if (repo && refRepo && refRepo.toLowerCase() !== repo.toLowerCase()) continue;
@@ -502,6 +546,11 @@ function isShallowRepository(checkoutDir, execGit) {
   catch { return true; }
 }
 
+const splitGitPaths = (out) => {
+  const raw = String(out || "");
+  return raw.includes("\0") ? raw.split("\0").filter(Boolean) : raw.split("\n").map((s) => s.trim()).filter(Boolean);
+};
+
 function groundFixupSignal({ targetPrNumbers, prodFiles, allPrsByNum, checkoutDir, isShallow, execGit }) {
   const rank = { UNGROUNDED: 0, LOW: 1, HIGH: 2 };
   let reviewedHead = null, groundingConfidence = "UNGROUNDED";
@@ -510,17 +559,20 @@ function groundFixupSignal({ targetPrNumbers, prodFiles, allPrsByNum, checkoutDi
     if (!targetPr) continue;
     const candidateHead = extractReviewedHeadSha(targetPr.body || "");
     if (reviewedHead === null && candidateHead) reviewedHead = candidateHead;
-    if (!checkoutDir || isShallow || !candidateHead) continue;
+    if (!checkoutDir || isShallow || !candidateHead || prodFiles.length === 0) continue;
     const targetMergeSha = (typeof targetPr.mergeCommit === "string" ? targetPr.mergeCommit : targetPr.mergeCommit?.oid) || targetPr.headRefOid || null;
     if (!gitCommitExists(checkoutDir, candidateHead, execGit) || !gitCommitExists(checkoutDir, targetMergeSha, execGit)) continue;
     try { execGit(checkoutDir, ["merge-base", "--is-ancestor", candidateHead, targetMergeSha]); }
     catch { continue; }
-    let postReviewFiles;
+    let headFiles, postReviewFiles;
     try {
-      const out = execGit(checkoutDir, ["diff", "--name-only", candidateHead, targetMergeSha]);
-      postReviewFiles = new Set(out.split("\n").map((s) => s.trim()).filter(Boolean));
+      headFiles = new Set(splitGitPaths(execGit(checkoutDir, ["ls-tree", "-r", "-z", "--name-only", candidateHead, "--", ...prodFiles])));
+      postReviewFiles = new Set(splitGitPaths(execGit(checkoutDir, ["diff", "-z", "--name-only", candidateHead, targetMergeSha, "--", ...prodFiles])));
     } catch { continue; }
-    const conf = prodFiles.some((f) => !postReviewFiles.has(f)) ? "HIGH" : "LOW";
+    const hasEscape = prodFiles.some((f) => headFiles.has(f) && !postReviewFiles.has(f));
+    const hasPostReviewEdit = prodFiles.some((f) => postReviewFiles.has(f));
+    if (!hasEscape && !hasPostReviewEdit) continue;
+    const conf = hasEscape ? "HIGH" : "LOW";
     if (rank[conf] > rank[groundingConfidence]) {
       groundingConfidence = conf;
       reviewedHead = candidateHead;
@@ -559,18 +611,21 @@ function extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkout
   return fixupSignals;
 }
 
-function selectNoisyRulesForNarrowing(activeRules, allRebuttedThreads, prsTruncated) {
-  const newCounts = new Map();
-  if (!prsTruncated) {
-    for (const item of allRebuttedThreads) {
-      for (const ruleId of item.matchedRuleIds || []) newCounts.set(ruleId, (newCounts.get(ruleId) || 0) + 1);
-    }
+function buildRebuttalCountsByRule(allRebuttedThreads, prsTruncated) {
+  if (prsTruncated) return {};
+  const counts = new Map();
+  for (const item of allRebuttedThreads) {
+    for (const ruleId of item.matchedRuleIds || []) counts.set(ruleId, (counts.get(ruleId) || 0) + 1);
   }
+  return Object.fromEntries([...counts.entries()].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function selectNoisyRulesForNarrowing(activeRules, rebuttalCountsByRule) {
   const noisy = [];
   for (const r of activeRules) {
     if (r.inShadow) continue;
     const confirmedCatches = r.confirmedCatches ?? 0, rebutted = r.rebutted ?? 0;
-    const newlyMatchedRebuttals = newCounts.get(r.id) || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
+    const newlyMatchedRebuttals = rebuttalCountsByRule[r.id] || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
     if (totalRebutted < 2 || totalRebutted <= confirmedCatches) continue;
     const precision = Number((confirmedCatches / (confirmedCatches + totalRebutted)).toFixed(4));
     noisy.push({
@@ -586,11 +641,7 @@ function loadForgeProviderEvidence({ forgeProvider, repo, fromIso, toIso }) {
   if (!repo) throw new Error("--forge-provider requires --repo <owner/repo>.");
   const providerPath = resolve(String(forgeProvider));
   if (!existsSync(providerPath)) throw new Error(`Forge provider not found: ${providerPath}`);
-  const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (k === "NODE_TEST_CONTEXT" || k.startsWith("GIT_") || v === undefined) continue;
-    env[k] = v;
-  }
+  const env = buildChildEnv();
   const providerArgs = ["--op", "pr-evidence", "--repo", repo, "--from", fromIso, "--to", toIso];
   const useNode = /\.(?:mjs|cjs|js)$/i.test(providerPath);
   const rawOut = execFileSync(useNode ? process.execPath : providerPath, useNode ? [providerPath, ...providerArgs] : providerArgs, {
@@ -636,7 +687,8 @@ export function minePrEvidence(options = {}) {
     : extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRules: checklist.activeRules, execGit });
   const fixupSignals = prsTruncated ? [] : extractFixupSignals({ prsInWindow, allPrsByNum, repo, metrics, checkoutDir, execGit });
   const activeRulesReadyForGraduation = selectGraduationReadyRules(checklist.activeRules);
-  const noisyRulesForNarrowing = selectNoisyRulesForNarrowing(checklist.activeRules, allRebuttedThreads, prsTruncated);
+  const rebuttalCountsByRule = buildRebuttalCountsByRule(allRebuttedThreads, prsTruncated);
+  const noisyRulesForNarrowing = selectNoisyRulesForNarrowing(checklist.activeRules, rebuttalCountsByRule);
   const mechanicalCandidates = prsTruncated ? [] : extractMechanicalCandidates(addressedThreads, fixupSignals);
   const status = prsTruncated ? "unavailable" : "ok";
   const eligibleForMining = !prsTruncated && (fixupSignals.length >= 1 || addressedThreads.length >= 2);
@@ -644,13 +696,13 @@ export function minePrEvidence(options = {}) {
     repo, status, prsTruncated, window: { from: fromIso, to: toIso }, untrusted: true, eligibleForMining,
     summary: {
       mergedPrCount: prsTruncated ? null : prsInWindow.length, addressedThreadCount: prsTruncated ? null : addressedThreads.length,
-      rebuttedThreadCount: prsTruncated ? null : rebuttedThreads.length, deferredThreadCount: prsTruncated ? null : deferredThreadCount,
+      rebuttedThreadCount: prsTruncated ? null : allRebuttedThreads.length, deferredThreadCount: prsTruncated ? null : deferredThreadCount,
       fixupSignalCount: prsTruncated ? null : fixupSignals.length,
       mechanicalCandidateCount: prsTruncated ? null : mechanicalCandidates.length,
       activeRuleCount: checklist.activeRuleCount, remainingSlots: checklist.remainingSlots, staleRuleCount: checklist.staleRules.length,
       graduationReadyRuleCount: activeRulesReadyForGraduation.length, noisyRuleCount: noisyRulesForNarrowing.length,
     },
-    addressedThreads, rebuttedThreads, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, noisyRulesForNarrowing, checklist,
+    addressedThreads, rebuttedThreads, rebuttalCountsByRule, fixupSignals, mechanicalCandidates, activeRulesReadyForGraduation, noisyRulesForNarrowing, checklist,
   };
 }
 

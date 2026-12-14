@@ -558,7 +558,7 @@ One-sided rule mining tracks confirmed catches (`recall`) without tracking false
 `skills/infra-review/scripts/mine-pr-evidence.mjs` and `skills/infra-review/references/rule-miner.md` pair recall mining with rebuttal tracking, `Reviewed commit:` escape grounding, and 4-way escape triage.
 This keeps `docs/testing/review-checklist.md` within its `25`-rule cap while narrowing noisy rules instead of discarding safety checks.
 
-`mine-pr-evidence.mjs` separates inline threads and PR-body `- Findings that are not fixed:` entries into `addressedThreads`, `rebuttedThreads` (capped at `25`, carrying `matchedRuleIds`), and `summary.deferredThreadCount`.
+`mine-pr-evidence.mjs` separates inline threads and PR-body `- Findings that are not fixed:` entries into `addressedThreads`, `rebuttedThreads` (sample capped at `25`, carrying `matchedRuleIds`), uncapped `rebuttalCountsByRule`, and `summary.deferredThreadCount`.
 It attributes technical rebuttals by explicit `R-NNN` ID first, or by matching both a rule's path glob and code token.
 It checks each 14-day fix-up PR against the source PR's `reviewedHead` SHA to label `groundingConfidence` as `HIGH`, `LOW`, or `UNGROUNDED`, and surfaces `noisyRulesForNarrowing` when `totalRebutted >= 2` and `totalRebutted > confirmedCatches`.
 Legacy 9-column and new 10-column (`Rebutted false positives`) checklists both parse cleanly, and `--forge-provider <executable>` (`--op pr-evidence`, `{ prs, prsTruncated, commentsByPr }`) loads merged PRs and comments on non-GitHub forges.

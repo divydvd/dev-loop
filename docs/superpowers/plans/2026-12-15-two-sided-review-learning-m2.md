@@ -16,20 +16,20 @@ Weekly review mining in `infra-review` currently learns only from addressed find
 ## Acceptance record
 - **Goal:** Give `infra-review` balanced precision + recall learning, `Reviewed commit` escape grounding, and safe `NARROW_TRIGGER` refinement without breaking existing 9-column checklists or touching `core.mdc`.
 - **Done when:**
-  - [ ] `mine-pr-evidence.mjs` classifies non-code-change resolved threads and merged PR-body `- Findings that are not fixed:` entries into `rebuttedThreads` (`dismissed-with-technical-rebuttal`, capped at `25`, sanitized with `untrusted: true`, attributed via `matchedRuleIds`) vs `deferredThreadCount` (`dismissed-weak-or-deferred`, ignored for rule penalties).
-  - [ ] `mine-pr-evidence.mjs` extracts `reviewedHead` from target PR bodies (`| Reviewed commit | \`<sha>\` |`, `Reviewed head: \`<sha>\``, or `### Independent agent review`) and labels each `fixupSignals` item with `groundingConfidence: "HIGH" | "LOW" | "UNGROUNDED"` (returning `"UNGROUNDED"` on shallow clones, missing checkouts, or `WORKTREE:`-only snapshots).
-  - [ ] `parseChecklist` parses both 9-column legacy rows (`rebutted: 0`) and 10-column rows (`Rebutted false positives`), emits `noisyRulesForNarrowing` (`totalRebutted >= 2` and `totalRebutted > confirmedCatches`) with `precision` and `protectedFromRetirement: safety || precision >= 0.30`, and `mine-pr-evidence.mjs` supports `--forge-provider <path>` (`--op pr-evidence`).
-  - [ ] `skills/dev-loop/assets/review-checklist.md`, `skills/infra-review/references/rule-miner.md`, and `skills/infra-review/SKILL.md` document the 10-column table, 4-way escape triage (`domain-not-routed`, `context-slice-missing`, `flow-doc-stale`, `checklist-gap`), `NARROW_TRIGGER`, and owner-curated boundary for `.dev-loop/checklists/*.md`.
-  - [ ] All 6 version manifests sync, `CHANGELOG.md` and `docs/reference/application-checks.md` are updated, `node scripts/check.mjs`, temporary-home Copilot install smoke test, and Superpowers `writing-skills` pressure check pass with `+0` startup bytes.
+  - [x] `mine-pr-evidence.mjs` classifies non-code-change resolved threads and merged PR-body `- Findings that are not fixed:` entries into `rebuttedThreads` (`dismissed-with-technical-rebuttal`, capped at `25`, sanitized with `untrusted: true`, attributed via `matchedRuleIds` plus uncapped `rebuttalCountsByRule`) vs `deferredThreadCount` (`dismissed-weak-or-deferred`, ignored for rule penalties).
+  - [x] `mine-pr-evidence.mjs` extracts `reviewedHead` from target PR bodies (`| Reviewed commit | \`<sha>\` |`, `Reviewed head: \`<sha>\``, or `### Independent agent review`) and labels each `fixupSignals` item with `groundingConfidence: "HIGH" | "LOW" | "UNGROUNDED"` (returning `"UNGROUNDED"` on shallow clones, missing checkouts, files absent at review/merge, or `WORKTREE:`-only snapshots).
+  - [x] `parseChecklist` parses both 9-column legacy rows (`rebutted: 0`) and 10-column rows (`Rebutted false positives`), emits `noisyRulesForNarrowing` (`totalRebutted >= 2` and `totalRebutted > confirmedCatches`) with `precision` and `protectedFromRetirement: safety || precision >= 0.30`, and `mine-pr-evidence.mjs` supports `--forge-provider <path>` (`--op pr-evidence`).
+  - [x] `skills/dev-loop/assets/review-checklist.md`, `skills/infra-review/references/rule-miner.md`, and `skills/infra-review/SKILL.md` document the 10-column table, 4-way escape triage (`domain-not-routed`, `context-slice-missing`, `flow-doc-stale`, `checklist-gap`), `NARROW_TRIGGER`, and owner-curated boundary for `.dev-loop/checklists/*.md`.
+  - [x] All 6 version manifests sync, `CHANGELOG.md` and `docs/reference/application-checks.md` are updated, `node scripts/check.mjs`, temporary-home Copilot install smoke test, and Superpowers `writing-skills` pressure check pass with `+0` startup bytes.
 - **Required evidence:**
   - `node --test scripts/mine-pr-evidence.test.mjs`
-  - `node scripts/check.mjs` and `npm test`
+  - `node scripts/check.mjs` and `node --test scripts/*.test.mjs tools/work-ledger/*.test.mjs` (see `Ruling:` on `package.json` `"test"` script)
   - Temporary-home Copilot install smoke test (`copilot instruction list` and `copilot skill list`)
   - Superpowers `writing-skills` application check on `NARROW_TRIGGER` + 4-way escape triage
   - Independent Step-5 review (`prepare-review-panel.mjs` + reviewer subagent(s)) at final `HEAD`.
 - **Test matrix:** Saved below before implementation under `skills/dev-loop/references/testing.md`.
-- **Regression selection:** Repo check tier (`AGENTS.md` rule/skill tier): `node scripts/check.mjs`, `scripts/mine-pr-evidence.test.mjs`, temporary Copilot home smoke test, and `writing-skills` check.
-- **Size estimate:** Task 1 `~175` lines + Task 2 `~55` skill/template lines + Task 3 `~0` prod code lines = `~230` production lines (`<= 400`, `Core Rule 11`).
+- **Regression selection:** Repo check tier (`AGENTS.md` rule/skill tier): `node scripts/check.mjs`, `scripts/mine-pr-evidence.test.mjs`, `scripts/testing-contract.test.mjs`, temporary Copilot home smoke test, and `writing-skills` check.
+- **Size estimate:** Task 1 `~175` lines + Task 2 `~55` skill/template lines + Task 3 `~0` prod code lines = `~230` estimated (`365` actual insertions in `skills/infra-review/scripts/mine-pr-evidence.mjs`, `<= 400`, `Core Rule 11`).
 - **Milestone selection:** Milestone `M2` of 3 independent `main`-based milestones (`M1`, `M2`, `M3`); touches disjoint functional files from `M1` and `M3`.
 - **Out of scope:** Modifying `prepare-review-panel.mjs` or `.dev-loop/pack.json` (`M3`), and modifying `collect-metrics.mjs` (`M1`).
 - **Risky area:** `none` (`com.github.copilot/rules/core.mdc`, approval points, and finish rules are untouched).
@@ -41,7 +41,7 @@ Weekly review mining in `infra-review` currently learns only from addressed find
 
 | Milestone ID | Observable result | Acceptance checks / evidence | Dependencies / evidence | Branch / base / reason | Remaining behavior / compatibility limits | Status | Tested / reviewed identity | PR / next action |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M2` | Two-sided review learning, commit grounding, 4-way escape triage, and `NARROW_TRIGGER` | `M2-T1`..`M2-T6`, `node scripts/check.mjs`, temp-home smoke test, `writing-skills` check | None (disjoint files in `skills/infra-review/` and `skills/dev-loop/assets/review-checklist.md`) | Independent branch from `main` | Metrics coverage gates (`M1`) and `.dev-loop/pack.json` (`M3`) ship in separate PRs | planned | none | Pause for owner go-ahead, then execute `executing-plans` (`3` tasks) |
+| `M2` | Two-sided review learning, commit grounding, 4-way escape triage, and `NARROW_TRIGGER` | `M2-T1`..`M2-T7` (`20/20`), `node scripts/check.mjs` (`no faults`), CI suites (`464` pass), temp-home smoke test, `writing-skills` RED/GREEN check | None (disjoint files in `skills/infra-review/` and `skills/dev-loop/assets/review-checklist.md`) | `divydvd-review-learning-m2` / `main` (independent milestone) | Metrics coverage gates (`M1`) and `.dev-loop/pack.json` (`M3`) ship in separate PRs | verified | branch `HEAD` (panel reviewed at `358115d` + follow-up review at `HEAD`) | Open `M2` PR against `main` |
 
 - Overall assignment: Milestone `M2` of 3 planned milestones (`M1`, `M2`, `M3`).
 
@@ -49,18 +49,20 @@ Weekly review mining in `infra-review` currently learns only from addressed find
 
 | Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M2-T1` | Separate technical `rebuttedThreads` from `addressedThreads` and `deferredThreads` across inline replies and PR bodies | yes | Merged PR with (a) inline technical rebuttal (`0` later file edits, cites `` `CancellationException` `` / `by design`), (b) `"out of scope, follow-up PR"` reply, (c) self-reply by root reviewer, and (d) PR-body `- Findings that are not fixed: R-004 ...` | Only (a) and (d) enter `rebuttedThreads`; (b) increments `deferredThreadCount` only; (c) reviewer self-reply does not count as author rebuttal | automated | `scripts/mine-pr-evidence.test.mjs` | not run | none | none |
-| `M2-T2` | Attribute rebuttals to checklist rules by explicit `R-\d+` first, then path + trigger-token overlap | yes | Active checklist rules `R-001` (`src/sync/**`, `` `CoroutineScope` ``) and `R-002`; rebuttal citing `R-002` explicitly vs rebuttal on `src/sync/worker.ts` mentioning `CoroutineScope` | Explicit ID binds `["R-002"]`; unlabelled thread on matching path + token binds `["R-001"]`; path-only without token overlap binds `[]` | automated | `scripts/mine-pr-evidence.test.mjs` | not run | none | none |
-| `M2-T3` | Ground 14-day fix-up signals against `Reviewed commit` (`HIGH` vs `LOW` vs `UNGROUNDED`) | yes | Full git repo where PR #10 records `Reviewed commit \| \`<shaA>\`` and merges `<shaB>`: Case A fix-up touches file unchanged in `shaA..shaB`; Case B fix-up touches only file edited in `shaA..shaB`; Case C shallow clone or `WORKTREE:<hash>` only | Case A -> `groundingConfidence: "HIGH"`; Case B -> `"LOW"`; Case C -> `"UNGROUNDED"` | automated | `scripts/mine-pr-evidence.test.mjs` | not run | none | none |
-| `M2-T4` | Parse both 9-column and 10-column `review-checklist.md` tables and compute `noisyRulesForNarrowing` safety/precision guards | yes | 9-col legacy table + 10-col table with `R-010` (`Safety: yes`, `catches: 0`, `rebutted: 3`), `R-011` (`Safety: no`, `catches: 2`, `rebutted: 3`, `precision: 0.40`), `R-012` (`Safety: no`, `catches: 0`, `rebutted: 3`, `activeWeeks: 4`, `precision: 0.0`) | Legacy rows parse `rebutted: 0`; `R-010` & `R-011` emit `protectedFromRetirement: true`; `R-012` emits `protectedFromRetirement: false` and enters `staleRules` | automated | `scripts/mine-pr-evidence.test.mjs` | not run | none | none |
-| `M2-T5` | `--forge-provider` `--op pr-evidence` loads merged PRs + comments synchronously and fails closed on bad output | yes | Temp `.mjs` provider returning `{ prs, prsTruncated: false, commentsByPr }`, plus failing provider | Valid provider mines evidence without `gh`; conflicting `--forge-provider` + `--prs-file` or malformed JSON exits non-zero | automated | `scripts/mine-pr-evidence.test.mjs` | not run | none | none |
-| `M2-T6` | Skill link validation, temporary Copilot home smoke test, and `writing-skills` application check | yes | `node scripts/check.mjs`, temporary `HOME` Copilot install, and fresh `Validator` subagent prompt with noisy `Safety? = yes` rule + `HIGH` escape | `check.mjs` passes (`+0` startup bytes), skill list loads cleanly, and `Validator` emits `NARROW_TRIGGER` (never retires safety rule) + 4-way escape triage | automated / smoke | `scripts/check.mjs`, temp-home CLI, `writing-skills` subagent | not run | none | none |
+| `M2-T1` | Separate technical `rebuttedThreads` from `addressedThreads` and `deferredThreads` across inline replies and PR bodies | yes | Merged PR with (a) inline technical rebuttal (`0` later file edits, cites `` `CancellationException` `` / `by design`), (b) `"out of scope, follow-up PR"` reply, (c) self-reply by root reviewer, and (d) PR-body `- Findings that are not fixed: R-004 ...` | Only (a) and (d) enter `rebuttedThreads`; (b) increments `deferredThreadCount` only; (c) reviewer self-reply does not count as author rebuttal | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | `bdabe95` + branch `HEAD` |
+| `M2-T2` | Attribute rebuttals to checklist rules by explicit `R-\d+` first, then path + trigger-token overlap | yes | Active checklist rules `R-001` (`src/sync/**`, `` `CoroutineScope` ``) and `R-002`; rebuttal citing `R-002` explicitly vs rebuttal on `src/sync/worker.ts` mentioning `CoroutineScope` | Explicit ID binds `["R-002"]`; unlabelled thread on matching path + token binds `["R-001"]`; path-only without token overlap binds `[]` | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | `bdabe95` + branch `HEAD` |
+| `M2-T3` | Ground 14-day fix-up signals against `Reviewed commit` (`HIGH` vs `LOW` vs `UNGROUNDED`) | yes | Full git repo where PR #10 records `Reviewed commit \| \`<shaA>\`` and merges `<shaB>`: Case A fix-up touches file unchanged in `shaA..shaB`; Case B fix-up touches only file edited in `shaA..shaB`; Case C shallow clone or `WORKTREE:<hash>` only | Case A -> `groundingConfidence: "HIGH"`; Case B -> `"LOW"`; Case C -> `"UNGROUNDED"` | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | `bdabe95` + branch `HEAD` |
+| `M2-T4` | Parse both 9-column and 10-column `review-checklist.md` tables and compute `noisyRulesForNarrowing` safety/precision guards | yes | 9-col legacy table + 10-col table with `R-010` (`Safety: yes`, `catches: 0`, `rebutted: 3`), `R-011` (`Safety: no`, `catches: 2`, `rebutted: 3`, `precision: 0.40`), `R-012` (`Safety: no`, `catches: 0`, `rebutted: 3`, `activeWeeks: 4`, `precision: 0.0`) | Legacy rows parse `rebutted: 0`; `R-010` & `R-011` emit `protectedFromRetirement: true`; `R-012` emits `protectedFromRetirement: false` and enters `staleRules` | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | `bdabe95` + branch `HEAD` |
+| `M2-T5` | `--forge-provider` `--op pr-evidence` loads merged PRs + comments synchronously and fails closed on bad output | yes | Temp `.mjs` provider returning `{ prs, prsTruncated: false, commentsByPr }`, plus failing provider and polluted `NODE_TEST_CONTEXT` / `GIT_*` env | Valid provider mines evidence without `gh` and receives sanitized env; conflicting `--forge-provider` + `--prs-file` or malformed JSON exits non-zero | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | `bdabe95` + branch `HEAD` |
+| `M2-T6` | Skill link validation, temporary Copilot home smoke test, and `writing-skills` application check | yes | `node scripts/check.mjs`, temporary `HOME` Copilot install, and fresh `Validator` subagent prompt with noisy `Safety? = yes` rule + `HIGH` escape | `check.mjs` passes (`+0` startup bytes), skill list loads cleanly (`4` skills + `dev-loop: core`), and `Validator` emits `NARROW_TRIGGER` (never retires safety rule) + 4-way escape triage | automated / smoke | `scripts/check.mjs`, temp-home CLI, `writing-skills` subagent | passed | `check: no faults`, temp-home `copilot instruction/skill list`, `writing-skills` RED (`9f82bb4`) -> GREEN (`d6e280d`) | `d6e280d` + branch `HEAD` |
+| `M2-T7` | Step-5 `panel` review edge cases (`SJ-1`..`SJ-7`): retired `R-ID` fallback suppression, `>25` `rebuttalCountsByRule`, wrapped PR-body bullets, inline/body dedup, polluted `GIT_*` + Unicode `-z` `LOW` grounding, and absent-at-review files | yes | Real CLI run with polluted `GIT_DIR`/`NODE_TEST_CONTEXT`, `26+` rebuttals, retired `R-999`, wrapped `- Findings that are not fixed:` sub-bullets, duplicate inline+body `R-004`, Unicode `src/café.ts` post-review edit, and `src/addedLater.ts` absent at review/merge | `R-999` binds `[]`; `rebuttalCountsByRule` preserves uncapped counts; wrapped bullets parse as rebuttals without fix-up leak; `R-004` counts once; `src/café.ts` -> `"LOW"`; `src/addedLater.ts` -> `"UNGROUNDED"` | automated | `scripts/mine-pr-evidence.test.mjs` | passed | `node --test scripts/mine-pr-evidence.test.mjs` (`20/20` passed) | branch `HEAD` |
 
-- Category assessment: boundaries/invalid input -> `M2-T1`, `M2-T4`, `M2-T5`; security/untrusted PR text -> `M2-T1` (sanitized `untrusted: true` rebuttals); migration/backward compatibility -> `M2-T4` (9-col vs 10-col checklists); partial history -> `M2-T3` (`UNGROUNDED` on shallow/missing git); UI/device -> excluded (no UI).
+- Category assessment: boundaries/invalid input -> `M2-T1`, `M2-T4`, `M2-T5`, `M2-T7`; security/untrusted PR text -> `M2-T1`, `M2-T7` (sanitized `untrusted: true` rebuttals + child env scrubbing); migration/backward compatibility -> `M2-T4` (9-col vs 10-col checklists); partial history -> `M2-T3`, `M2-T7` (`UNGROUNDED` on shallow/missing git and files absent at review); UI/device -> excluded (no UI).
 - Owner waivers: none.
 - Required blockers: none.
 - Optional limits: none.
-- Reassessment: initial plan before implementation.
+- Reassessment: Step-5 `panel` review (`358115d`) added `M2-T7` covering `SJ-1`..`SJ-7`; all `20` tests in `scripts/mine-pr-evidence.test.mjs` and all `15` CI test suites re-verified at final `HEAD`.
+- Ruling: `package.json` defines no `"test"` script (`npm test` fails with `Missing script: "test"`) and sibling `M1`/`M3` share `package.json` — run `node scripts/check.mjs && node --test scripts/*.test.mjs tools/work-ledger/*.test.mjs` (matching `.github/workflows/check.yml`) instead of adding a new `scripts` key to `package.json` — cost if wrong: none, runs every CI suite without touching shared `package.json` fields.
 
 ## Global Constraints
 
@@ -98,7 +100,7 @@ Weekly review mining in `infra-review` currently learns only from addressed find
     - `checklist.activeRules[i].rebutted: number` (parsed from 10-column row or `0` on 9-column row)
   - CLI flag `--forge-provider <path>` (`--op pr-evidence --repo <repo> --from <fromIso> --to <toIso>`).
 
-- [ ] **Step 1: Write failing tests in `scripts/mine-pr-evidence.test.mjs`**
+- [x] **Step 1: Write failing tests in `scripts/mine-pr-evidence.test.mjs`**
 
 Add tests for `M2-T1` through `M2-T5` covering:
 - Inline technical rebuttal (`replyLogin !== rootLogin`, `>= 40` chars, technical citation, `0` post-comment file edits) vs deferred reply (`"out of scope, follow-up PR"`) vs reviewer self-reply vs PR-body `- Findings that are not fixed:` technical bullet (verifying `extractExplicitTargetPrs` still ignores `#<N>` on that PR-body line).
@@ -107,24 +109,24 @@ Add tests for `M2-T1` through `M2-T5` covering:
 - 9-column and 10-column `parseChecklist` compatibility plus `noisyRulesForNarrowing` (`protectedFromRetirement: true` when `safety === true` or `precision >= 0.30`).
 - `--forge-provider` `--op pr-evidence` happy path and fail-closed conflict/JSON errors.
 
-- [ ] **Step 2: Run the test suite to verify it fails**
+- [x] **Step 2: Run the test suite to verify it fails**
 
 Run: `node --test scripts/mine-pr-evidence.test.mjs`
 Expected: FAIL on missing `rebuttedThreads`, `groundingConfidence`, `noisyRulesForNarrowing`, 10-column `rebutted` parsing, and `--forge-provider`.
 
-- [ ] **Step 3: Implement the `mine-pr-evidence.mjs` upgrades**
+- [x] **Step 3: Implement the `mine-pr-evidence.mjs` upgrades**
 
 - Update `parseChecklist(markdownText)` to detect 9-column vs `>= 10`-column rows (`cells.length >= 10` reads `rebuttedRaw = cells[8]`, `sourcePrs = cells[9]`; `cells.length === 9` sets `rebutted = 0`, `sourcePrs = cells[8]`). Keep `staleRules` retiring non-safety non-shadow rules at `activeWeeks >= 4` when `confirmedCatches === 0` or (`rebutted >= 3` and `confirmedCatches / (confirmedCatches + rebutted) < 0.30`).
 - Add `extractThreadOutcomes` + `extractPrBodyRebuttals` (checking `TECHNICAL_REBUTTAL_RE = /`[^`]+`|\b(?:by design|intentional(?:ly)?|invariant|verified|caller|already\s+(?:handled|checked|guarded)|see\s+\S+|#[0-9]+)\b/i` and rejecting `DEFERRED_REBUTTAL_RE = /\b(?:out of scope|follow[- ]?up|later pr|next pr|separate pr|defer(?:red|ring)?|nit\b|style only|will fix later)\b/i`), capping `rebuttedThreads` at `25`, and matching `checklist.activeRules` via explicit `\bR-\d{3,}\b` first or glob + code-token overlap second.
 - Add `extractReviewedHeadSha(prBody)` (stripping `WORKTREE:[0-9a-f]{16,64}` tokens first before matching `Reviewed (?:commit|head)` or `### Independent agent review` hex SHAs) and compute `groundingConfidence` in `extractFixupSignals` when `checkoutDir` exists and `git rev-parse --is-shallow-repository` is `"false"` (`git merge-base --is-ancestor <reviewedHead> <targetMergeSha>` + `git diff --name-only <reviewedHead> <targetMergeSha>` vs `diffResult.prodFiles`).
 - Compute `noisyRulesForNarrowing` and add synchronous `invokeEvidenceForgeProvider(providerPath, { repo, fromIso, toIso })` (`execFileSync` with `shell: false`, `30_000` ms timeout, clean env; rejects combining `--forge-provider` with `--prs-file` or `--comments-file`). Update `formatEvidenceSummary` and `parseCliArgs`.
 
-- [ ] **Step 4: Run `scripts/mine-pr-evidence.test.mjs` to verify it passes**
+- [x] **Step 4: Run `scripts/mine-pr-evidence.test.mjs` to verify it passes**
 
 Run: `node --test scripts/mine-pr-evidence.test.mjs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add skills/infra-review/scripts/mine-pr-evidence.mjs scripts/mine-pr-evidence.test.mjs
@@ -145,16 +147,16 @@ git commit -m "feat(infra-review): add rebuttal mining, commit grounding, and fo
 - Consumes: Task 1 `minePrEvidence` packet fields (`rebuttedThreads`, `groundingConfidence`, `noisyRulesForNarrowing`, `--forge-provider`).
 - Produces: Updated 10-column `assets/review-checklist.md` template (`parseChecklist` verified against the real asset file) and ASD-STE100 `rule-miner.md` + `SKILL.md` instructions for 4-way escape triage and `NARROW_TRIGGER`.
 
-- [ ] **Step 1: Add a contract test in `scripts/mine-pr-evidence.test.mjs` reading `skills/dev-loop/assets/review-checklist.md` and `rule-miner.md`**
+- [x] **Step 1: Add a contract test in `scripts/mine-pr-evidence.test.mjs` reading `skills/dev-loop/assets/review-checklist.md` and `rule-miner.md`**
 
 Assert that `skills/dev-loop/assets/review-checklist.md` contains the `Rebutted false positives` column and parses cleanly with `0` active rules via `parseChecklist`, and that `skills/infra-review/references/rule-miner.md` documents `domain-not-routed`, `context-slice-missing`, `flow-doc-stale`, `checklist-gap`, `NARROW_TRIGGER`, and the `.dev-loop/checklists/` owner-curated boundary.
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `node --test scripts/mine-pr-evidence.test.mjs`
 Expected: FAIL on missing `Rebutted false positives` header in `assets/review-checklist.md` and missing `NARROW_TRIGGER` / escape-triage sections in `rule-miner.md`.
 
-- [ ] **Step 3: Update `assets/review-checklist.md`, `references/rule-miner.md`, and `skills/infra-review/SKILL.md`**
+- [x] **Step 3: Update `assets/review-checklist.md`, `references/rule-miner.md`, and `skills/infra-review/SKILL.md`**
 
 - Update `skills/dev-loop/assets/review-checklist.md` header and illustrative HTML comment to the 10-column layout (`| Rule ID | Domain | Trigger paths or tokens | Check (observable defect to verify) | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |`).
 - Update `skills/infra-review/references/rule-miner.md` (keeping ASD-STE100 short sentences):
@@ -164,12 +166,12 @@ Expected: FAIL on missing `Rebutted false positives` header in `assets/review-ch
   - Add **`NARROW_TRIGGER`** in Step 2 / Step 4 (`Validator` tightens `Trigger paths or tokens` and adds an exclusion clause to `Check` for `noisyRulesForNarrowing`, and never retires rules where `Safety? = yes` or `precision >= 0.30`).
 - Add a concise pointer in `skills/infra-review/SKILL.md` (`references/rule-miner.md` backtick stays skill-local so `scripts/check.mjs` passes).
 
-- [ ] **Step 4: Run `mine-pr-evidence.test.mjs` and `scripts/check.mjs` to verify they pass**
+- [x] **Step 4: Run `mine-pr-evidence.test.mjs` and `scripts/check.mjs` to verify they pass**
 
 Run: `node --test scripts/mine-pr-evidence.test.mjs && node scripts/check.mjs`
 Expected: PASS and `check: no faults`.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add skills/dev-loop/assets/review-checklist.md skills/infra-review/references/rule-miner.md skills/infra-review/SKILL.md scripts/mine-pr-evidence.test.mjs
@@ -189,15 +191,15 @@ git commit -m "docs(infra-review): add 10-column checklist, escape triage, and N
 - Consumes: Task 1 and Task 2 deliverables.
 - Produces: Synchronized release manifests, updated application check scenario for `NARROW_TRIGGER` + escape triage, temporary-home Copilot install verification, and `writing-skills` application check evidence.
 
-- [ ] **Step 1: Bump all 6 version manifests and update `CHANGELOG.md` + `docs/reference/application-checks.md`**
+- [x] **Step 1: Bump all 6 version manifests and update `CHANGELOG.md` + `docs/reference/application-checks.md`**
 
 Bump the 6 version manifests to the next patch version (`0.5.33` or `base + 1` after merge), add the `CHANGELOG.md` entry with exact verification commands, and add the `M2` two-sided review learning application check scenario to `docs/reference/application-checks.md`.
 
-- [ ] **Step 2: Run `scripts/check.mjs`, `npm test`, temporary-home Copilot smoke test, and `writing-skills` pressure check**
+- [x] **Step 2: Run `scripts/check.mjs`, `npm test`, temporary-home Copilot smoke test, and `writing-skills` pressure check**
 
 Run `node scripts/check.mjs && npm test`, install the branch into a temporary Copilot home (`HOME=$(mktemp -d)` + check `copilot instruction list` and `copilot skill list`, removing the temp home afterward), and dispatch one fresh consuming subagent (`writing-skills`) against `skills/infra-review/references/rule-miner.md` with a synthetic packet containing (a) a noisy `Safety? = yes` rule (`0` catches, `3` rebuttals), (b) a `HIGH`-grounded `flow-doc-stale` escape, and (c) a `LOW`-grounded post-review edit, verifying it outputs `NARROW_TRIGGER`, `flow-doc-stale` triage, and `0` rule proposals for the `LOW` edit.
 
-- [ ] **Step 3: Commit Task 3**
+- [x] **Step 3: Commit Task 3**
 
 ```bash
 git add plugin.json .github/plugin/marketplace.json .claude-plugin/plugin.json .claude-plugin/marketplace.json gemini-extension.json package.json CHANGELOG.md docs/reference/application-checks.md
