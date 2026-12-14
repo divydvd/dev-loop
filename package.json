@@ -12,5 +12,9 @@
     "dev-loop": "./scripts/dev-loop-cli.mjs",
     "dev-loop-init": "./scripts/init-project.mjs",
     "dev-loop-metrics": "./scripts/collect-metrics.mjs"
+  },
+  "scripts": {
+    "canaries": "node scripts/run-canaries.mjs",
+    "check": "node scripts/check.mjs"
   }
 }
