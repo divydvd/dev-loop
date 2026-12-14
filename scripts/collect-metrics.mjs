@@ -108,15 +108,9 @@ function blameCountsAtRef(checkoutDir, ref, filePath, cache) {
 }
 
 export function computeCodeSurvival(prs, { checkoutDir, targetRef = "HEAD" } = {}) {
-  if (!checkoutDir || !existsSync(checkoutDir)) {
-    return { status: "unavailable", coverage: "unavailable", unknownBecause: ["checkout_unavailable"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
-  }
-  if (isShallowCheckout(checkoutDir)) {
-    return { status: "shallow_clone", coverage: "unavailable", unknownBecause: ["shallow_clone"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
-  }
-  if (!runGit(checkoutDir, ["rev-parse", "--verify", `${targetRef}^{commit}`]).ok) {
-    return { status: "unavailable", coverage: "unavailable", unknownBecause: ["target_ref_unavailable"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
-  }
+  if (!checkoutDir || !existsSync(checkoutDir)) return { status: "unavailable", coverage: "unavailable", unknownBecause: ["checkout_unavailable"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
+  if (isShallowCheckout(checkoutDir)) return { status: "shallow_clone", coverage: "unavailable", unknownBecause: ["shallow_clone"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
+  if (!runGit(checkoutDir, ["rev-parse", "--verify", `${targetRef}^{commit}`]).ok) return { status: "unavailable", coverage: "unavailable", unknownBecause: ["target_ref_unavailable"], addedLines: 0, survivingLines: 0, rate: null, perPr: [] };
   const blameCache = new Map(), perPr = [];
   let totalAdded = 0, totalSurviving = 0;
   for (const pr of prs || []) {
@@ -643,77 +637,30 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
   const verificationStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : ledgerData ? "ok" : allVerifiable ? "exempt_only" : "unavailable";
   const yieldStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : !allVerifiable ? "ledger_unavailable" : fixupStatus !== "ok" ? fixupStatus : sessionAnalysis.status !== "ok" ? "sessions_unavailable" : eligibleYieldCount === 0 ? (sessionAnalysis.mappedCount === 0 ? "unmatched_non_copilot_or_missing_session" : "no_attributed_sessions") : "ok";
 
-  const durabilityUnknown = truncated
-    ? ["prs_truncated"]
-    : uniqueSorted([
-        ...(codeSurvival.unknownBecause || []),
-        ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []),
-        ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : []),
-      ]);
+  const durabilityUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
+    ...(codeSurvival.unknownBecause || []),
+    ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []),
+    ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : []),
+  ]);
   const durabilityCoverage = truncated ? "unavailable" : durabilityUnknown.length === 0 ? "complete" : "partial";
-
-  const verificationUnknown = truncated
-    ? ["prs_truncated"]
-    : verificationStatus === "unavailable"
-      ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])])
-      : uniqueSorted([
-          ...(windowFilesTruncated ? ["files_truncated"] : []),
-          ...(headMissingLocally ? ["commits_missing"] : []),
-          ...(!allVerifiable ? ["ledger_unavailable"] : []),
-        ]);
+  const verificationUnknown = truncated ? ["prs_truncated"] : verificationStatus === "unavailable"
+    ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])])
+    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(!allVerifiable ? ["ledger_unavailable"] : [])]);
   const verificationCoverage = truncated || verificationStatus === "unavailable" ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
-
-  const autonomyUnknown = truncated
-    ? ["prs_truncated"]
-    : uniqueSorted([
-        ...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
-        ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
-        ...(sessionAnalysis.status === "ok" && sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : []),
-        ...(commitInfoCount < windowPrs.length ? ["commits_missing"] : []),
-      ]);
-  const autonomyCoverage = truncated || (windowPrs.length > 0 && sessionAnalysis.status !== "ok" && commitInfoCount === 0)
-    ? "unavailable"
-    : autonomyUnknown.length === 0 ? "complete" : "partial";
-
-  const yieldReasonMap = {
-    prs_truncated: ["prs_truncated"],
-    ledger_unavailable: ["ledger_unavailable"],
-    shallow_clone: ["shallow_clone"],
-    blame_unavailable: ["checkout_unavailable"],
-    commit_missing: ["commits_missing"],
-    sessions_unavailable: ["sessions_unavailable"],
-    unmatched_non_copilot_or_missing_session: ["sessions_unmatched"],
-    no_attributed_sessions: ["sessions_shared"],
-  };
-  const yieldUnknown = truncated
-    ? ["prs_truncated"]
-    : windowPrs.length === 0
-      ? []
-      : yieldStatus !== "ok"
-        ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...(windowFilesTruncated ? ["files_truncated"] : [])])
-        : uniqueSorted([
-            ...(windowFilesTruncated ? ["files_truncated"] : []),
-            ...(eligibleYieldCount < windowPrs.length
-              ? [
-                  ...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
-                  ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : []),
-                ]
-              : []),
-          ]);
+  const autonomyUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
+    ...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
+    ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
+    ...(sessionAnalysis.status === "ok" && sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : []),
+    ...(commitInfoCount < windowPrs.length ? ["commits_missing"] : []),
+  ]);
+  const autonomyCoverage = truncated || (windowPrs.length > 0 && sessionAnalysis.status !== "ok" && commitInfoCount === 0) ? "unavailable" : autonomyUnknown.length === 0 ? "complete" : "partial";
+  const yieldReasonMap = { prs_truncated: ["prs_truncated"], ledger_unavailable: ["ledger_unavailable"], shallow_clone: ["shallow_clone"], blame_unavailable: ["checkout_unavailable"], commit_missing: ["commits_missing"], sessions_unavailable: ["sessions_unavailable"], unmatched_non_copilot_or_missing_session: ["sessions_unmatched"], no_attributed_sessions: ["sessions_shared"] };
+  const yieldUnknown = truncated ? ["prs_truncated"] : windowPrs.length === 0 ? [] : yieldStatus !== "ok"
+    ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...(windowFilesTruncated ? ["files_truncated"] : [])])
+    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(eligibleYieldCount < windowPrs.length ? [...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : [])] : [])]);
   const yieldCoverage = truncated || (windowPrs.length > 0 && yieldStatus !== "ok") ? "unavailable" : yieldUnknown.length === 0 ? "complete" : "partial";
-
-  const summaryUnknown = truncated
-    ? ["prs_truncated"]
-    : uniqueSorted([
-        ...durabilityUnknown,
-        ...verificationUnknown,
-        ...autonomyUnknown,
-        ...yieldUnknown,
-        ...Object.values(routeBuckets).flatMap((b) => b.unknownBecause || []),
-      ]);
-  const summaryCoverage = truncated || [durabilityCoverage, verificationCoverage, autonomyCoverage, yieldCoverage].every((c) => c === "unavailable")
-    ? "unavailable"
-    : summaryUnknown.length === 0 ? "complete" : "partial";
+  const summaryUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...durabilityUnknown, ...verificationUnknown, ...autonomyUnknown, ...yieldUnknown, ...Object.values(routeBuckets).flatMap((b) => b.unknownBecause || [])]);
+  const summaryCoverage = truncated || [durabilityCoverage, verificationCoverage, autonomyCoverage, yieldCoverage].every((c) => c === "unavailable") ? "unavailable" : summaryUnknown.length === 0 ? "complete" : "partial";
 
   return {
     repo, prsTruncated: truncated, window: { from, to, maturityDays }, mergedPrCount: windowPrs.length, medianProdLines: truncated ? null : exactMedian(windowPrs.map((p) => productionLinesChanged(p))),
@@ -791,38 +738,17 @@ export function invokeForgeProvider(providerPath, { repo = "", fromIso = null, t
   if (!raw || raw.startsWith("-")) throw new Error(`Invalid --forge-provider "${providerPath}". Expected an existing executable or script path.`);
   const resolved = resolve(cwd, raw);
   if (!existsSync(resolved)) throw new Error(`Forge provider not found at "${resolved}".`);
-  const args = [
-    "--op",
-    "merged-prs",
-    "--repo",
-    String(repo || ""),
-    ...(fromIso ? ["--from", fromIso] : []),
-    ...(toIso ? ["--to", toIso] : []),
-    ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : []),
-  ];
+  const args = ["--op", "merged-prs", "--repo", String(repo || ""), ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
   const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(resolved);
-  const cmd = isNodeScript ? process.execPath : resolved;
-  const cmdArgs = isNodeScript ? [resolved, ...args] : args;
   let stdout = "";
   try {
-    stdout = execFileSync(cmd, cmdArgs, {
-      cwd,
-      env: sanitizedGitEnv(),
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 30_000,
-      maxBuffer: 32 * 1024 * 1024,
-    });
+    stdout = execFileSync(isNodeScript ? process.execPath : resolved, isNodeScript ? [resolved, ...args] : args, { cwd, env: sanitizedGitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024 });
   } catch (err) {
     const stderrText = err?.stderr ? String(err.stderr).trim() : "";
     throw new Error(`Forge provider "${resolved}" failed${stderrText ? `: ${stderrText}` : err instanceof Error ? `: ${err.message}` : "."}`);
   }
   let parsed;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    throw new Error(`Forge provider "${resolved}" returned invalid JSON.`);
-  }
+  try { parsed = JSON.parse(stdout); } catch { throw new Error(`Forge provider "${resolved}" returned invalid JSON.`); }
   const list = Array.isArray(parsed) ? parsed : parsed?.prs;
   if (!Array.isArray(list)) throw new Error(`Forge provider "${resolved}" output must be a JSON array or an object with a "prs" array.`);
   const out = [...list];
