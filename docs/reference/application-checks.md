@@ -615,10 +615,10 @@ After a plugin update, start a new session or explicitly reload the instructions
 Updating repository instructions alone does not update an installed plugin or replace a monitor's retained context.
 
 ## Metrics coverage and safety canaries
-`scripts/collect-metrics.mjs` checks `git rev-parse --is-shallow-repository` before it computes `codeSurvival14d`.
-On a shallow clone, it returns `status: "shallow_clone"` and `rate: null` instead of treating failed `git diff` runs as zero-line PRs.
+`scripts/collect-metrics.mjs` checks `git rev-parse --is-shallow-repository` before it computes `durability.codeSurvival`, `detectFixups`, or `verifyPrEvidence` ancestry.
+On a shallow clone, it returns `status: "shallow_clone"` and `rate: null` instead of misreporting truncated git history.
 Each metric section also reports `coverage` (`complete`, `partial`, or `unavailable`) and `unknownBecause`, and top-level JSON includes `coverageSummary`.
-Work forks that do not use `gh` can pass `--forge-provider <script>` (or `DEV_LOOP_FORGE_PROVIDER`) to emit `{ prs, workflows }` JSON on stdout; the script path must be an existing regular file with a 30-second timeout.
+Work forks that do not use `gh` can pass `--forge-provider <script>` to emit `[...]` or `{ prs, truncated }` JSON on stdout; the resolved path must be an existing regular file with a 30-second timeout and secret-redacted error diagnostics.
 
 `scripts/run-canaries.mjs` (`npm run canaries`) runs four planted-fault safety canaries in `os.tmpdir()` in under 3 seconds:
 1. `canary-shallow-clone-metrics`: confirms `computeCodeSurvival` returns `status: "shallow_clone"` and `rate: null` on a `--depth 1` clone.

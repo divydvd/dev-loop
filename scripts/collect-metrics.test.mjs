@@ -1299,6 +1299,41 @@ test("M1-T1: shallow clone refuses blame-backed survival and churn while preserv
     assert.equal(rep.durability.coverage, "partial");
     assert.ok(rep.durability.unknownBecause.includes("shallow_clone"));
     assert.ok(rep.routeBuckets.small.unknownBecause.includes("shallow_clone_plan_unreadable"));
+
+    // SJ-1: PR validated at parent commit sha11 with docs-only tip shaHead on shallow clone must NOT produce a false 0% complete verification
+    const ledgerDir = join(shallowParent, "ledger");
+    mkdirSync(ledgerDir, { recursive: true });
+    writeFileSync(
+      join(ledgerDir, "ledger.json"),
+      JSON.stringify({ units: { "org/app#12": { repo: "org/app", pr: 12, evidence: [{ kind: "validated", sha: sha11, text: "npm test pass" }] } } }),
+    );
+    const prAtShallowTip = {
+      number: 12,
+      title: "feat: tip with ancestor validation",
+      body: "",
+      mergedAt: "2026-11-11T10:00:00Z",
+      headRefOid: shaHead,
+      mergeCommit: { oid: shaHead },
+      files: [{ path: "src/feature.js", additions: 2, deletions: 0 }, { path: "README.md", additions: 1, deletions: 0 }],
+    };
+    const shallowEv = verifyPrEvidence(prAtShallowTip, { repo: "org/app", ledgerData: JSON.parse(execFileSync(process.execPath, ["-e", `import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(${JSON.stringify(join(ledgerDir, "ledger.json"))}, "utf8"));`], { encoding: "utf8" })), checkoutDir: shallowDir });
+    assert.equal(shallowEv.verified, null);
+    assert.equal(shallowEv.status, "shallow_clone");
+
+    const shallowVerifyRep = collectMetrics({
+      repo: "org/app",
+      prs: [prAtShallowTip],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: shallowDir,
+      ledgerDir,
+      targetRef: shaHead,
+    });
+    assert.equal(shallowVerifyRep.verification.status, "shallow_clone");
+    assert.equal(shallowVerifyRep.verification.rate, null);
+    assert.equal(shallowVerifyRep.verification.coverage, "unavailable");
+    assert.deepEqual(shallowVerifyRep.verification.unknownBecause, ["shallow_clone"]);
+    assert.equal(shallowVerifyRep.durableFirstPassYield.status, "shallow_clone");
   } finally {
     rmSync(originDir, { recursive: true, force: true });
     rmSync(shallowParent, { recursive: true, force: true });
@@ -1550,6 +1585,64 @@ test("M1-T3 & M1-T4: --forge-provider executes external provider script safely v
       1,
     );
     assert.match(brokenErrs.join("\n"), /dev-loop metrics error:/);
+
+    // SJ-2: Redact secrets on stderr when --forge-provider fails
+    const dynPat = `ghp_${"X9y8Z7w6V5u4".repeat(3)}`;
+    const dynBearer = `Bearer ${"eyJhbGciOiJIUzI1NiJ9.secretpayload"}`;
+    const dynUrl = `https://svc:${"s3cr3tPass"}@ghe.internal/api`;
+    const secretScript = join(dir, "leaking-provider.mjs");
+    writeFileSync(
+      secretScript,
+      `process.stderr.write(${JSON.stringify(`auth failed: ${dynPat} | ${dynBearer} | ${dynUrl}`)}); process.exit(2);\n`,
+    );
+    const leakErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", secretScript], {
+        stdout: () => {},
+        stderr: (l) => leakErrs.push(l),
+      }),
+      1,
+    );
+    const leakText = leakErrs.join("\n");
+    assert.ok(!leakText.includes(dynPat), "PAT must be redacted from stderr");
+    assert.ok(!leakText.includes("eyJhbGciOiJIUzI1NiJ9"), "Bearer token must be redacted from stderr");
+    assert.ok(!leakText.includes("s3cr3tPass"), "URL credentials must be redacted from stderr");
+    assert.match(leakText, /\[REDACTED\]/);
+
+    // SJ-3: Reject directories (including .js-named directory) and resolve symlink target extension
+    const fakeJsDir = join(dir, "not-a-file.js");
+    mkdirSync(fakeJsDir, { recursive: true });
+    const dirErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", fakeJsDir], {
+        stdout: () => {},
+        stderr: (l) => dirErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(dirErrs.join("\n"), /regular file/i);
+
+    const symlinkBin = join(dir, "ado-provider-link");
+    symlinkSync(providerScript, symlinkBin);
+    const symOut = invokeForgeProvider(symlinkBin, { repo: "acme/app", cwd: dir });
+    assert.equal(symOut.length, 1);
+
+    // SJ-5: Reject invalid --from and --from > --to
+    for (const badArgs of [
+      ["--repo", "acme/app", "--from", ""],
+      ["--repo", "acme/app", "--from", "not-a-date"],
+      ["--repo", "acme/app", "--from", "2026-12-10T00:00:00Z", "--to", "2026-12-01T00:00:00Z"],
+    ]) {
+      const fromErrs = [];
+      assert.equal(runMetricsCli(badArgs, { stdout: () => {}, stderr: (l) => fromErrs.push(l) }), 1);
+      assert.match(fromErrs.join("\n"), /dev-loop metrics error:/);
+    }
+
+    // SJ-7: Accept prsTruncated: true from --forge-provider and --prs-file
+    const prsTruncScript = join(dir, "prs-trunc-provider.mjs");
+    writeFileSync(prsTruncScript, 'process.stdout.write(JSON.stringify({ prsTruncated: true, prs: [] }));\n');
+    const prsTruncOut = invokeForgeProvider(prsTruncScript, { repo: "acme/app", cwd: dir });
+    assert.equal(prsTruncOut.truncated, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Read-only objective metrics collector for dev-loop weekly infra-review.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -222,7 +222,8 @@ export function verifyPrEvidence(pr, { repo = "", ledgerData = null, checkoutDir
   const direct = validatedShas.find((s) => sameSha(s, head));
   if (direct) return { verified: true, status: "verified_head", testedSha: direct };
   if (checkoutDir && existsSync(checkoutDir)) {
-    if (!runGit(checkoutDir, ["cat-file", "-e", `${head}^{commit}`]).ok) return { verified: false, status: "unverified_head_missing_locally", testedSha: null };
+    const shallow = isShallowCheckout(checkoutDir);
+    if (!runGit(checkoutDir, ["cat-file", "-e", `${head}^{commit}`]).ok) return shallow ? { verified: null, status: "shallow_clone", testedSha: null } : { verified: false, status: "unverified_head_missing_locally", testedSha: null };
     const ancestors = runGit(checkoutDir, ["rev-list", "--first-parent", "--max-count=30", head]);
     for (const anc of ancestors.ok ? ancestors.stdout.split(/\s+/).filter(Boolean).slice(1) : []) {
       if (!validatedShas.some((s) => sameSha(s, anc))) continue;
@@ -232,6 +233,7 @@ export function verifyPrEvidence(pr, { repo = "", ledgerData = null, checkoutDir
         ? { verified: true, status: "verified_ancestry_docs_only", testedSha: anc }
         : { verified: false, status: "unverified_prod_after_test", testedSha: anc };
     }
+    if (shallow && validatedShas.length > 0) return { verified: null, status: "shallow_clone", testedSha: null };
   }
   return { verified: false, status: "unverified", testedSha: null };
 }
@@ -631,22 +633,19 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
       })),
     }];
   }));
-  const allVerifiable = verifiableCount === windowPrs.length;
+  const allItems = Object.values(buckets).flat(), allVerifiable = verifiableCount === windowPrs.length;
   const windowFilesTruncated = windowPrs.some((p) => Boolean(p?.filesTruncated));
-  const headMissingLocally = Object.values(buckets).flat().some((i) => i.evidence?.status === "unverified_head_missing_locally");
-  const verificationStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : ledgerData ? "ok" : allVerifiable ? "exempt_only" : "unavailable";
-  const yieldStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : !allVerifiable ? "ledger_unavailable" : fixupStatus !== "ok" ? fixupStatus : sessionAnalysis.status !== "ok" ? "sessions_unavailable" : eligibleYieldCount === 0 ? (sessionAnalysis.mappedCount === 0 ? "unmatched_non_copilot_or_missing_session" : "no_attributed_sessions") : "ok";
+  const headMissingLocally = allItems.some((i) => i.evidence?.status === "unverified_head_missing_locally");
+  const verifyShallow = allItems.some((i) => i.evidence?.status === "shallow_clone");
+  const verificationStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : ledgerData ? "ok" : allVerifiable ? "exempt_only" : "unavailable";
+  const yieldStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : !allVerifiable ? "ledger_unavailable" : fixupStatus !== "ok" ? fixupStatus : sessionAnalysis.status !== "ok" ? "sessions_unavailable" : eligibleYieldCount === 0 ? (sessionAnalysis.mappedCount === 0 ? "unmatched_non_copilot_or_missing_session" : "no_attributed_sessions") : "ok";
 
-  const durabilityUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
-    ...(codeSurvival.unknownBecause || []),
-    ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []),
-    ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : []),
-  ]);
+  const durabilityUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...(codeSurvival.unknownBecause || []), ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []), ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : [])]);
   const durabilityCoverage = truncated ? "unavailable" : durabilityUnknown.length === 0 ? "complete" : "partial";
   const verificationUnknown = truncated ? ["prs_truncated"] : verificationStatus === "unavailable"
     ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])])
-    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(!allVerifiable ? ["ledger_unavailable"] : [])]);
-  const verificationCoverage = truncated || verificationStatus === "unavailable" ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
+    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(verifyShallow ? ["shallow_clone"] : []), ...(!ledgerData && !allVerifiable ? ["ledger_unavailable"] : [])]);
+  const verificationCoverage = truncated || verificationStatus === "unavailable" || (verifyShallow && verifiableCount === 0) ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
   const autonomyUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
     ...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
     ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
@@ -733,26 +732,31 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
   return out;
 }
 
+const SECRET_DIAG_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{16,})\b|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|:\/\/[^/\s:@]+:[^/\s@]+@/gi;
+const redactDiag = (s) => String(s || "").replace(SECRET_DIAG_RE, (m) => (m.startsWith("://") ? "://[REDACTED]@" : /^(?:Bearer|Basic)\s/i.test(m) ? `${m.split(/\s+/)[0]} [REDACTED]` : "[REDACTED]")).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ").trim().slice(0, 400);
+
 export function invokeForgeProvider(providerPath, { repo = "", fromIso = null, toIso = null, cutoffMs = -Infinity, cwd = process.cwd() } = {}) {
   const raw = String(providerPath || "").trim();
-  if (!raw || raw.startsWith("-")) throw new Error(`Invalid --forge-provider "${providerPath}". Expected an existing executable or script path.`);
+  if (!raw || raw.startsWith("-")) throw new Error(`Invalid --forge-provider "${providerPath}". Expected an existing regular file path.`);
   const resolved = resolve(cwd, raw);
   if (!existsSync(resolved)) throw new Error(`Forge provider not found at "${resolved}".`);
+  const realTarget = realpathSync(resolved);
+  if (!statSync(realTarget).isFile()) throw new Error(`Forge provider "${resolved}" must be an existing regular file.`);
   const args = ["--op", "merged-prs", "--repo", String(repo || ""), ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
-  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(resolved);
+  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(realTarget);
   let stdout = "";
   try {
-    stdout = execFileSync(isNodeScript ? process.execPath : resolved, isNodeScript ? [resolved, ...args] : args, { cwd, env: sanitizedGitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024 });
+    stdout = execFileSync(isNodeScript ? process.execPath : realTarget, isNodeScript ? [realTarget, ...args] : args, { cwd, env: sanitizedGitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024 });
   } catch (err) {
-    const stderrText = err?.stderr ? String(err.stderr).trim() : "";
-    throw new Error(`Forge provider "${resolved}" failed${stderrText ? `: ${stderrText}` : err instanceof Error ? `: ${err.message}` : "."}`);
+    const detail = redactDiag(err?.stderr ? String(err.stderr) : err instanceof Error ? err.message : "");
+    throw new Error(`Forge provider "${resolved}" failed${detail ? `: ${detail}` : "."}`);
   }
   let parsed;
   try { parsed = JSON.parse(stdout); } catch { throw new Error(`Forge provider "${resolved}" returned invalid JSON.`); }
   const list = Array.isArray(parsed) ? parsed : parsed?.prs;
   if (!Array.isArray(list)) throw new Error(`Forge provider "${resolved}" output must be a JSON array or an object with a "prs" array.`);
   const out = [...list];
-  Object.defineProperty(out, "truncated", { value: Boolean(!Array.isArray(parsed) && parsed?.truncated), enumerable: false });
+  Object.defineProperty(out, "truncated", { value: Boolean(!Array.isArray(parsed) && (parsed?.truncated || parsed?.prsTruncated)), enumerable: false });
   return out;
 }
 
@@ -772,11 +776,9 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
     if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
     const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
     if (!Number.isFinite(maturityDays) || maturityDays < 0) throw new Error(`Invalid --maturity-days "${v["maturity-days"]}". Expected a number >= 0.`);
-    let fromIso = v.from || null;
-    let toIso = v.to || null;
-    if (v.to !== undefined && (v.to === "" || !Number.isFinite(Date.parse(v.to)))) {
-      throw new Error(`Invalid --to "${v.to}". Expected an ISO-8601 timestamp.`);
-    }
+    if (v.from !== undefined && (v.from === "" || !Number.isFinite(Date.parse(v.from)))) throw new Error(`Invalid --from "${v.from}". Expected an ISO-8601 timestamp.`);
+    if (v.to !== undefined && (v.to === "" || !Number.isFinite(Date.parse(v.to)))) throw new Error(`Invalid --to "${v.to}". Expected an ISO-8601 timestamp.`);
+    let fromIso = v.from || null, toIso = v.to || null;
     if (v.days !== undefined) {
       if (v.from !== undefined) throw new Error("Cannot combine --days with --from; pass one window start.");
       const days = v.days === "" ? Number.NaN : Number(v.days);
@@ -786,6 +788,7 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       fromIso = new Date(anchorMs - days * DAY_MS).toISOString();
       if (v.to === undefined) toIso = new Date(anchorMs).toISOString();
     }
+    if (fromIso && toIso && Date.parse(fromIso) > Date.parse(toIso)) throw new Error("--from must be <= --to.");
     const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
     let prs = [];
     if (v["prs-file"]) {
@@ -793,7 +796,7 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       if (Array.isArray(parsedPrs)) prs = parsedPrs;
       else if (Array.isArray(parsedPrs?.prs)) {
         prs = [...parsedPrs.prs];
-        Object.defineProperty(prs, "truncated", { value: Boolean(parsedPrs.truncated), enumerable: false });
+        Object.defineProperty(prs, "truncated", { value: Boolean(parsedPrs.truncated || parsedPrs.prsTruncated), enumerable: false });
       } else throw new Error(`Invalid --prs-file "${v["prs-file"]}". Expected a JSON array or { prs: [...] }.`);
     } else if (v["forge-provider"]) {
       prs = invokeForgeProvider(v["forge-provider"], { repo: v.repo, fromIso, toIso, cutoffMs, cwd });

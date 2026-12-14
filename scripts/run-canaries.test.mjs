@@ -20,66 +20,74 @@ function cleanChildEnv() {
   return env;
 }
 
-function listCanaryTempDirs() {
-  return readdirSync(tmpdir()).filter((entry) => entry.startsWith("dev-loop-canary-"));
-}
+test("M1-T5: runCanaries passes all 4 planted-fault safety canaries in <3s, cleans up isolated tmpRoot, and fails closed when a guard regresses", () => {
+  const isolatedTmpRoot = mkdtempSync(join(tmpdir(), "dev-loop-canary-testroot-"));
+  const concurrentSibling = mkdtempSync(join(tmpdir(), "dev-loop-canary-concurrent-"));
+  try {
+    const result = runCanaries({ rootDir: REPO_ROOT, tmpRoot: isolatedTmpRoot });
+    assert.equal(result.ok, true, `expected all canaries ok, got: ${JSON.stringify(result)}`);
+    assert.ok(result.durationMs < 3000, `expected durationMs < 3000, got ${result.durationMs}`);
+    assert.deepEqual(
+      result.canaries.map((c) => c.id),
+      [
+        "canary-shallow-clone-metrics",
+        "canary-untrusted-secret-redaction",
+        "canary-symlink-and-outdir-containment",
+        "canary-startup-budget-ceiling",
+      ],
+    );
+    for (const canary of result.canaries) {
+      assert.equal(canary.ok, true, `canary ${canary.id} failed: ${canary.detail}`);
+    }
 
-test("M1-T5: runCanaries passes all 4 planted-fault safety canaries in <3s, cleans up tmpdir, and fails closed when a guard regresses", () => {
-  const beforeDirs = new Set(listCanaryTempDirs());
+    // CLI --json returns 0 and valid JSON
+    const outLines = [];
+    const errLines = [];
+    const exitOk = runCanariesCli(["--json"], {
+      stdout: (l) => outLines.push(l),
+      stderr: (l) => errLines.push(l),
+      tmpRoot: isolatedTmpRoot,
+    });
+    assert.equal(exitOk, 0);
+    assert.equal(errLines.length, 0);
+    const parsedCli = JSON.parse(outLines.join("\n"));
+    assert.equal(parsedCli.ok, true);
+    assert.equal(parsedCli.canaries.length, 4);
 
-  const result = runCanaries({ rootDir: REPO_ROOT });
-  assert.equal(result.ok, true, `expected all canaries ok, got: ${JSON.stringify(result)}`);
-  assert.ok(result.durationMs < 3000, `expected durationMs < 3000, got ${result.durationMs}`);
-  assert.deepEqual(
-    result.canaries.map((c) => c.id),
-    [
-      "canary-shallow-clone-metrics",
-      "canary-untrusted-secret-redaction",
-      "canary-symlink-and-outdir-containment",
-      "canary-startup-budget-ceiling",
-    ],
-  );
-  for (const canary of result.canaries) {
-    assert.equal(canary.ok, true, `canary ${canary.id} failed: ${canary.detail}`);
+    let seenInsideTmpRoot = 0;
+    const regressed = runCanaries({
+      rootDir: REPO_ROOT,
+      tmpRoot: isolatedTmpRoot,
+      guards: {
+        computeCodeSurvival: () => {
+          seenInsideTmpRoot = readdirSync(isolatedTmpRoot).length;
+          return { status: "ok", rate: 1.0, coverage: "complete", unknownBecause: [] };
+        },
+      },
+    });
+    assert.equal(seenInsideTmpRoot, 1, "runCanaries must allocate its scratch directory inside tmpRoot");
+    assert.equal(regressed.ok, false);
+    assert.equal(regressed.canaries.find((c) => c.id === "canary-shallow-clone-metrics")?.ok, false);
+
+    const failErrs = [];
+    const exitFail = runCanariesCli([], {
+      stdout: () => {},
+      stderr: (l) => failErrs.push(l),
+      tmpRoot: isolatedTmpRoot,
+      guards: {
+        computeCodeSurvival: () => ({ status: "ok", rate: 1.0 }),
+      },
+    });
+    assert.equal(exitFail, 1);
+    assert.match(failErrs.join("\n"), /canary-shallow-clone-metrics/);
+
+    // Isolated tmpRoot has zero leftover directories even while concurrentSibling exists in os.tmpdir()
+    const leaked = readdirSync(isolatedTmpRoot);
+    assert.deepEqual(leaked, [], `leaked temp dirs in isolatedTmpRoot: ${leaked.join(", ")}`);
+  } finally {
+    rmSync(concurrentSibling, { recursive: true, force: true });
+    rmSync(isolatedTmpRoot, { recursive: true, force: true });
   }
-
-  // CLI --json returns 0 and valid JSON
-  const outLines = [];
-  const errLines = [];
-  const exitOk = runCanariesCli(["--json"], {
-    stdout: (l) => outLines.push(l),
-    stderr: (l) => errLines.push(l),
-  });
-  assert.equal(exitOk, 0);
-  assert.equal(errLines.length, 0);
-  const parsedCli = JSON.parse(outLines.join("\n"));
-  assert.equal(parsedCli.ok, true);
-  assert.equal(parsedCli.canaries.length, 4);
-
-  // When a guard regresses (e.g., computeCodeSurvival returns 100% survival on shallow clone), canary catches it and exits 1
-  const regressed = runCanaries({
-    rootDir: REPO_ROOT,
-    guards: {
-      computeCodeSurvival: () => ({ status: "ok", rate: 1.0, coverage: "complete", unknownBecause: [] }),
-    },
-  });
-  assert.equal(regressed.ok, false);
-  assert.equal(regressed.canaries.find((c) => c.id === "canary-shallow-clone-metrics")?.ok, false);
-
-  const failErrs = [];
-  const exitFail = runCanariesCli([], {
-    stdout: () => {},
-    stderr: (l) => failErrs.push(l),
-    guards: {
-      computeCodeSurvival: () => ({ status: "ok", rate: 1.0 }),
-    },
-  });
-  assert.equal(exitFail, 1);
-  assert.match(failErrs.join("\n"), /canary-shallow-clone-metrics/);
-
-  // Zero leaked dev-loop-canary-* temp directories after passing and failing runs
-  const leaked = listCanaryTempDirs().filter((d) => !beforeDirs.has(d));
-  assert.deepEqual(leaked, [], `leaked temp dirs: ${leaked.join(", ")}`);
 });
 
 test("M1-T6: checkRepo runs safety canaries when requested and CLI check.mjs succeeds while over-budget fixtures fail without recursing", () => {
