@@ -1906,5 +1906,35 @@ test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments s
   }
 });
 
+test("M2-T6: review-checklist.md template uses 10 columns and rule-miner.md + SKILL.md define escape triage, NARROW_TRIGGER, and .dev-loop/checklists boundary", () => {
+  const checklistAsset = readFileSync(join(REPO_ROOT, "skills/dev-loop/assets/review-checklist.md"), "utf8");
+  assert.match(checklistAsset, /\|\s*Rebutted false positives\s*\|\s*Source PRs\s*\|/);
+  const parsedAsset = parseChecklist(checklistAsset);
+  assert.equal(parsedAsset.activeRuleCount, 0);
+  assert.equal(parsedAsset.remainingSlots, 25);
+
+  const ruleMiner = readFileSync(join(REPO_ROOT, "skills/infra-review/references/rule-miner.md"), "utf8");
+  for (const requiredTerm of [
+    "rebuttedThreads",
+    "deferredThreadCount",
+    "groundingConfidence",
+    "noisyRulesForNarrowing",
+    "--forge-provider",
+    ".dev-loop/checklists/",
+    "domain-not-routed",
+    "context-slice-missing",
+    "flow-doc-stale",
+    "checklist-gap",
+    "NARROW_TRIGGER",
+  ]) {
+    assert.ok(ruleMiner.includes(requiredTerm), `rule-miner.md missing required term: ${requiredTerm}`);
+  }
+
+  const infraSkill = readFileSync(join(REPO_ROOT, "skills/infra-review/SKILL.md"), "utf8");
+  assert.ok(infraSkill.includes("NARROW_TRIGGER"));
+  assert.ok(infraSkill.includes("groundingConfidence"));
+});
+
+
 
 
