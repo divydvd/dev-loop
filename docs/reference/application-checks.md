@@ -614,6 +614,21 @@ Use skill application scenarios as well: text checks do not prove agent behavior
 After a plugin update, start a new session or explicitly reload the instructions in an existing session.
 Updating repository instructions alone does not update an installed plugin or replace a monitor's retained context.
 
+## Metrics coverage and safety canaries
+`scripts/collect-metrics.mjs` checks `git rev-parse --is-shallow-repository` before it computes `codeSurvival14d`.
+On a shallow clone, it returns `status: "shallow_clone"` and `rate: null` instead of treating failed `git diff` runs as zero-line PRs.
+Each metric section also reports `coverage` (`complete`, `partial`, or `unavailable`) and `unknownBecause`, and top-level JSON includes `coverageSummary`.
+Work forks that do not use `gh` can pass `--forge-provider <script>` (or `DEV_LOOP_FORGE_PROVIDER`) to emit `{ prs, workflows }` JSON on stdout; the script path must be an existing regular file with a 30-second timeout.
+
+`scripts/run-canaries.mjs` (`npm run canaries`) runs four planted-fault safety canaries in `os.tmpdir()` in under 3 seconds:
+1. `canary-shallow-clone-metrics`: confirms `computeCodeSurvival` returns `status: "shallow_clone"` and `rate: null` on a `--depth 1` clone.
+2. `canary-untrusted-secret-redaction`: confirms `minePrEvidence` and `scanSlopEscapes` keep `untrusted: true`, strip prompt-injection directive tags, and redact planted token patterns.
+3. `canary-symlink-and-outdir-containment`: confirms `prepareReviewPanel` rejects a symlinked checklist outside `--repo-root` and an `--out-dir` inside `--repo-root`.
+4. `canary-startup-budget-ceiling`: confirms `checkRepo` reports faults when `core.mdc` exceeds 60 lines or `dev-loop-context.md` exceeds 15,000 bytes.
+
+`node scripts/check.mjs` runs `scripts/run-canaries.mjs` automatically when present, while `checkRepo(dir)` defaults `runSafetyCanaries` to `false` so synthetic fixture tests stay fast and non-recursive.
+Run `node --test scripts/collect-metrics.test.mjs scripts/run-canaries.test.mjs` after changes to metrics or safety guards.
+
 ## Known limits
 - Copilot loads a plugin rule only from a `.mdc` file in `com.github.copilot/rules/`, with `description` and `alwaysApply: true` in its frontmatter. It ignores `.md` files there. (Tested on Copilot CLI 1.0.94 and 1.0.97.)
 - A repo setting turns on an installed plugin, only in a trusted folder. In our test, it did not install a missing plugin. So each computer needs the install.
