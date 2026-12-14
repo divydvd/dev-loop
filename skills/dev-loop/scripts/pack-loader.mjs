@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+// Contained .dev-loop/pack.json loader, SHA-256 lockfile verifier, and deterministic validator runner.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+export const RESERVED_ROLE_IDS = new Set(["single-reviewer", "arch-correctness", "concurrency-state", "security-privacy", "ui-a11y", "skeptic-judge", "routing"]);
+const PACK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/, SLUG_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
+const ALLOWED_PACK_KEYS = new Set(["schemaVersion", "packId", "version", "description", "bindings", "forgeProvider", "specialistRoles", "validators"]);
+const SECRET_KEY_RE = /(?:^|[_-])(?:secret|password|passwd|api[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key|client[_-]?secret)$/i;
+const SECRET_CAMEL_RE = /(?:Secret|Password|Passwd|ApiKey|AuthToken|AccessToken|PrivateKey|ClientSecret)$/;
+const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$))/g;
+const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)["']?\??\s*(?::=|:|=)\s*)(["'`]?)([^\s"'`,;()]{8,})\2/gi;
+const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
+const TOKEN_FILE_RE = /(?:^|\/|[-_.])(?:tokens?|themes?|palettes?)(?:[-_.]|\.[A-Za-z0-9]+$|$)/i;
+const HASH_COMMENT_EXT_RE = /\.(?:py|pyi|sh|bash|zsh|rb|ya?ml|toml|conf|ini)$/i;
+const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g, PX_LITERAL_RE = /\b\d+px\b/g;
+const packError = (msg, exitCode = 2) => Object.assign(new Error(msg), { exitCode });
+const sha256Hex = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
+const sanitizedSubprocessEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), ...extra });
+const runGit = (cwd, args) => execFileSync("git", ["-c", "core.quotepath=false", ...args], { cwd, env: sanitizedSubprocessEnv(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+
+export function sanitizeSecretText(raw, maxChars = 240) {
+  const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim().replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(LABELED_SECRET_RE, (_m, lhs, q) => `${lhs}${q}[REDACTED]${q}`);
+  return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
+}
+
+function normalizeRepoRelPath(raw, field, allowGlob = false) {
+  if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) throw packError(`Invalid ${field}: expected repo-relative path.`);
+  const norm = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  if (!norm || norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) throw packError(`Invalid ${field} (${raw}): absolute paths are forbidden.`);
+  const parts = norm.split("/");
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") throw packError(`Invalid ${field} (${raw}): '..' and empty segments are forbidden.`);
+    if (!allowGlob && /[*?[\]]/.test(part)) throw packError(`Invalid ${field} (${raw}): wildcards are forbidden.`);
+  }
+  return parts.join("/");
+}
+function ensureAncestorsContained(realRepoRoot, relPath, label) {
+  const prefix = `${realRepoRoot}${sep}`; let cur = realRepoRoot;
+  for (const part of relPath.split("/")) {
+    cur = join(cur, part); const st = lstatOrNull(cur); if (!st) break;
+    if (st.isSymbolicLink()) {
+      let real; try { real = realpathSync(cur); } catch { throw packError(`Pack path ${label} (${relPath}) has a broken symlink.`); }
+      if (real !== realRepoRoot && !real.startsWith(prefix)) throw packError(`Pack path ${label} (${relPath}) escapes repository root via symlink.`);
+    }
+  }
+}
+function readContainedWorktreeFile(realRepoRoot, relPath, label, allowMissing = false) {
+  ensureAncestorsContained(realRepoRoot, relPath, label);
+  const abs = join(realRepoRoot, relPath);
+  if (!lstatOrNull(abs)) { if (allowMissing) return null; throw packError(`Missing ${label}: ${relPath}`); }
+  let realAbs; try { realAbs = realpathSync(abs); } catch { throw packError(`Unresolvable ${label}: ${relPath}`); }
+  if (!realAbs.startsWith(`${realRepoRoot}${sep}`) || !statSync(realAbs).isFile()) throw packError(`Pack ${label} (${relPath}) escapes repository root or is not a regular file.`);
+  return { content: readFileSync(realAbs, "utf8"), realAbs };
+}
+function resolvePackLocations(realRepoRoot, packPath) {
+  if (!packPath) return { manifestRel: ".dev-loop/pack.json", lockRel: ".dev-loop/pack.lock.json", explicit: false };
+  let relCand = String(packPath).trim();
+  if (isAbsolute(relCand)) {
+    const relFromRoot = relative(realRepoRoot, resolve(relCand)).replaceAll("\\", "/");
+    if (!relFromRoot || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) throw packError(`--pack (${packPath}) escapes repository root.`);
+    relCand = relFromRoot;
+  }
+  const cleanRel = normalizeRepoRelPath(relCand, "--pack"), manifestRel = cleanRel.endsWith(".json") ? cleanRel : posix.join(cleanRel, "pack.json"), dirRel = posix.dirname(manifestRel);
+  return { manifestRel, lockRel: dirRel === "." ? "pack.lock.json" : posix.join(dirRel, "pack.lock.json"), explicit: true };
+}
+export function globToRegExp(globPattern) {
+  const norm = globPattern.trim().replaceAll("\\", "/").replace(/^\.\//, ""); let rx = "^";
+  for (let i = 0; i < norm.length; i += 1) {
+    const ch = norm[i];
+    if (ch === "*" && norm[i + 1] === "*") { rx += norm[i + 2] === "/" ? "(?:.*/)?" : ".*"; i += norm[i + 2] === "/" ? 2 : 1; }
+    else rx += ch === "*" ? "[^/]*" : ch === "?" ? "[^/]" : "+.^$|()[]{}\\".includes(ch) ? `\\${ch}` : ch;
+  }
+  return new RegExp(`${rx}$`);
+}
+function validateCommandArgv(argv, id, realRepoRoot, readFile) {
+  if (!Array.isArray(argv) || argv.length === 0 || argv.length > 32) throw packError(`Validator ${id}: invalid argv.`);
+  const localScripts = [], resolvedArgs = [], execReal = realpathSync(process.execPath);
+  const loadScript = (relRaw, idx) => { const relNorm = normalizeRepoRelPath(relRaw, `validators[${id}].argv[${idx}]`), loaded = readFile(relNorm, `validator script (${id})`); localScripts.push({ relPath: relNorm, content: loaded.content }); return loaded.realAbs ?? join(realRepoRoot, relNorm); };
+  let resolvedCmd = "";
+  for (let i = 0; i < argv.length; i += 1) {
+    const item = argv[i];
+    if (typeof item !== "string" || (i === 0 && !item.trim()) || item.includes("\0") || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(item)) throw packError(`Validator ${id}: '..' traversal or invalid argv[${i}].`);
+    if (i === 0) {
+      const t = item.trim();
+      if (!t.includes("/") && !t.includes("\\") && !/^[A-Za-z]:/.test(t)) resolvedCmd = t;
+      else if (isAbsolute(t)) {
+        let binReal = null; try { binReal = realpathSync(t); } catch { binReal = null; }
+        if (binReal === execReal) resolvedCmd = execReal;
+        else { const relFromRoot = relative(realRepoRoot, resolve(t)).replaceAll("\\", "/"); if (!relFromRoot || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) throw packError(`Validator ${id}: argv[0] escapes repository root.`); resolvedCmd = loadScript(relFromRoot, 0); }
+      } else resolvedCmd = loadScript(t, 0);
+    } else if (!item.startsWith("-") && !/[\s$;|&<>`()]/.test(item) && !item.includes("://") && (item.includes("/") || /\.(?:mjs|cjs|js|ts|sh|py)$/i.test(item))) resolvedArgs.push(loadScript(item, i));
+    else resolvedArgs.push(item);
+  }
+  return { localScripts, resolvedExec: { cmd: resolvedCmd, args: resolvedArgs } };
+}
+
+function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, skipLockVerify = false, readFileAtRev = null }) {
+  const { manifestRel, lockRel, explicit } = resolvePackLocations(realRepoRoot, packPath);
+  const readFile = readFileAtRev ? (rel, lbl, opt = false) => { const c = readFileAtRev(rel); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } return { content: String(c), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt);
+  const manifestEntry = readFile(manifestRel, "pack manifest", !explicit), lockEntry = skipLockVerify ? null : readFile(lockRel, "pack lockfile", true);
+  if (!manifestEntry) { if (requireLock || lockEntry) throw packError(`Missing pack manifest (${manifestRel}) while lock verification is active.`); return null; }
+  let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${e.message}`); }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw packError(`Invalid ${manifestRel}: expected JSON object.`);
+  for (const k of Object.keys(raw)) if (!ALLOWED_PACK_KEYS.has(k)) throw packError(`Unknown key '${k}' in ${manifestRel}.`);
+  if (raw.schemaVersion !== 1 || typeof raw.packId !== "string" || !PACK_ID_RE.test(raw.packId) || typeof raw.version !== "string" || !raw.version.trim() || (raw.description !== undefined && typeof raw.description !== "string")) {
+    throw packError(`Invalid schemaVersion, packId, version, or description in ${manifestRel}.`);
+  }
+  const fileHashes = new Map([[manifestRel, sha256Hex(manifestEntry.content)]]), bindings = {};
+  if (raw.bindings !== undefined) {
+    if (!raw.bindings || typeof raw.bindings !== "object" || Array.isArray(raw.bindings) || Object.keys(raw.bindings).length > 20) throw packError("Invalid bindings (max 20 entries).");
+    for (const [k, v] of Object.entries(raw.bindings)) {
+      if (!k.trim() || !["string", "number", "boolean"].includes(typeof v)) throw packError(`Invalid binding '${k}'.`);
+      bindings[k] = typeof v === "string" ? (SECRET_KEY_RE.test(k) || SECRET_CAMEL_RE.test(k) ? "[REDACTED]" : sanitizeSecretText(v, 240)) : v;
+    }
+  }
+  let forgeProvider = null, resolvedForgeProvider = null;
+  if (raw.forgeProvider !== undefined) {
+    forgeProvider = normalizeRepoRelPath(raw.forgeProvider, "forgeProvider");
+    const ff = readFile(forgeProvider, "forgeProvider"); fileHashes.set(forgeProvider, sha256Hex(ff.content)); resolvedForgeProvider = ff.realAbs;
+  }
+  const specialistRoles = [];
+  if (raw.specialistRoles !== undefined) {
+    if (!Array.isArray(raw.specialistRoles) || raw.specialistRoles.length > 8) throw packError("Invalid specialistRoles: max 8 roles.");
+    const seen = new Set();
+    for (const r of raw.specialistRoles) {
+      const id = String(r?.id ?? "");
+      if (!r || Array.isArray(r) || RESERVED_ROLE_IDS.has(id) || !SLUG_ID_RE.test(id) || seen.has(id) || typeof r.focus !== "string" || !r.focus.trim()) throw packError(`Invalid, duplicate, or reserved specialistRole '${id}'.`);
+      seen.add(id);
+      const triggerPaths = Array.isArray(r.triggerPaths) ? r.triggerPaths.map((p) => normalizeRepoRelPath(p, `specialistRoles[${id}].triggerPaths`, true)) : [];
+      const triggerTokens = Array.isArray(r.triggerTokens) ? r.triggerTokens.map((t) => { if (typeof t !== "string" || !t.trim()) throw packError(`Empty triggerToken in '${id}'.`); return t.trim(); }) : [];
+      if (triggerPaths.length === 0 && triggerTokens.length === 0) throw packError(`specialistRole '${id}' requires triggerPaths or triggerTokens.`);
+      let checklistPath = null, checklistText = "";
+      if (r.checklistPath !== undefined) {
+        checklistPath = normalizeRepoRelPath(r.checklistPath, `specialistRoles[${id}].checklistPath`);
+        const cf = readFile(checklistPath, `checklistPath (${id})`); fileHashes.set(checklistPath, sha256Hex(cf.content)); checklistText = cf.content;
+      }
+      specialistRoles.push({ id, focus: sanitizeSecretText(r.focus, 300), triggerPaths, triggerTokens, checklistPath, checklistText });
+    }
+  }
+  const validators = [];
+  if (raw.validators !== undefined) {
+    if (!Array.isArray(raw.validators) || raw.validators.length > 10) throw packError("Invalid validators: max 10 entries.");
+    const seen = new Set();
+    for (const v of raw.validators) {
+      const id = String(v?.id ?? ""), mode = v?.mode ?? "shadow";
+      if (!v || Array.isArray(v) || !SLUG_ID_RE.test(id) || seen.has(id) || (mode !== "shadow" && mode !== "strict")) throw packError(`Invalid validator '${id}'.`);
+      seen.add(id);
+      if (v.kind === "design-token-literals") {
+        if (!Array.isArray(v.includePaths) || v.includePaths.length === 0) throw packError(`Validator '${id}' requires includePaths.`);
+        validators.push({ id, kind: v.kind, mode, includePaths: v.includePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].includePaths`, true)), excludePaths: Array.isArray(v.excludePaths) ? v.excludePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].excludePaths`, true)) : [] });
+      } else if (v.kind === "command") {
+        const { localScripts, resolvedExec } = validateCommandArgv(v.argv, id, realRepoRoot, readFile);
+        for (const s of localScripts) fileHashes.set(s.relPath, sha256Hex(s.content));
+        validators.push({ id, kind: v.kind, mode, argv: [...v.argv], localScripts: localScripts.map((s) => s.relPath), resolvedExec });
+      } else throw packError(`Validator '${id}': unsupported kind '${v.kind}'.`);
+    }
+  }
+  const expectedLock = { schemaVersion: 1, packId: raw.packId, files: Object.fromEntries([...fileHashes.entries()].sort(([a], [b]) => a.localeCompare(b))) };
+  if (!skipLockVerify) {
+    if (requireLock && !lockEntry) throw packError(`Missing required pack lockfile: ${lockRel}`);
+    if (lockEntry) {
+      let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e.message}`); }
+      const expKeys = Object.keys(expectedLock.files), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort() : null;
+      if (!pl || pl.schemaVersion !== 1 || pl.packId !== expectedLock.packId || !actKeys || actKeys.length !== expKeys.length || actKeys.some((k, i) => k !== expKeys[i] || pl.files[k] !== expectedLock.files[k])) {
+        throw packError(`Pack lock digest mismatch in ${lockRel}: run "dev-loop pack lock" after reviewing changes.`);
+      }
+    }
+  }
+  const referencedFiles = [...new Set([...fileHashes.keys(), ...(lockEntry ? [lockRel] : [])])].sort();
+  return { schemaVersion: 1, packId: raw.packId, version: raw.version.trim(), description: raw.description ?? "", packRelPath: manifestRel, lockRelPath: lockRel, lockVerified: Boolean(lockEntry), expectedLock, referencedFiles, bindings, forgeProvider, resolvedForgeProvider, specialistRoles, validators };
+}
+
+export function loadProjectPack({ repoRoot, packPath, requireLock = false, readFileAtRev = null } = {}) {
+  if (!repoRoot) throw packError("Missing repoRoot.");
+  const parsed = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, requireLock, readFileAtRev });
+  if (!parsed) return null;
+  const { expectedLock: _unused, ...pub } = parsed; return pub;
+}
+export function computePackLock({ repoRoot, packPath } = {}) {
+  if (!repoRoot) throw packError("Missing repoRoot.");
+  const parsed = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, skipLockVerify: true });
+  if (!parsed) throw packError("Cannot lock pack: .dev-loop/pack.json was not found.");
+  return parsed.expectedLock;
+}
+export function writePackLock({ repoRoot, packPath } = {}) {
+  if (!repoRoot) throw packError("Missing repoRoot.");
+  const realRepoRoot = realpathSync(resolve(repoRoot)), parsed = parseAndValidatePack({ realRepoRoot, packPath, skipLockVerify: true });
+  if (!parsed) throw packError("Cannot lock pack: .dev-loop/pack.json was not found.");
+  ensureAncestorsContained(realRepoRoot, parsed.lockRelPath, "pack lockfile");
+  const lockAbs = join(realRepoRoot, parsed.lockRelPath), st = lstatOrNull(lockAbs);
+  if (st && (st.isSymbolicLink() || !st.isFile())) throw packError(`Refusing to write lockfile to non-regular path: ${parsed.lockRelPath}`);
+  mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(parsed.expectedLock, null, 2)}\n`, "utf8");
+  return { lockPath: lockAbs, lock: parsed.expectedLock };
+}
+function stripCommentsForTokens(rawLine, relPath, state) {
+  const allowHash = HASH_COMMENT_EXT_RE.test(relPath);
+  let out = "", q = "", inBlock = Boolean(state.inBlock), inHtml = Boolean(state.inHtml);
+  for (let i = 0; i < rawLine.length; i += 1) {
+    if (inBlock) { const e = rawLine.indexOf("*/", i); if (e < 0) return { code: out, state: { inBlock: true, inHtml: false } }; i = e + 1; inBlock = false; continue; }
+    if (inHtml) { const e = rawLine.indexOf("-->", i); if (e < 0) return { code: out, state: { inBlock: false, inHtml: true } }; i = e + 2; inHtml = false; continue; }
+    const ch = rawLine[i];
+    if (q) { if (ch === "\\") { out += rawLine.slice(i, i + 2); i += 1; continue; } if (ch === q) q = ""; out += ch; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { q = ch; out += ch; continue; }
+    if (!allowHash && ch === "/" && rawLine[i + 1] === "/") break;
+    if (!allowHash && ch === "/" && rawLine[i + 1] === "*") { const e = rawLine.indexOf("*/", i + 2); if (e < 0) { inBlock = true; break; } i = e + 1; continue; }
+    if (rawLine.startsWith("<!--", i)) { const e = rawLine.indexOf("-->", i + 4); if (e < 0) { inHtml = true; break; } i = e + 2; continue; }
+    if (allowHash && ch === "#" && (i === 0 || /\s/.test(rawLine[i - 1]))) break;
+    out += ch;
+  }
+  return { code: out, state: { inBlock, inHtml } };
+}
+function collectAddedLinesByFile(realRepoRoot, base, head) {
+  const checkRef = (r, flag) => { const s = String(r ?? "").trim(); if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw packError(`Invalid ${flag}: ${r}`); return s; };
+  const validBase = checkRef(base, "--base"), validHead = head === "WORKTREE" ? "WORKTREE" : checkRef(head, "--head");
+  let diffBase = validBase; try { diffBase = runGit(realRepoRoot, ["merge-base", validBase, validHead === "WORKTREE" ? "HEAD" : validHead]).trim() || validBase; } catch { diffBase = validBase; }
+  const rawDiff = runGit(realRepoRoot, ["diff", "--no-renames", "--no-ext-diff", "-U0", diffBase, ...(validHead === "WORKTREE" ? [] : [validHead])]), addedByFile = new Map();
+  let curFile = null, curLine = 0;
+  for (const line of rawDiff.split(/\r?\n/)) {
+    if (line.startsWith("+++ ")) { const t = line.slice(4).trim(); curFile = t === "/dev/null" ? null : t.replace(/^b\//, ""); curLine = 0; }
+    else if (curFile && line.startsWith("@@ ")) { const m = line.match(/\+(\d+)(?:,\d+)? @@/); curLine = m ? Number.parseInt(m[1], 10) : 0; }
+    else if (curFile && line.startsWith("+") && !line.startsWith("+++")) { if (!addedByFile.has(curFile)) addedByFile.set(curFile, new Map()); addedByFile.get(curFile).set(curLine++, line.slice(1)); }
+  }
+  if (validHead === "WORKTREE") {
+    for (const relPath of runGit(realRepoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean)) {
+      try { const e = readContainedWorktreeFile(realRepoRoot, relPath, "untracked file", true); if (!e || e.content.includes("\0")) continue; const lines = e.content.split(/\r?\n/); if (lines.at(-1) === "") lines.pop(); if (lines.length > 0) addedByFile.set(relPath, new Map(lines.map((txt, idx) => [idx + 1, txt]))); } catch { /* untracked symlinks handled by router */ }
+    }
+  }
+  return { addedByFile, validHead };
+}
+export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE", strict = false, requireLock = false } = {}) {
+  if (!repoRoot || !base) throw packError("runPackValidators requires repoRoot and base.");
+  const realRepoRoot = realpathSync(resolve(repoRoot)), pack = parseAndValidatePack({ realRepoRoot, packPath, requireLock });
+  if (!pack || pack.validators.length === 0) return { mode: strict ? "strict" : "shadow", findingsCount: 0, blockingCount: 0, results: [] };
+  let cachedDiff = null, findingsCount = 0, blockingCount = 0; const results = [];
+  for (const val of pack.validators) {
+    const effectiveMode = strict || val.mode === "strict" ? "strict" : "shadow", findings = [];
+    if (val.kind === "design-token-literals") {
+      cachedDiff ??= collectAddedLinesByFile(realRepoRoot, base, head);
+      const inc = val.includePaths.map(globToRegExp), exc = val.excludePaths.map(globToRegExp);
+      for (const [relPath, addedMap] of cachedDiff.addedByFile.entries()) {
+        if (TOKEN_FILE_RE.test(relPath) || !inc.some((rx) => rx.test(relPath)) || exc.some((rx) => rx.test(relPath))) continue;
+        let postLines = null; try { postLines = cachedDiff.validHead !== "WORKTREE" ? runGit(realRepoRoot, ["show", `${cachedDiff.validHead}:${relPath}`]).split(/\r?\n/) : (() => { const e = readContainedWorktreeFile(realRepoRoot, relPath, "file", true); return e && !e.content.includes("\0") ? e.content.split(/\r?\n/) : null; })(); } catch { postLines = null; }
+        if (!postLines) continue;
+        let st = { inBlock: false, inHtml: false };
+        for (let idx = 0; idx < postLines.length; idx += 1) {
+          const lineNo = idx + 1, rawLine = postLines[idx], stripped = stripCommentsForTokens(rawLine, relPath, st); st = stripped.state;
+          if (!addedMap.has(lineNo)) continue;
+          const citedExternalRef = EXTERNAL_REF_RE.test(rawLine) || (idx > 0 && EXTERNAL_REF_RE.test(postLines[idx - 1]));
+          for (const [rx, rule] of [[HEX_COLOR_RE, "raw-hex-color"], [PX_LITERAL_RE, "raw-px-literal"]]) {
+            for (const m of stripped.code.matchAll(rx)) findings.push({ validatorId: val.id, kind: val.kind, rule, file: relPath, line: lineNo, literal: m[0], citedExternalRef, severity: !citedExternalRef && effectiveMode === "strict" ? "blocking" : "advisory", snippet: sanitizeSecretText(rawLine, 160) });
+          }
+        }
+      }
+    } else if (val.kind === "command") {
+      try { execFileSync(val.resolvedExec.cmd, val.resolvedExec.args, { cwd: realRepoRoot, env: sanitizedSubprocessEnv({ DEV_LOOP_BASE: String(base), DEV_LOOP_HEAD: String(head), DEV_LOOP_REPO_ROOT: realRepoRoot }), shell: false, timeout: 60_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+      catch (err) { if (typeof err?.status !== "number") throw packError(`Validator '${val.id}' failed to execute: ${err.message}`); findings.push({ validatorId: val.id, kind: val.kind, rule: "command-exit-nonzero", exitCode: err.status, citedExternalRef: false, severity: effectiveMode === "strict" ? "blocking" : "advisory", snippet: sanitizeSecretText(err.stderr || err.stdout || err.message, 200) }); }
+    }
+    findingsCount += findings.length; blockingCount += findings.filter((f) => f.severity === "blocking").length;
+    results.push({ id: val.id, kind: val.kind, mode: effectiveMode, findings });
+  }
+  return { mode: strict || results.some((r) => r.mode === "strict") ? "strict" : "shadow", findingsCount, blockingCount, results };
+}
+const PACK_USAGE = "Usage: dev-loop pack <init|check|validate|lock|run-validators> [--checkout <dir>] [--pack <path>] [--base <ref>] [--head <ref>] [--strict] [--require-lock] [--json]";
+export function runPackCli(argv = process.argv.slice(2), io = {}) {
+  const stdout = io.stdout ?? ((s) => process.stdout.write(s)), stderr = io.stderr ?? ((s) => process.stderr.write(s)), baseCwd = io.cwd ?? process.cwd();
+  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") { stdout(`${PACK_USAGE}\n`); return 0; }
+  const sub = argv[0];
+  try {
+    const { values, positionals } = parseArgs({ args: argv.slice(1), options: { checkout: { type: "string" }, "repo-root": { type: "string" }, pack: { type: "string" }, base: { type: "string" }, head: { type: "string" }, strict: { type: "boolean" }, "require-lock": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
+    if (values.help || positionals.length > 0) { stdout(`${PACK_USAGE}\n`); return 0; }
+    const repoRoot = resolve(baseCwd, values.checkout ?? values["repo-root"] ?? "."), packPath = values.pack, requireLock = Boolean(values["require-lock"]), jsonOut = Boolean(values.json);
+    if (sub === "init") {
+      const realRepoRoot = realpathSync(resolve(repoRoot)), { manifestRel } = resolvePackLocations(realRepoRoot, packPath); ensureAncestorsContained(realRepoRoot, manifestRel, "pack manifest");
+      const manifestAbs = join(realRepoRoot, manifestRel); if (lstatOrNull(manifestAbs)) throw packError(`Refusing to overwrite existing ${manifestRel}.`);
+      mkdirSync(dirname(manifestAbs), { recursive: true }); writeFileSync(manifestAbs, `${JSON.stringify({ schemaVersion: 1, packId: "project-work-pack", version: "0.1.0", bindings: {}, specialistRoles: [], validators: [] }, null, 2)}\n`, "utf8");
+      const { lock } = writePackLock({ repoRoot: realRepoRoot, packPath }); stdout(jsonOut ? `${JSON.stringify({ status: "initialized", manifestRel, lock }, null, 2)}\n` : `Initialized ${manifestRel} and pack.lock.json\n`); return 0;
+    }
+    if (sub === "lock") { const { lockPath, lock } = writePackLock({ repoRoot, packPath }); stdout(jsonOut ? `${JSON.stringify(lock, null, 2)}\n` : `Wrote ${lockPath} (${Object.keys(lock.files).length} file(s))\n`); return 0; }
+    if (sub === "check" || sub === "validate") { const pack = loadProjectPack({ repoRoot, packPath, requireLock }); stdout(jsonOut ? `${JSON.stringify(pack ? { present: true, packId: pack.packId, version: pack.version, lockVerified: pack.lockVerified } : { present: false }, null, 2)}\n` : pack ? `Pack ${pack.packId}@${pack.version}: valid (lockVerified=${pack.lockVerified})\n` : "No .dev-loop/pack.json present (optional).\n"); return 0; }
+    if (sub === "run-validators") { const res = runPackValidators({ repoRoot, packPath, base: values.base, head: values.head ?? "WORKTREE", strict: Boolean(values.strict), requireLock }); stdout(jsonOut ? `${JSON.stringify(res, null, 2)}\n` : `Pack validators (${res.mode}): ${res.findingsCount} finding(s), ${res.blockingCount} blocking\n`); return res.blockingCount > 0 ? 1 : 0; }
+    throw packError(`Unknown pack subcommand: ${sub}.`);
+  } catch (err) { stderr(`Error: ${err.message}\n`); return err.exitCode ?? 2; }
+}
+export function isDirectCli(metaUrl, argv1 = process.argv[1]) { if (!argv1) return false; try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return resolve(argv1) === fileURLToPath(metaUrl); } }
+if (isDirectCli(import.meta.url)) process.exit(runPackCli());

@@ -1,0 +1,451 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  RESERVED_ROLE_IDS,
+  computePackLock,
+  loadProjectPack,
+  runPackCli,
+  runPackValidators,
+  writePackLock,
+} from "../skills/dev-loop/scripts/pack-loader.mjs";
+
+function sanitizedGitEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === "NODE_TEST_CONTEXT" || k.startsWith("GIT_")) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
+function git(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    env: sanitizedGitEnv(),
+    encoding: "utf8",
+  }).trim();
+}
+
+function makeTempRepo(t) {
+  const root = mkdtempSync(join(tmpdir(), "dev-loop-pack-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoDir = join(root, "repo");
+  const outsideDir = join(root, "outside");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  git(repoDir, ["init", "--template=", "-q", "-b", "main"]);
+  git(repoDir, ["config", "user.email", "test@example.com"]);
+  git(repoDir, ["config", "user.name", "Test User"]);
+
+  writeFileSync(join(repoDir, "README.md"), "# Fixture\n", "utf8");
+  mkdirSync(join(repoDir, "src/ui"), { recursive: true });
+  writeFileSync(join(repoDir, "src/ui/tokens.ts"), "export const PRIMARY = '#0055ff';\nexport const GAP = '8px';\n", "utf8");
+  writeFileSync(join(repoDir, "src/ui/Card.tsx"), "export function Card() { return <div>ok</div>; }\n", "utf8");
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-q", "-m", "initial"]);
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+  return { root, repoDir, outsideDir, baseSha };
+}
+
+test("M3-T1: returns null when .dev-loop/pack.json is absent, validates schemaVersion 1, and redacts secrets in bindings", (t) => {
+  const { repoDir } = makeTempRepo(t);
+
+  assert.equal(loadProjectPack({ repoRoot: repoDir }), null);
+
+  mkdirSync(join(repoDir, ".dev-loop/checklists"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".dev-loop/checklists/hipaa.md"),
+    "- Confirm PHI fields are never written to telemetry logs.\n",
+    "utf8",
+  );
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+  writeFileSync(join(repoDir, "scripts/forge.mjs"), "#!/usr/bin/env node\nconsole.log('[]');\n", "utf8");
+
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "acme-health-pack",
+        version: "1.2.0",
+        bindings: {
+          designSystem: "fluent-2",
+          jiraBaseUrl: "https://jira.acme.internal/browse/",
+          leakedPat: "ghp_1234567890abcdefghijklmnopqrstuv",
+          leakedBearer: "Bearer super_secret_token_value_123456",
+          apiSecret: "raw_unprefixed_secret_value_987654",
+        },
+        forgeProvider: "scripts/forge.mjs",
+        specialistRoles: [
+          {
+            id: "hipaa-audit",
+            focus: "Check PHI redaction and HIPAA audit trail invariants.",
+            triggerPaths: ["src/patient/**", "src/phi/**"],
+            triggerTokens: ["patientRecord", "phiPayload"],
+            checklistPath: ".dev-loop/checklists/hipaa.md",
+          },
+        ],
+        validators: [
+          {
+            id: "ui-design-tokens",
+            kind: "design-token-literals",
+            mode: "shadow",
+            includePaths: ["src/ui/**"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const pack = loadProjectPack({ repoRoot: repoDir });
+  assert.ok(pack);
+  assert.equal(pack.packId, "acme-health-pack");
+  assert.equal(pack.version, "1.2.0");
+  assert.equal(pack.bindings.designSystem, "fluent-2");
+  assert.equal(pack.bindings.jiraBaseUrl, "https://jira.acme.internal/browse/");
+  assert.equal(pack.bindings.leakedPat, "[REDACTED]");
+  assert.match(pack.bindings.leakedBearer, /\[REDACTED\]/);
+  assert.doesNotMatch(pack.bindings.leakedBearer, /super_secret_token_value_123456/);
+  assert.equal(pack.bindings.apiSecret, "[REDACTED]");
+  assert.equal(pack.forgeProvider, "scripts/forge.mjs");
+  assert.equal(pack.specialistRoles.length, 1);
+  assert.equal(pack.specialistRoles[0].id, "hipaa-audit");
+  assert.match(pack.specialistRoles[0].checklistText, /PHI fields/);
+
+  // Invalid schemaVersion fails closed with exitCode 2
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify({ schemaVersion: 2, packId: "bad", version: "1.0.0" }),
+    "utf8",
+  );
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir }),
+    (err) => err.exitCode === 2 && /schemaVersion/i.test(err.message),
+  );
+});
+
+test("M3-T2: rejects path traversal, escaping symlinks, reserved/malformed role IDs, cap overflows, and tampered pack.lock.json", (t) => {
+  const { repoDir, outsideDir } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  writeFileSync(join(outsideDir, "secret-checklist.md"), "outside secret\n", "utf8");
+  writeFileSync(join(outsideDir, "outside-pack.json"), JSON.stringify({ schemaVersion: 1, packId: "escape", version: "1.0.0" }), "utf8");
+
+  // 1. Escaping symlink on .dev-loop/pack.json itself must NOT return null; must fail closed with exitCode 2
+  symlinkSync(join(outsideDir, "outside-pack.json"), join(repoDir, ".dev-loop/pack.json"));
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir }),
+    (err) => err.exitCode === 2 && /escapes|symlink|contain/i.test(err.message),
+  );
+  rmSync(join(repoDir, ".dev-loop/pack.json"));
+
+  const expectInvalidPack = (packObj, pattern) => {
+    writeFileSync(join(repoDir, ".dev-loop/pack.json"), JSON.stringify(packObj, null, 2), "utf8");
+    assert.throws(
+      () => loadProjectPack({ repoRoot: repoDir }),
+      (err) => err.exitCode === 2 && pattern.test(err.message),
+      `expected failure matching ${pattern} for ${JSON.stringify(packObj)}`,
+    );
+  };
+
+  // 2. .. traversal in checklistPath, forgeProvider, validator includePaths, and command argv
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      specialistRoles: [{ id: "custom-sec", focus: "f", triggerTokens: ["tok"], checklistPath: "../outside/secret-checklist.md" }],
+    },
+    /\.\.|contain|relative/i,
+  );
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      forgeProvider: "../outside/forge.mjs",
+    },
+    /\.\.|contain|relative/i,
+  );
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      validators: [{ id: "cmd-1", kind: "command", argv: ["node", "../outside/evil.mjs"] }],
+    },
+    /\.\.|contain|relative/i,
+  );
+
+  // 3. Symlink inside .dev-loop pointing outside repoRoot
+  symlinkSync(join(outsideDir, "secret-checklist.md"), join(repoDir, ".dev-loop/escaped-link.md"));
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      specialistRoles: [{ id: "custom-sec", focus: "f", triggerTokens: ["tok"], checklistPath: ".dev-loop/escaped-link.md" }],
+    },
+    /escapes|symlink|contain/i,
+  );
+  rmSync(join(repoDir, ".dev-loop/escaped-link.md"));
+
+  // 4. Reserved role IDs & invalid slug syntax
+  for (const reserved of RESERVED_ROLE_IDS) {
+    expectInvalidPack(
+      {
+        schemaVersion: 1,
+        packId: "p",
+        version: "1.0.0",
+        specialistRoles: [{ id: reserved, focus: "f", triggerTokens: ["tok"] }],
+      },
+      /reserved/i,
+    );
+  }
+  for (const badId of ["UpperCase", "-leading", "a", "bad_underscore", "a".repeat(41)]) {
+    expectInvalidPack(
+      {
+        schemaVersion: 1,
+        packId: "p",
+        version: "1.0.0",
+        specialistRoles: [{ id: badId, focus: "f", triggerTokens: ["tok"] }],
+      },
+      /id|slug/i,
+    );
+  }
+
+  // 5. Caps: > 20 bindings, > 8 specialistRoles, > 10 validators
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      bindings: Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`k${i}`, `v${i}`])),
+    },
+    /bindings|20/i,
+  );
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      specialistRoles: Array.from({ length: 9 }, (_, i) => ({
+        id: `custom-role-${i}`,
+        focus: "focus",
+        triggerTokens: [`tok${i}`],
+      })),
+    },
+    /specialistRoles|8/i,
+  );
+  expectInvalidPack(
+    {
+      schemaVersion: 1,
+      packId: "p",
+      version: "1.0.0",
+      validators: Array.from({ length: 11 }, (_, i) => ({
+        id: `val-check-${i}`,
+        kind: "design-token-literals",
+        includePaths: ["src/**"],
+      })),
+    },
+    /validators|10/i,
+  );
+
+  // 6. Deterministic SHA-256 pack.lock.json across pack.json, checklistPath, forgeProvider, and validator script
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+  writeFileSync(join(repoDir, ".dev-loop/checklist.md"), "- Rule one.\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/forge.mjs"), "export default [];\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/custom-validator.mjs"), "process.exit(0);\n", "utf8");
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "locked-pack",
+        version: "1.0.0",
+        forgeProvider: "scripts/forge.mjs",
+        specialistRoles: [
+          {
+            id: "compliance-audit",
+            focus: "Check compliance.",
+            triggerPaths: ["src/**"],
+            checklistPath: ".dev-loop/checklist.md",
+          },
+        ],
+        validators: [
+          {
+            id: "custom-cmd",
+            kind: "command",
+            mode: "shadow",
+            argv: [process.execPath, "scripts/custom-validator.mjs"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  // requireLock fails before lock exists
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir, requireLock: true }),
+    (err) => err.exitCode === 2 && /lock/i.test(err.message),
+  );
+
+  const lock1 = computePackLock({ repoRoot: repoDir });
+  const { lockPath, lock: writtenLock } = writePackLock({ repoRoot: repoDir });
+  assert.deepEqual(writtenLock, lock1);
+  assert.deepEqual(Object.keys(writtenLock.files), [
+    ".dev-loop/checklist.md",
+    ".dev-loop/pack.json",
+    "scripts/custom-validator.mjs",
+    "scripts/forge.mjs",
+  ]);
+  assert.ok(readFileSync(lockPath, "utf8").endsWith("\n"));
+
+  // Valid lock passes both default and requireLock loads
+  assert.equal(loadProjectPack({ repoRoot: repoDir, requireLock: true }).packId, "locked-pack");
+
+  // Modifying any hashed file causes Pack lock digest mismatch
+  writeFileSync(join(repoDir, "scripts/custom-validator.mjs"), "process.exit(1);\n", "utf8");
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir }),
+    (err) => err.exitCode === 2 && /Pack lock digest mismatch/i.test(err.message),
+  );
+});
+
+test("M3-T3: design-token-literals and command validators handle token files, external citations, shell:false args, and shadow vs strict exits", (t) => {
+  const { repoDir, baseSha } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+
+  // Validator script that verifies shell:false by asserting shell metacharacters arrive literally without execution
+  const sentinelPath = join(repoDir, "shell-injected.txt");
+  writeFileSync(
+    join(repoDir, "scripts/check-arg.mjs"),
+    [
+      'import { writeFileSync } from "node:fs";',
+      "const arg = process.argv[2] ?? '';",
+      "if (!arg.includes('$(touch')) process.exit(2);",
+      "if (process.argv.includes('--fail')) { console.error('policy check failed'); process.exit(1); }",
+      "process.exit(0);",
+    ].join("\n"),
+    "utf8",
+  );
+  chmodSync(join(repoDir, "scripts/check-arg.mjs"), 0o755);
+
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "ui-pack",
+        version: "1.0.0",
+        validators: [
+          {
+            id: "ui-tokens",
+            kind: "design-token-literals",
+            mode: "shadow",
+            includePaths: ["src/ui/**"],
+          },
+          {
+            id: "cmd-safe",
+            kind: "command",
+            mode: "shadow",
+            argv: [process.execPath, "scripts/check-arg.mjs", `literal-$(touch ${sentinelPath});--fail`, "--fail"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  // Edit tokens.ts (ignored token file), Card.tsx (uncited #ff5500 + 14px, comment-only #123456, and cited 18px), plus untracked Button.tsx
+  writeFileSync(
+    join(repoDir, "src/ui/tokens.ts"),
+    "export const PRIMARY = '#0055ff';\nexport const ACCENT = '#abcdef';\nexport const GAP = '12px';\n",
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, "src/ui/Card.tsx"),
+    [
+      "export function Card() {",
+      "  // #123456 99px inside comment must be ignored",
+      "  const badColor = '#ff5500';",
+      "  const badPad = '14px';",
+      "  const assetPrefix = '//cdn.internal/assets'; const afterUrlSlash = '16px';",
+      "  // Legacy third-party widget https://github.com/acme/ui/issues/42",
+      "  const citedHeight = '18px';",
+      "  return <div style={{ color: badColor, padding: badPad, width: afterUrlSlash, height: citedHeight }}>ok</div>;",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(join(repoDir, "src/ui/Button.tsx"), "export const btnBorder = '2px solid #00aaff';\n", "utf8");
+
+  const shadowRes = runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: false });
+  assert.equal(shadowRes.mode, "shadow");
+  assert.equal(shadowRes.blockingCount, 0);
+
+  const tokenResult = shadowRes.results.find((r) => r.id === "ui-tokens");
+  assert.ok(tokenResult);
+  // Card.tsx: #ff5500 (uncited), 14px (uncited), 18px (cited); Button.tsx: 2px (uncited), #00aaff (uncited); tokens.ts: 0
+  assert.equal(tokenResult.findings.some((f) => f.file === "src/ui/tokens.ts"), false);
+  assert.equal(tokenResult.findings.some((f) => f.literal === "#123456" || f.literal === "99px"), false);
+  const uncitedHex = tokenResult.findings.find((f) => f.file === "src/ui/Card.tsx" && f.literal === "#ff5500");
+  const uncitedPx = tokenResult.findings.find((f) => f.file === "src/ui/Card.tsx" && f.literal === "14px");
+  const afterSlashPx = tokenResult.findings.find((f) => f.file === "src/ui/Card.tsx" && f.literal === "16px");
+  const citedPx = tokenResult.findings.find((f) => f.file === "src/ui/Card.tsx" && f.literal === "18px");
+  const untrackedHex = tokenResult.findings.find((f) => f.file === "src/ui/Button.tsx" && f.literal === "#00aaff");
+  assert.ok(uncitedHex && uncitedHex.citedExternalRef === false && uncitedHex.severity === "advisory");
+  assert.ok(uncitedPx && uncitedPx.citedExternalRef === false && uncitedPx.severity === "advisory");
+  assert.ok(afterSlashPx && afterSlashPx.citedExternalRef === false && afterSlashPx.severity === "advisory");
+  assert.ok(citedPx && citedPx.citedExternalRef === true && citedPx.severity === "advisory");
+  assert.ok(untrackedHex && untrackedHex.citedExternalRef === false);
+
+  // CLI exits: shadow -> 0, --strict -> 1 (while cited 18px stays advisory!), check/lock/init -> 0
+  const outShadow = [];
+  const codeShadow = runPackCli(
+    ["run-validators", "--checkout", repoDir, "--base", baseSha, "--json"],
+    { stdout: (s) => outShadow.push(s), stderr: () => {} },
+  );
+  assert.equal(codeShadow, 0);
+
+  const outStrict = [];
+  const codeStrict = runPackCli(
+    ["run-validators", "--checkout", repoDir, "--base", baseSha, "--strict", "--json"],
+    { stdout: (s) => outStrict.push(s), stderr: () => {} },
+  );
+  assert.equal(codeStrict, 1);
+  const parsedStrict = JSON.parse(outStrict.join(""));
+  assert.ok(parsedStrict.blockingCount >= 4);
+  const strictTokenFindings = parsedStrict.results.find((r) => r.id === "ui-tokens").findings;
+  assert.equal(strictTokenFindings.find((f) => f.literal === "18px").severity, "advisory");
+  assert.equal(strictTokenFindings.find((f) => f.literal === "#ff5500").severity, "blocking");
+
+  // Confirm shell metacharacters never executed
+  assert.throws(() => readFileSync(sentinelPath, "utf8"), /ENOENT/);
+
+  // CLI lock + check + validate
+  assert.equal(runPackCli(["lock", "--checkout", repoDir], { stdout: () => {}, stderr: () => {} }), 0);
+  assert.equal(runPackCli(["check", "--checkout", repoDir, "--require-lock"], { stdout: () => {}, stderr: () => {} }), 0);
+  assert.equal(runPackCli(["validate", "--checkout", repoDir, "--require-lock"], { stdout: () => {}, stderr: () => {} }), 0);
+
+  // CLI init in a fresh repo creates a locked valid starter pack
+  const freshRepo = join(repoDir, "nested-init-project");
+  mkdirSync(freshRepo, { recursive: true });
+  assert.equal(runPackCli(["init", "--checkout", freshRepo], { stdout: () => {}, stderr: () => {} }), 0);
+  assert.equal(runPackCli(["check", "--checkout", freshRepo, "--require-lock"], { stdout: () => {}, stderr: () => {} }), 0);
+});
