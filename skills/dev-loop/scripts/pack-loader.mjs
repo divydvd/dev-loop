@@ -10,8 +10,8 @@ import { parseArgs } from "node:util";
 export const RESERVED_ROLE_IDS = new Set(["single-reviewer", "arch-correctness", "concurrency-state", "security-privacy", "ui-a11y", "skeptic-judge", "routing"]);
 const PACK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/, SLUG_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ALLOWED_PACK_KEYS = new Set(["schemaVersion", "packId", "version", "description", "bindings", "forgeProvider", "specialistRoles", "validators"]);
-const SECRET_KEY_RE = /(?:^|[_-])(?:secret|password|passwd|api[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key|client[_-]?secret)$/i;
-const SECRET_CAMEL_RE = /(?:Secret|Password|Passwd|ApiKey|AuthToken|AccessToken|PrivateKey|ClientSecret)$/;
+const SECRET_KEY_RE = /(?:^|[_.-])(?:secret|password|passwd|token|authorization|credential|api[_-]?key|account[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key|client[_-]?secret)$/i;
+const SECRET_CAMEL_RE = /(?:Secret|Password|Passwd|Token|Authorization|Credential|ApiKey|AccountKey|AuthToken|AccessToken|PrivateKey|ClientSecret)$/;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$))/g;
 const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)["']?\??\s*(?::=|:|=)\s*)(["'`]?)([^\s"'`,;()]{8,})\2/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
@@ -35,8 +35,7 @@ function normalizeRepoRelPath(raw, field, allowGlob = false) {
   if (!norm || norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) throw packError(`Invalid ${field} (${raw}): absolute paths are forbidden.`);
   const parts = norm.split("/");
   for (const part of parts) {
-    if (!part || part === "." || part === "..") throw packError(`Invalid ${field} (${raw}): '..' and empty segments are forbidden.`);
-    if (!allowGlob && /[*?[\]]/.test(part)) throw packError(`Invalid ${field} (${raw}): wildcards are forbidden.`);
+    if (!part || part === "." || part === ".." || (!allowGlob && /[*?[\]]/.test(part))) throw packError(`Invalid ${field} (${raw}): forbidden path segment.`);
   }
   return parts.join("/");
 }
@@ -44,10 +43,9 @@ function ensureAncestorsContained(realRepoRoot, relPath, label) {
   const prefix = `${realRepoRoot}${sep}`; let cur = realRepoRoot;
   for (const part of relPath.split("/")) {
     cur = join(cur, part); const st = lstatOrNull(cur); if (!st) break;
-    if (st.isSymbolicLink()) {
-      let real; try { real = realpathSync(cur); } catch { throw packError(`Pack path ${label} (${relPath}) has a broken symlink.`); }
-      if (real !== realRepoRoot && !real.startsWith(prefix)) throw packError(`Pack path ${label} (${relPath}) escapes repository root via symlink.`);
-    }
+    if (!st.isSymbolicLink()) continue;
+    let real; try { real = realpathSync(cur); } catch { throw packError(`Pack path ${label} (${relPath}) has a broken symlink.`); }
+    if (real !== realRepoRoot && !real.startsWith(prefix)) throw packError(`Pack path ${label} (${relPath}) escapes repository root via symlink.`);
   }
 }
 function readContainedWorktreeFile(realRepoRoot, relPath, label, allowMissing = false) {
@@ -88,18 +86,20 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile) {
     if (typeof item !== "string" || (i === 0 && !item.trim()) || item.includes("\0") || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(item)) throw packError(`Validator ${id}: '..' traversal or invalid argv[${i}].`);
     if (i === 0) {
       const t = item.trim();
-      if (!t.includes("/") && !t.includes("\\") && !/^[A-Za-z]:/.test(t)) resolvedCmd = t;
-      else if (isAbsolute(t)) {
+      if (!t.includes("/") && !t.includes("\\") && !/^[A-Za-z]:/.test(t)) { resolvedCmd = t; continue; }
+      if (isAbsolute(t)) {
         let binReal = null; try { binReal = realpathSync(t); } catch { binReal = null; }
-        if (binReal === execReal) resolvedCmd = execReal;
-        else { const relFromRoot = relative(realRepoRoot, resolve(t)).replaceAll("\\", "/"); if (!relFromRoot || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) throw packError(`Validator ${id}: argv[0] escapes repository root.`); resolvedCmd = loadScript(relFromRoot, 0); }
-      } else resolvedCmd = loadScript(t, 0);
+        if (binReal === execReal) { resolvedCmd = execReal; continue; }
+        const relFromRoot = relative(realRepoRoot, resolve(t)).replaceAll("\\", "/");
+        if (!relFromRoot || relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) throw packError(`Validator ${id}: argv[0] escapes repository root.`);
+        resolvedCmd = loadScript(relFromRoot, 0); continue;
+      }
+      resolvedCmd = loadScript(t, 0);
     } else if (!item.startsWith("-") && !/[\s$;|&<>`()]/.test(item) && !item.includes("://") && (item.includes("/") || /\.(?:mjs|cjs|js|ts|sh|py)$/i.test(item))) resolvedArgs.push(loadScript(item, i));
     else resolvedArgs.push(item);
   }
   return { localScripts, resolvedExec: { cmd: resolvedCmd, args: resolvedArgs } };
 }
-
 function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, skipLockVerify = false, readFileAtRev = null }) {
   const { manifestRel, lockRel, explicit } = resolvePackLocations(realRepoRoot, packPath);
   const readFile = readFileAtRev ? (rel, lbl, opt = false) => { const c = readFileAtRev(rel); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } return { content: String(c), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt);
@@ -108,22 +108,14 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${e.message}`); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw packError(`Invalid ${manifestRel}: expected JSON object.`);
   for (const k of Object.keys(raw)) if (!ALLOWED_PACK_KEYS.has(k)) throw packError(`Unknown key '${k}' in ${manifestRel}.`);
-  if (raw.schemaVersion !== 1 || typeof raw.packId !== "string" || !PACK_ID_RE.test(raw.packId) || typeof raw.version !== "string" || !raw.version.trim() || (raw.description !== undefined && typeof raw.description !== "string")) {
-    throw packError(`Invalid schemaVersion, packId, version, or description in ${manifestRel}.`);
-  }
+  if (raw.schemaVersion !== 1 || typeof raw.packId !== "string" || !PACK_ID_RE.test(raw.packId) || typeof raw.version !== "string" || !raw.version.trim() || (raw.description !== undefined && typeof raw.description !== "string")) throw packError(`Invalid schemaVersion, packId, version, or description in ${manifestRel}.`);
   const fileHashes = new Map([[manifestRel, sha256Hex(manifestEntry.content)]]), bindings = {};
   if (raw.bindings !== undefined) {
     if (!raw.bindings || typeof raw.bindings !== "object" || Array.isArray(raw.bindings) || Object.keys(raw.bindings).length > 20) throw packError("Invalid bindings (max 20 entries).");
-    for (const [k, v] of Object.entries(raw.bindings)) {
-      if (!k.trim() || !["string", "number", "boolean"].includes(typeof v)) throw packError(`Invalid binding '${k}'.`);
-      bindings[k] = typeof v === "string" ? (SECRET_KEY_RE.test(k) || SECRET_CAMEL_RE.test(k) ? "[REDACTED]" : sanitizeSecretText(v, 240)) : v;
-    }
+    for (const [k, v] of Object.entries(raw.bindings)) { if (!k.trim() || !["string", "number", "boolean"].includes(typeof v)) throw packError(`Invalid binding '${k}'.`); bindings[k] = typeof v === "string" ? (SECRET_KEY_RE.test(k) || SECRET_CAMEL_RE.test(k) ? "[REDACTED]" : sanitizeSecretText(v, 240)) : v; }
   }
   let forgeProvider = null, resolvedForgeProvider = null;
-  if (raw.forgeProvider !== undefined) {
-    forgeProvider = normalizeRepoRelPath(raw.forgeProvider, "forgeProvider");
-    const ff = readFile(forgeProvider, "forgeProvider"); fileHashes.set(forgeProvider, sha256Hex(ff.content)); resolvedForgeProvider = ff.realAbs;
-  }
+  if (raw.forgeProvider !== undefined) { forgeProvider = normalizeRepoRelPath(raw.forgeProvider, "forgeProvider"); const ff = readFile(forgeProvider, "forgeProvider"); fileHashes.set(forgeProvider, sha256Hex(ff.content)); resolvedForgeProvider = ff.realAbs; }
   const specialistRoles = [];
   if (raw.specialistRoles !== undefined) {
     if (!Array.isArray(raw.specialistRoles) || raw.specialistRoles.length > 8) throw packError("Invalid specialistRoles: max 8 roles.");
@@ -134,12 +126,9 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
       seen.add(id);
       const triggerPaths = Array.isArray(r.triggerPaths) ? r.triggerPaths.map((p) => normalizeRepoRelPath(p, `specialistRoles[${id}].triggerPaths`, true)) : [];
       const triggerTokens = Array.isArray(r.triggerTokens) ? r.triggerTokens.map((t) => { if (typeof t !== "string" || !t.trim()) throw packError(`Empty triggerToken in '${id}'.`); return t.trim(); }) : [];
-      if (triggerPaths.length === 0 && triggerTokens.length === 0) throw packError(`specialistRole '${id}' requires triggerPaths or triggerTokens.`);
+      if (!triggerPaths.length && !triggerTokens.length) throw packError(`specialistRole '${id}' requires triggerPaths or triggerTokens.`);
       let checklistPath = null, checklistText = "";
-      if (r.checklistPath !== undefined) {
-        checklistPath = normalizeRepoRelPath(r.checklistPath, `specialistRoles[${id}].checklistPath`);
-        const cf = readFile(checklistPath, `checklistPath (${id})`); fileHashes.set(checklistPath, sha256Hex(cf.content)); checklistText = cf.content;
-      }
+      if (r.checklistPath !== undefined) { checklistPath = normalizeRepoRelPath(r.checklistPath, `specialistRoles[${id}].checklistPath`); const cf = readFile(checklistPath, `checklistPath (${id})`); fileHashes.set(checklistPath, sha256Hex(cf.content)); checklistText = cf.content; }
       specialistRoles.push({ id, focus: sanitizeSecretText(r.focus, 300), triggerPaths, triggerTokens, checklistPath, checklistText });
     }
   }
@@ -176,19 +165,18 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   return { schemaVersion: 1, packId: raw.packId, version: raw.version.trim(), description: raw.description ?? "", packRelPath: manifestRel, lockRelPath: lockRel, lockVerified: Boolean(lockEntry), expectedLock, referencedFiles, bindings, forgeProvider, resolvedForgeProvider, specialistRoles, validators };
 }
 
-export function loadProjectPack({ repoRoot, packPath, requireLock = false, readFileAtRev = null } = {}) {
+export const loadProjectPack = ({ repoRoot, packPath, requireLock = false, readFileAtRev = null } = {}) => {
   if (!repoRoot) throw packError("Missing repoRoot.");
   const parsed = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, requireLock, readFileAtRev });
-  if (!parsed) return null;
-  const { expectedLock: _unused, ...pub } = parsed; return pub;
-}
-export function computePackLock({ repoRoot, packPath } = {}) {
+  if (!parsed) return null; const { expectedLock: _u, ...pub } = parsed; return pub;
+};
+export const computePackLock = ({ repoRoot, packPath } = {}) => {
   if (!repoRoot) throw packError("Missing repoRoot.");
   const parsed = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, skipLockVerify: true });
   if (!parsed) throw packError("Cannot lock pack: .dev-loop/pack.json was not found.");
   return parsed.expectedLock;
-}
-export function writePackLock({ repoRoot, packPath } = {}) {
+};
+export const writePackLock = ({ repoRoot, packPath } = {}) => {
   if (!repoRoot) throw packError("Missing repoRoot.");
   const realRepoRoot = realpathSync(resolve(repoRoot)), parsed = parseAndValidatePack({ realRepoRoot, packPath, skipLockVerify: true });
   if (!parsed) throw packError("Cannot lock pack: .dev-loop/pack.json was not found.");
@@ -197,7 +185,7 @@ export function writePackLock({ repoRoot, packPath } = {}) {
   if (st && (st.isSymbolicLink() || !st.isFile())) throw packError(`Refusing to write lockfile to non-regular path: ${parsed.lockRelPath}`);
   mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(parsed.expectedLock, null, 2)}\n`, "utf8");
   return { lockPath: lockAbs, lock: parsed.expectedLock };
-}
+};
 function stripCommentsForTokens(rawLine, relPath, state) {
   const allowHash = HASH_COMMENT_EXT_RE.test(relPath);
   let out = "", q = "", inBlock = Boolean(state.inBlock), inHtml = Boolean(state.inHtml);
@@ -272,9 +260,9 @@ export function runPackCli(argv = process.argv.slice(2), io = {}) {
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") { stdout(`${PACK_USAGE}\n`); return 0; }
   const sub = argv[0];
   try {
-    const { values, positionals } = parseArgs({ args: argv.slice(1), options: { checkout: { type: "string" }, "repo-root": { type: "string" }, pack: { type: "string" }, base: { type: "string" }, head: { type: "string" }, strict: { type: "boolean" }, "require-lock": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
+    const { values, positionals } = parseArgs({ args: argv.slice(1), options: { dir: { type: "string" }, checkout: { type: "string" }, "repo-root": { type: "string" }, pack: { type: "string" }, base: { type: "string" }, head: { type: "string" }, strict: { type: "boolean" }, "require-lock": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
     if (values.help || positionals.length > 0) { stdout(`${PACK_USAGE}\n`); return 0; }
-    const repoRoot = resolve(baseCwd, values.checkout ?? values["repo-root"] ?? "."), packPath = values.pack, requireLock = Boolean(values["require-lock"]), jsonOut = Boolean(values.json);
+    const repoRoot = resolve(baseCwd, values.dir ?? values.checkout ?? values["repo-root"] ?? "."), packPath = values.pack, requireLock = Boolean(values["require-lock"]), jsonOut = Boolean(values.json);
     if (sub === "init") {
       const realRepoRoot = realpathSync(resolve(repoRoot)), { manifestRel } = resolvePackLocations(realRepoRoot, packPath); ensureAncestorsContained(realRepoRoot, manifestRel, "pack manifest");
       const manifestAbs = join(realRepoRoot, manifestRel); if (lstatOrNull(manifestAbs)) throw packError(`Refusing to overwrite existing ${manifestRel}.`);
