@@ -14,18 +14,31 @@ import {
   detectFixups,
   fetchMergedPrs,
   formatMarkdownReport,
+  invokeForgeProvider,
   isProductionPath,
+  isShallowCheckout,
   mergeIntervals,
   parseSessionEvents,
+  runMetricsCli,
   verifyPrEvidence,
 } from "./collect-metrics.mjs";
+import { runDevLoopCli } from "./dev-loop-cli.mjs";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), `dev-loop-${prefix}-`));
 }
 
+function cleanChildEnv() {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) delete env[key];
+  }
+  return env;
+}
+
 function git(cwd, args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  return execFileSync("git", args, { cwd, env: cleanChildEnv(), encoding: "utf8" }).trim();
 }
 
 function initGitRepo() {
@@ -1195,6 +1208,348 @@ test("T12: trailing newline in view_range output does not mark endLine + 1 as al
     assert.equal(out.perPr[70].duplicateReadRate, 2 / 6);
   } finally {
     rmSync(sessionsDir, { recursive: true, force: true });
+  }
+});
+
+test("M1-T1: shallow clone refuses blame-backed survival and churn while preserving explicit_ref fixups and recording plan unreadability", () => {
+  const originDir = initGitRepo();
+  const shallowParent = makeTempDir("shallow-parent");
+  const shallowDir = join(shallowParent, "shallow");
+  try {
+    mkdirSync(join(originDir, "docs/superpowers/plans"), { recursive: true });
+    writeFileSync(
+      join(originDir, "docs/superpowers/plans/2026-10-20-multi.md"),
+      "# Plan\n### Task 1: A\n### Task 2: B\n### Task 3: C\n### Task 4: D\n",
+    );
+    writeFileSync(join(originDir, "src/feature.js"), "export const a = 1;\nexport const b = 2;\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "feat: mature (#10)"]);
+    const shaMature = git(originDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(originDir, "src/feature.js"), "export const a = 10;\nexport const b = 2;\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "fix: explicit fixup (#11)"]);
+    const sha11 = git(originDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(originDir, "README.md"), "# Example v2\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "docs: post-window tip"]);
+    const shaHead = git(originDir, ["rev-parse", "HEAD"]);
+
+    execFileSync("git", ["clone", "--depth", "1", `file://${originDir}`, shallowDir], {
+      env: cleanChildEnv(),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    assert.equal(isShallowCheckout(originDir), false);
+    assert.equal(isShallowCheckout(shallowDir), true);
+
+    const prs = [
+      {
+        number: 10,
+        title: "feat: mature",
+        body: "",
+        mergedAt: "2026-10-28T10:00:00Z",
+        headRefOid: shaMature,
+        mergeCommit: { oid: shaMature },
+        files: [
+          { path: "docs/superpowers/plans/2026-10-20-multi.md", additions: 5, deletions: 0 },
+          { path: "src/feature.js", additions: 2, deletions: 0 },
+        ],
+      },
+      {
+        number: 11,
+        title: "fix: explicit fixup",
+        body: "Fixes #10",
+        mergedAt: "2026-11-10T10:00:00Z",
+        headRefOid: sha11,
+        mergeCommit: { oid: sha11 },
+        files: [
+          { path: "docs/superpowers/plans/2026-10-20-multi.md", additions: 1, deletions: 0 },
+          { path: "src/feature.js", additions: 1, deletions: 1 },
+        ],
+      },
+    ];
+
+    const survival = computeCodeSurvival([prs[0]], { checkoutDir: shallowDir, targetRef: shaHead });
+    assert.equal(survival.status, "shallow_clone");
+    assert.equal(survival.rate, null);
+    assert.equal(survival.coverage, "unavailable");
+    assert.deepEqual(survival.unknownBecause, ["shallow_clone"]);
+
+    const fixups = detectFixups(prs, { checkoutDir: shallowDir, windowDays: 14 });
+    assert.equal(fixups.status, "shallow_clone");
+    assert.deepEqual(fixups.fixupPrNumbers, [11], "explicit_ref match still works on shallow clone");
+
+    const rep = collectMetrics({
+      repo: "org/app",
+      prs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: shallowDir,
+      targetRef: shaHead,
+    });
+    assert.equal(rep.durability.codeSurvival.status, "shallow_clone");
+    assert.equal(rep.durability.codeSurvival.coverage, "unavailable");
+    assert.equal(rep.durability.fixupStatus, "shallow_clone");
+    assert.equal(rep.durability.fixupPrCount, 1);
+    assert.equal(rep.durability.coverage, "partial");
+    assert.ok(rep.durability.unknownBecause.includes("shallow_clone"));
+    assert.ok(rep.routeBuckets.small.unknownBecause.includes("shallow_clone_plan_unreadable"));
+  } finally {
+    rmSync(originDir, { recursive: true, force: true });
+    rmSync(shallowParent, { recursive: true, force: true });
+  }
+});
+
+test("M1-T2: collectMetrics attaches additive coverage and unknownBecause across complete, partial, and unavailable inputs", () => {
+  const dir = initGitRepo();
+  const sessionsDir = makeTempDir("sessions-m1-t2");
+  try {
+    writeFileSync(join(dir, "src/feature.js"), "export const x = 1;\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "feat: mature (#1)"]);
+    const sha1 = git(dir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(dir, "src/next.js"), "export const y = 2;\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "feat: in-window (#2)"]);
+    const sha2 = git(dir, ["rev-parse", "HEAD"]);
+
+    const sDir = join(sessionsDir, "s-1");
+    mkdirSync(sDir, { recursive: true });
+    writeFileSync(join(sDir, "workspace.yaml"), "id: s-1\nrepository: org/app\ncreated_at: 2026-11-10T08:00:00Z\n");
+    writeFileSync(
+      join(sDir, "events.jsonl"),
+      [
+        JSON.stringify({ timestamp: "2026-11-10T08:00:00Z", type: "assistant.turn_start", data: { turnId: "1" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "assistant.message", data: { content: "Opened https://github.com/org/app/pull/2" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "assistant.turn_end", data: { turnId: "1" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "session.usage_checkpoint", data: { totalNanoAiu: 1000 } }),
+      ].join("\n") + "\n",
+    );
+
+    const ledgerPath = join(sessionsDir, "ledger.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        units: {
+          "org/app#2": {
+            repo: "org/app",
+            pr: 2,
+            evidence: [{ kind: "validated", sha: sha2, text: "npm test pass" }],
+          },
+        },
+        validations: [],
+      }),
+    );
+
+    const basePrs = [
+      {
+        number: 1,
+        title: "feat: mature",
+        body: "",
+        url: "https://github.com/org/app/pull/1",
+        createdAt: "2026-10-28T09:00:00Z",
+        mergedAt: "2026-10-28T10:00:00Z",
+        headRefOid: sha1,
+        mergeCommit: { oid: sha1 },
+        commits: [{ committedDate: "2026-10-28T08:55:00Z" }],
+        files: [{ path: "src/feature.js", additions: 1, deletions: 0 }],
+      },
+      {
+        number: 2,
+        title: "feat: in-window",
+        body: "",
+        url: "https://github.com/org/app/pull/2",
+        createdAt: "2026-11-10T09:00:00Z",
+        mergedAt: "2026-11-10T10:00:00Z",
+        headRefOid: sha2,
+        mergeCommit: { oid: sha2 },
+        commits: [{ committedDate: "2026-11-10T08:55:00Z" }],
+        files: [{ path: "src/next.js", additions: 1, deletions: 0 }],
+      },
+    ];
+
+    const completeRep = collectMetrics({
+      repo: "org/app",
+      prs: basePrs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.deepEqual(completeRep.coverageSummary, { coverage: "complete", unknownBecause: [] });
+    assert.equal(completeRep.durability.coverage, "complete");
+    assert.equal(completeRep.verification.coverage, "complete");
+    assert.equal(completeRep.autonomy.coverage, "complete");
+    assert.equal(completeRep.durableFirstPassYield.coverage, "complete");
+    assert.equal(completeRep.routeBuckets.small.coverage, "complete");
+    assert.match(formatMarkdownReport(completeRep), /\[coverage: complete\]/);
+
+    const partialPrs = [basePrs[0], { ...basePrs[1], filesTruncated: true }];
+    const partialRep = collectMetrics({
+      repo: "org/app",
+      prs: partialPrs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(partialRep.coverageSummary.coverage, "partial");
+    assert.ok(partialRep.coverageSummary.unknownBecause.includes("files_truncated"));
+    assert.equal(partialRep.verification.coverage, "partial");
+    assert.match(formatMarkdownReport(partialRep), /\[coverage: partial — [^\]]*files_truncated[^\]]*\]/);
+
+    const unavailRep = collectMetrics({
+      repo: "org/app",
+      prs: basePrs,
+      prsTruncated: true,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(unavailRep.coverageSummary.coverage, "unavailable");
+    assert.deepEqual(unavailRep.coverageSummary.unknownBecause, ["prs_truncated"]);
+    assert.match(formatMarkdownReport(unavailRep), /\[coverage: unavailable — prs_truncated\]/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(sessionsDir, { recursive: true, force: true });
+  }
+});
+
+test("M1-T3 & M1-T4: --forge-provider executes external provider script safely via runMetricsCli and runDevLoopCli and rejects invalid flags", () => {
+  const dir = makeTempDir("forge-provider");
+  try {
+    const argvLogPath = join(dir, "argv.json");
+    const providerScript = join(dir, "mock-ado-provider.mjs");
+    writeFileSync(
+      providerScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+        "process.stdout.write(JSON.stringify({",
+        "  truncated: true,",
+        "  prs: [{",
+        '    number: 88,',
+        '    title: "feat: ado pr",',
+        '    body: "",',
+        '    url: "https://dev.azure.com/acme/app/_git/app/pullrequest/88",',
+        '    createdAt: "2026-12-03T09:00:00.000Z",',
+        '    mergedAt: "2026-12-03T10:00:00.000Z",',
+        '    headRefOid: "0123456789abcdef0123456789abcdef01234567",',
+        '    mergeCommit: { oid: "0123456789abcdef0123456789abcdef01234567" },',
+        '    files: [{ path: "README.md", additions: 2, deletions: 0 }],',
+        '    commits: [{ committedDate: "2026-12-03T08:55:00.000Z" }]',
+        "  }]",
+        "}));",
+      ].join("\n"),
+    );
+
+    const directOut = invokeForgeProvider(providerScript, {
+      repo: "acme/app",
+      fromIso: "2026-12-01T00:00:00.000Z",
+      toIso: "2026-12-08T00:00:00.000Z",
+      cutoffMs: Date.parse("2026-11-03T00:00:00.000Z"),
+      cwd: dir,
+    });
+    assert.equal(directOut.length, 1);
+    assert.equal(directOut.truncated, true);
+
+    const lines = [];
+    const errs = [];
+    const code = runDevLoopCli(
+      [
+        "metrics",
+        "--repo",
+        "acme/app",
+        "--from",
+        "2026-12-01T00:00:00.000Z",
+        "--to",
+        "2026-12-08T00:00:00.000Z",
+        "--forge-provider",
+        providerScript,
+        "--checkout",
+        join(dir, "no-git"),
+        "--sessions-dir",
+        join(dir, "no-sessions"),
+        "--ledger-dir",
+        join(dir, "no-ledger"),
+        "--format",
+        "json",
+      ],
+      { stdout: (l) => lines.push(l), stderr: (l) => errs.push(l) },
+    );
+    assert.equal(code, 0, `expected exit 0, got stderr: ${errs.join("\n")}`);
+    const receivedArgv = JSON.parse(execFileSync(process.execPath, ["-e", `import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(${JSON.stringify(argvLogPath)}, "utf8"));`], { encoding: "utf8" }));
+    assert.deepEqual(receivedArgv, [
+      "--op",
+      "merged-prs",
+      "--repo",
+      "acme/app",
+      "--from",
+      "2026-12-01T00:00:00.000Z",
+      "--to",
+      "2026-12-08T00:00:00.000Z",
+      "--cutoff",
+      "2026-11-03T00:00:00.000Z",
+    ]);
+    const parsedReport = JSON.parse(lines.join("\n"));
+    assert.equal(parsedReport.mergedPrCount, 1);
+    assert.equal(parsedReport.prsTruncated, true);
+    assert.equal(parsedReport.coverageSummary.coverage, "unavailable");
+
+    // Help advertises --forge-provider
+    const helpLines = [];
+    assert.equal(runMetricsCli(["--help"], { stdout: (l) => helpLines.push(l), stderr: () => {} }), 0);
+    assert.match(helpLines.join("\n"), /--forge-provider/);
+
+    // Reject --prs-file + --forge-provider together
+    const conflictErrs = [];
+    assert.equal(
+      runMetricsCli(["--prs-file", join(dir, "a.json"), "--forge-provider", providerScript], {
+        stdout: () => {},
+        stderr: (l) => conflictErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(conflictErrs.join("\n"), /dev-loop metrics error:/);
+
+    // Reject missing provider or flag-like provider path
+    for (const badPath of [join(dir, "does-not-exist.mjs"), "-malicious"]) {
+      const badErrs = [];
+      assert.equal(
+        runMetricsCli(["--repo", "acme/app", "--forge-provider", badPath], {
+          stdout: () => {},
+          stderr: (l) => badErrs.push(l),
+        }),
+        1,
+      );
+      assert.match(badErrs.join("\n"), /dev-loop metrics error:/);
+    }
+
+    // Reject malformed JSON output from provider
+    const brokenScript = join(dir, "broken.mjs");
+    writeFileSync(brokenScript, 'process.stdout.write("not-json");\n');
+    const brokenErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", brokenScript], {
+        stdout: () => {},
+        stderr: (l) => brokenErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(brokenErrs.join("\n"), /dev-loop metrics error:/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
