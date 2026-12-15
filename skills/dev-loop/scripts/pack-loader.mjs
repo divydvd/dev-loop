@@ -66,7 +66,7 @@ export function globToRegExp(globPattern) {
   for (let i = 0; i < norm.length; i += 1) { const ch = norm[i]; if (ch === "*" && norm[i + 1] === "*") { rx += norm[i + 2] === "/" ? "(?:.*/)?" : ".*"; i += norm[i + 2] === "/" ? 2 : 1; } else rx += ch === "*" ? "[^/]*" : ch === "?" ? "[^/]" : "+.^$|()[]{}\\".includes(ch) ? `\\${ch}` : ch; }
   return new RegExp(`${rx}$`);
 }
-function validateCommandArgv(argv, id, realRepoRoot, readFile) {
+function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false) {
   if (!Array.isArray(argv) || argv.length === 0 || argv.length > 32) throw packError(`Validator ${id}: invalid argv.`);
   const localScripts = [], resolvedArgs = [], execReal = realpathSync(process.execPath);
   const loadScript = (relRaw, idx) => { const relNorm = normalizeRepoRelPath(relRaw, `validators[${id}].argv[${idx}]`), loaded = readFile(relNorm, `validator script (${id})`); localScripts.push({ relPath: relNorm, bytes: loaded.bytes }); return loaded.realAbs ?? join(realRepoRoot, relNorm); };
@@ -102,13 +102,12 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile) {
       const cand = (item.match(/^--?[A-Za-z0-9_-]+=(.+)$/)?.[1] ?? item).trim();
       if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) {
         const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`);
-        if (!lstatOrNull(join(realRepoRoot, r))?.isDirectory()) { const f = readFile(r, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: r, bytes: f.bytes }); }
+        if (isRev || !lstatOrNull(join(realRepoRoot, r))?.isDirectory()) { const f = readFile(r, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: r, bytes: f.bytes }); }
       } else if (!item.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) {
         const norm = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
         if (norm && !norm.split("/").some((p) => !p || p === "." || p === "..")) {
-          ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs);
-          if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } }
-          else { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
+          if (isRev) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
+          else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
         }
       }
     }
@@ -154,7 +153,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
       const id = String(v?.id ?? ""), mode = v?.mode ?? "shadow"; if (!v || Array.isArray(v) || !SLUG_ID_RE.test(id) || seen.has(id) || (mode !== "shadow" && mode !== "strict")) throw packError(`Invalid validator '${id}'.`);
       seen.add(id);
       if (v.kind === "design-token-literals") { if (!Array.isArray(v.includePaths) || !v.includePaths.length) throw packError(`Validator '${id}' requires includePaths.`); validators.push({ id, kind: v.kind, mode, includePaths: v.includePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].includePaths`, true)), excludePaths: Array.isArray(v.excludePaths) ? v.excludePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].excludePaths`, true)) : [] }); }
-      else if (v.kind === "command") { const { localScripts, resolvedExec } = validateCommandArgv(v.argv, id, realRepoRoot, readFile); for (const s of localScripts) fileHashes.set(s.relPath, sha256Hex(s.bytes)); validators.push({ id, kind: v.kind, mode, argv: [...v.argv], localScripts: localScripts.map((s) => s.relPath), resolvedExec }); }
+      else if (v.kind === "command") { const { localScripts, resolvedExec } = validateCommandArgv(v.argv, id, realRepoRoot, readFile, Boolean(readFileAtRev)); for (const s of localScripts) fileHashes.set(s.relPath, sha256Hex(s.bytes)); validators.push({ id, kind: v.kind, mode, argv: [...v.argv], localScripts: localScripts.map((s) => s.relPath), resolvedExec }); }
       else throw packError(`Validator '${id}': unsupported kind '${v.kind}'.`);
     }
   }

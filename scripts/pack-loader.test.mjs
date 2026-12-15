@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -664,6 +665,37 @@ test("M3-CCR1: extensionless interpreter entry points, non-string secret binding
   const interpLock = writePackLock({ repoRoot: repoDir, packPath: ".dev-loop/interp/pack.json" }).lock;
   assert.ok(Object.hasOwn(interpLock.files, "scripts/ok.ts"), "deno/bun/python/ruby entry script must be hashed in pack.lock.json");
   assert.ok(Object.hasOwn(interpLock.files, "README.md") && Object.hasOwn(interpLock.files, "scripts/ok.sh"), "both operand and secondary script must be hashed in pack.lock.json");
+
+  // Revision-backed loadProjectPack must use readFileAtRev (not live worktree directory state) for post-entry file operands
+  mkdirSync(join(repoDir, "cfg-live-clash"), { recursive: true });
+  const revManifest = JSON.stringify({
+    schemaVersion: 1,
+    packId: "rev-pack",
+    version: "1.0.0",
+    validators: [{ id: "two-arg", kind: "command", argv: ["node", "README.md", "cfg-live-clash"] }],
+  });
+  const shaHex = (s) => createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
+  const revFiles = new Map([
+    [".dev-loop/pack.json", revManifest],
+    ["README.md", "# readme\n"],
+    ["cfg-live-clash", "export default 1;\n"],
+    [
+      ".dev-loop/pack.lock.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "rev-pack",
+        files: {
+          ".dev-loop/pack.json": shaHex(revManifest),
+          "README.md": shaHex("# readme\n"),
+          "cfg-live-clash": shaHex("export default 1;\n"),
+        },
+      }),
+    ],
+  ]);
+  assert.equal(
+    loadProjectPack({ repoRoot: repoDir, requireLock: true, readFileAtRev: (rel) => revFiles.get(rel) ?? null }).packId,
+    "rev-pack",
+  );
   for (const badArgv of [
     ["bash", "-euc", "echo nope"],
     ["php", "-r", "echo 1;"],
