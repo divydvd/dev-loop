@@ -12,16 +12,16 @@ const ALLOWED_PACK_KEYS = new Set(["schemaVersion", "packId", "version", "descri
 const SECRET_KEY_RE = /(?:^|[_.-])(?:secret|password|passwd|token|authorization|credential|api[_-]?key|account[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key|client[_-]?secret)$/i;
 const SECRET_CAMEL_RE = /(?:Secret|Password|Passwd|Token|Authorization|Credential|ApiKey|AccountKey|AuthToken|AccessToken|PrivateKey|ClientSecret)$/;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$))/g;
-const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)["']?\??\s*(?::=|:|=)\s*)(["'`]?)([^\s"'`,;()]{8,})\2/gi;
+const BEARER_SECRET_RE = /\b(Bearer|Basic)(\s+)((?:\\"(?:\\\\\\\\|\\\\\\"|\\\\(?!\\|")|\\[^"\\]|[^"\\])+(?:\\")?|\\'(?:\\\\\\\\|\\\\\\'|\\\\(?!\\|')|\\[^'\\]|[^'\\])+(?:\\')?|\\`(?:\\\\\\\\|\\\\\\`|\\\\(?!\\|`)|\\[^`\\]|[^`\\])+(?:\\`)?|"(?:\\.|\\$|[^"\\])+"?|'(?:\\.|\\$|[^'\\])+'?|`(?:\\.|\\$|[^`\\])+`?|[^\s"'`,;()]{8,}))/gi, LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|private[_-]?key|secret|token|password|passwd|authorization)(?:\\?["'`])?\??\s*(?::=|:|=)\s*)((?:\\"(?:\\\\\\\\|\\\\\\"|\\\\(?!\\|")|\\[^"\\]|[^"\\])+(?:\\")?|\\'(?:\\\\\\\\|\\\\\\'|\\\\(?!\\|')|\\[^'\\]|[^'\\])+(?:\\')?|\\`(?:\\\\\\\\|\\\\\\`|\\\\(?!\\|`)|\\[^`\\]|[^`\\])+(?:\\`)?|"(?:\\.|\\$|[^"\\])+"?|'(?:\\.|\\$|[^'\\])+'?|`(?:\\.|\\$|[^`\\])+`?|[^\s"'`,;()]{8,}))/gi;
 const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i, TOKEN_FILE_RE = /(?:^|\/|[-_.])(?:tokens?|themes?|palettes?)(?:[-_.]|\.[A-Za-z0-9]+$|$)/i;
 const HASH_COMMENT_EXT_RE = /\.(?:py|pyi|sh|bash|zsh|rb|ya?ml|toml|conf|ini)$/i, INTERP_RE = /^(?:node|nodejs|deno|bun|tsx|ts-node|sh|bash|zsh|dash|ksh|python(?:\d+(?:\.\d+)?)?|py|ruby|perl|php)(?:\.exe)?$/i;
 const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g, PX_LITERAL_RE = /\b\d+px\b/g;
 const packError = (msg, exitCode = 2) => Object.assign(new Error(msg), { exitCode }), sha256Hex = (b) => createHash("sha256").update(b).digest("hex"), cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
+const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } }, wrapSecret = (lhs, val) => { const q = /^\\["'`]/.test(val) ? val.slice(0, 2) : /^["'`]/.test(val) ? val[0] : ""; return `${lhs}${q}[REDACTED]${q}`; };
 const sanitizedSubprocessEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), ...extra });
 const runGit = (cwd, args) => execFileSync("git", ["-c", "core.quotepath=false", ...args], { cwd, env: sanitizedSubprocessEnv(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 export function sanitizeSecretText(raw, maxChars = 240) {
-  const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim().replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(LABELED_SECRET_RE, (_m, lhs, q) => `${lhs}${q}[REDACTED]${q}`);
+  const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim().replace(RAW_SECRET_RE, "[REDACTED]").replace(BEARER_SECRET_RE, (_m, kw, sp, val) => wrapSecret(`${kw}${sp}`, val)).replace(LABELED_SECRET_RE, (_m, lhs, val) => wrapSecret(lhs, val));
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 function normalizeRepoRelPath(raw, field, allowGlob = false) {

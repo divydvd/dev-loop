@@ -12,6 +12,7 @@ import {
   loadProjectPack,
   runPackCli,
   runPackValidators,
+  sanitizeSecretText,
   writePackLock,
 } from "../skills/dev-loop/scripts/pack-loader.mjs";
 
@@ -1016,6 +1017,71 @@ test("M3-CCR3: absolute directory symlink ancestor escape, hard-linked pack.lock
     const hexFinding = findings.find((f) => f.file === "src/ui/TextconvCard.tsx" && f.literal === "#112233");
     assert.ok(hexFinding && hexFinding.line === 2 && hexFinding.severity === "blocking");
   });
+});
+
+test("M3-CCR4: redacts quoted credential values with whitespace and escaped quotes in non-secret bindings in O(N) time", (t) => {
+  const { repoDir } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "ccr4-pack",
+        version: "1.0.0",
+        bindings: {
+          connection: 'host=db password="correct horse \\"battery\\" staple" mode=ro',
+          dsn: "host=db password='correct horse \\'battery\\' staple' mode=ro",
+          backtickConn: "host=db api_key=`correct horse \\`battery\\` staple` mode=ro",
+          multiConn: 'user=svc secret="phrase with slash\\\\" token=unquoted_secret_token_99 mode=rw',
+          emptyThenReal: 'password="" secret="correct horse battery staple" mode=ro',
+          shortQuoted: 'host=db passwd="s3cr3t" mode=ro',
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const pack = loadProjectPack({ repoRoot: repoDir });
+  assert.equal(pack.bindings.connection, 'host=db password="[REDACTED]" mode=ro');
+  assert.equal(pack.bindings.dsn, "host=db password='[REDACTED]' mode=ro");
+  assert.equal(pack.bindings.backtickConn, "host=db api_key=`[REDACTED]` mode=ro");
+  assert.equal(pack.bindings.multiConn, 'user=svc secret="[REDACTED]" token=[REDACTED] mode=rw');
+  assert.equal(pack.bindings.emptyThenReal, 'password="" secret="[REDACTED]" mode=ro');
+  assert.equal(pack.bindings.shortQuoted, 'host=db passwd="[REDACTED]" mode=ro');
+
+  assert.equal(
+    sanitizeSecretText('{"host":"db","password":"correct horse \\"battery\\" staple","mode":"ro"}'),
+    '{"host":"db","password":"[REDACTED]","mode":"ro"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ conn: 'host=db password="correct horse \\"battery\\" staple" mode=ro' })),
+    '{"conn":"host=db password=\\"[REDACTED]\\" mode=ro"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ conn: 'host=db password="slash\\\\" mode=ro' })),
+    '{"conn":"host=db password=\\"[REDACTED]\\" mode=ro"}',
+  );
+  assert.equal(
+    sanitizeSecretText('Authorization: Bearer "correct horse \\"battery\\" staple"'),
+    'Authorization: Bearer "[REDACTED]"',
+  );
+  assert.equal(
+    sanitizeSecretText('host=db password="unclosed secret phrase with spaces', 240),
+    'host=db password="[REDACTED]"',
+  );
+
+  const t0 = performance.now();
+  for (const adv of [
+    `password="${"correct horse ".repeat(5000)}`,
+    `${'password="" '.repeat(5000)}`,
+    `connection=${"token_".repeat(20000)}`,
+  ]) {
+    sanitizeSecretText(adv);
+  }
+  assert.ok(performance.now() - t0 < 100, "sanitizeSecretText must stay linear-time on adversarial inputs");
 });
 
 
