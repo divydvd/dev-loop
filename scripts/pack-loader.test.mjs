@@ -1192,10 +1192,20 @@ test("M3-MERGE-R1: writePackLock replaces pack.lock.json atomically and sanitize
     assert.equal(readFileSync(lockPath, "utf8"), v101Bytes);
   }
 
-  // Pre-truncation URL userinfo and GitLab glpat- redaction
+  // Pre-truncation URL userinfo (including >4KB passwords and apostrophes) and GitLab glpat- redaction
   const boundaryUrl = `${"x".repeat(366)} https://svc:BoundaryLeakSecret99@gitlab.corp.internal/api/v4/projects`;
   const sanitizedUrl = sanitizeSecretText(boundaryUrl, 400);
   assert.ok(!sanitizedUrl.includes("Bounda"), `leaked boundary URL password: ${sanitizedUrl}`);
+  const hugeUrl = `${"x".repeat(366)} https://svc:${"BoundaryLeakSecret99".repeat(300)}@gitlab.corp.internal/api`;
+  assert.ok(!sanitizeSecretText(hugeUrl, 400).includes("Bounda"), "must redact >4KB URL password before input slice");
+  assert.equal(
+    sanitizeSecretText("https://svc:p'assSecret99@gitlab.corp.internal/api"),
+    "https://[REDACTED]@gitlab.corp.internal/api",
+  );
+  assert.equal(
+    sanitizeSecretText('{"url":"https://svc:p\'assSecret99@gitlab.corp.internal/api"}'),
+    '{"url":"https://[REDACTED]@gitlab.corp.internal/api"}',
+  );
   assert.equal(
     sanitizeSecretText("GitLab error: glpat-AbCdEfGhIjKlMnOpQrSt1234 rejected"),
     "GitLab error: [REDACTED] rejected",
