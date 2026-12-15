@@ -317,15 +317,14 @@ const extractPrFileSet = (pr) => new Set(
 const indentWidth = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "  ").length;
 const isAtxHeading = (line) => /^\s*#{1,6}(?:\s|$)/.test(line);
 
-const STANDALONE_DIRECTIVE_LINE_RE = /^[ \t]*<\/?(?:system(?:[-_][\w-]+)?|hard[-_]gate|extremely[-_]important|subagent[-_]stop|developer(?:[-_][\w-]+)?|assistant(?:[-_][\w-]+)?|user(?:[-_][\w-]+)?|instruction(?:s|[-_][\w-]+)?|prompt(?:[-_][\w-]+)?|override(?:[-_][\w-]+)?|rule[-_]miner(?:[-_][\w-]+)?)\b[^>]*>[ \t]*(?:\n|$)/gim;
+const STANDALONE_META_LINE_RE = /^[ \t]*(?:(?:<!--(?:(?!-->)[\s\S])*-->|<\/?(?:system(?:[-_][\w-]+)?|hard[-_]gate|extremely[-_]important|subagent[-_]stop|developer(?:[-_][\w-]+)?|assistant(?:[-_][\w-]+)?|user(?:[-_][\w-]+)?|instruction(?:s|[-_][\w-]+)?|prompt(?:[-_][\w-]+)?|override(?:[-_][\w-]+)?|rule[-_]miner(?:[-_][\w-]+)?)\b[^>]*>)[ \t]*)+(?:\n|$)/gim;
 const CODE_SPAN_RE = /(?<!`)(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)/g;
 
 function precleanPrBody(rawText) {
   let cleaned = String(rawText || "").replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ""), prev;
   do {
     prev = cleaned;
-    cleaned = cleaned.replace(/^[ \t]*<!--(?:(?!-->)[\s\S])*-->[ \t]*(?:\n|$)/gm, "").replace(STANDALONE_DIRECTIVE_LINE_RE, "")
-      .replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "").replace(DIRECTIVE_TAG_RE, "");
+    cleaned = cleaned.replace(STANDALONE_META_LINE_RE, "").replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "").replace(DIRECTIVE_TAG_RE, "");
   } while (cleaned !== prev);
   return cleaned;
 }
@@ -344,7 +343,7 @@ function stripPrBodyMetaBlocks(rawText) {
 function extractPrBodyRebuttals(pr, activeRules) {
   const rebuttals = [], deferredPaths = [], prFilesSet = extractPrFileSet(pr);
   let deferredCount = 0;
-  const stripRange = (s) => s.replace(/(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)$/i, "").replace(/^\.\//, "").trim();
+  const stripRange = (s) => s.replace(/^[\s`]+|[\s`]+$/g, "").replace(/(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)$/i, "").replace(/^\.\//, "").trim();
   const isLikelyRepoPath = (p) =>
     p.includes("/") && !/\s/.test(p) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p) && (prFilesSet.has(p) || /\.[a-z][a-z0-9]{0,9}$/i.test(p));
   const lines = precleanPrBody(pr.body || "").split("\n");
@@ -364,7 +363,7 @@ function extractPrBodyRebuttals(pr, activeRules) {
       if (!sanitized || /^(?:none\.?|n\/a|<each\b.*>|-)$/i.test(sanitized)) continue;
       const unbackticked = sanitized.replace(CODE_SPAN_RE, " ").replace(/[a-z][a-z0-9+.-]*:\/\/[^\s<>`]+/gi, " ");
       const candidates = [
-        ...[...sanitized.matchAll(CODE_SPAN_RE)].map((x) => x[2].trim()),
+        ...[...sanitized.matchAll(CODE_SPAN_RE)].flatMap((x) => [x[2], ...[...x[2].matchAll(/`([^`\n]+)`/g)].map((k) => k[1])]),
         ...[...unbackticked.matchAll(/(?<![:\w/])([\w./-]+\.[a-z0-9]{1,10})(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)?/gi)].map((x) => x[1]),
       ].map(stripRange).filter((p) => isLikelyRepoPath(p) && isProductionPath(p));
       const detectedPath = candidates.find((p) => prFilesSet.has(p)) || candidates[0] || null;
