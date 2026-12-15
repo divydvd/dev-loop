@@ -370,16 +370,21 @@ function extractPrBodyRebuttals(pr, activeRules) {
   return { rebuttals, deferredCount, deferredPaths };
 }
 
-const REBUTTAL_STOP_RE = /^(?:(?:r|c)-\d+|design|designed|intentional(?:ly)?|invariant|verified|caller|handled|already|checked|guarded|because|satisfied|fixes|context|with|from|that|this|into|when|where|only|does|should|missing|route|check)$/i;
+const GENERIC_CODE_RE = /^(?:(?:r|c)-\d+|get|post|put|patch|delete|head|options|true|false|null|void|async|await|const|let|var)$/;
+const REBUTTAL_STOP_RE = /^(?:(?:r|c)-\d+|design|designed|intentional(?:ly)?|invariant|verified|caller|handled|already|checked|guarded|because|satisfied|fixes|context|with|from|that|this|into|when|where|only|does|should|missing|route|check|line|lines)$/i;
 function sameRebuttalFinding(inl, b, ruleTriggerSet) {
   if (inl.commentId && b.body.includes(String(inl.commentId))) return true;
   const sig = (e) => {
     const raw = `${e.body || ""}\n${e.rebuttalBody || ""}`, pLow = String(e.path || "").toLowerCase();
-    const codes = new Set([...raw.matchAll(CODE_SPAN_RE)].map((m) => m[2].trim().toLowerCase()).filter((t) => t && !t.includes("/") && t !== pLow && !/^(?:r|c)-\d+$/.test(t) && !ruleTriggerSet?.has(t)));
-    return { codes, words: new Set((pLow ? raw.toLowerCase().split(pLow).join(" ") : raw.toLowerCase()).match(/[a-z0-9_]{4,}/g)?.filter((w) => !REBUTTAL_STOP_RE.test(w)) || []) };
+    const codes = new Set([...raw.matchAll(CODE_SPAN_RE)].map((m) => m[2].trim().toLowerCase()).filter((t) => t && !t.includes("/") && t !== pLow && !GENERIC_CODE_RE.test(t) && !ruleTriggerSet?.has(t)));
+    return { codes, words: new Set((pLow ? raw.toLowerCase().split(pLow).join(" ") : raw.toLowerCase()).match(/[a-z][a-z0-9_]{3,}/g)?.filter((w) => !REBUTTAL_STOP_RE.test(w)) || []) };
   };
-  const a = sig(inl), c = sig(b);
-  return (a.codes.size > 0 && c.codes.size > 0) ? [...c.codes].some((t) => a.codes.has(t)) : [...c.words].some((w) => a.words.has(w));
+  const a = sig(inl), c = sig(b), minCodes = Math.min(a.codes.size, c.codes.size);
+  if (minCodes > 0) return [...c.codes].filter((t) => a.codes.has(t)).length === minCodes;
+  const [codeSet, wordSet] = a.codes.size ? [a.codes, c.words] : [c.codes, a.words];
+  if (codeSet.size > 0 && ![...codeSet].every((t) => wordSet.has(t))) return false;
+  const minWords = Math.min(a.words.size, c.words.size);
+  return minWords >= 2 && [...c.words].filter((w) => a.words.has(w)).length / minWords >= 0.6;
 }
 
 function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRules, execGit }) {
@@ -531,7 +536,9 @@ function extractProdDiffForCommit({ checkoutDir, commitSha, prodFiles, execGit }
   } catch { return { text: "", lineCount: 0, truncated: false, prodFiles: resolved }; }
 }
 
-const UNREVIEWED_CLAUSE_RE = /\b(?:unreviewed|not\s+reviewed|without\s+(?:\w+\s+)?review|no\s+(?:\w+\s+)?review|harmless|exempt|unavailable)\b/i;
+const UNREVIEWED_CLAUSE_RE = /\b(?:unreviewed|(?:not|never)(?:\s+\w+){0,2}\s+review(?:ed)?|without\s+(?:\w+\s+)?review|no\s+(?:\w+\s+)?review|pending|await(?:s|ing)?|needs?\s+(?:\w+\s+)?review|requires?\s+(?:\w+\s+)?review|harmless|exempt|unavailable)\b/i;
+const splitReviewClauses = (raw) => String(raw || "").split(/[;\n]/).flatMap((seg) => seg.split(/,(?=\s*(?:then\b|plus\b)|[^;\n]*\b[0-9a-f]{7,40}\b)/i)
+  .reduce((acc, p) => (acc.length && !/\b[0-9a-f]{7,40}\b/i.test(acc[acc.length - 1]) && !/^\s*then\b/i.test(p) ? (acc[acc.length - 1] += `,${p}`, acc) : (acc.push(p), acc)), []));
 function pickCommitShaFromText(rawText) {
   const stripped = String(rawText || "").replace(/<!--[\s\S]*?-->/g, " ").replace(/`?WORKTREE:[0-9a-f]{7,64}`?/gi, " ");
   const ticked = [...stripped.matchAll(/`([0-9a-f]{7,40})`/gi)].map((m) => m[1]).filter((s) => !PURE_HEX_WORD_RE.test(s));
@@ -544,10 +551,9 @@ export function extractReviewedHeadSha(prBody) {
   const cleaned = String(prBody).replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
   const tableMatch = cleaned.match(/^\s*\|\s*Reviewed\s+(?:commit|head)\s*\|\s*([^|\n]+)\|/im);
   if (tableMatch) {
-    let sha = pickCommitShaFromText(tableMatch[1]);
+    let sha = pickCommitShaFromText(splitReviewClauses(tableMatch[1]).filter((c) => !UNREVIEWED_CLAUSE_RE.test(c)).join(" "));
     const afterMatch = cleaned.match(/^\s*\|\s*Changes\s+after\s+review\s*\|\s*([^|\n]+)\|/im);
-    for (const rawClause of afterMatch ? afterMatch[1].split(/[;\n]/) : []) {
-      const clause = rawClause.replace(/,(?:\s+(?:plus|and))?[^,]*\b(?:harmless|unreviewed|not\s+reviewed|exempt)\b.*$/i, "");
+    for (const clause of afterMatch ? splitReviewClauses(afterMatch[1]) : []) {
       if (/\b(?:review(?:ed)?|single-reviewer|skeptic-judge)\b/i.test(clause) && !UNREVIEWED_CLAUSE_RE.test(clause)) sha = pickCommitShaFromText(clause) || sha;
     }
     return sha;

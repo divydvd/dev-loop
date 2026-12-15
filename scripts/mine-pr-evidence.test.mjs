@@ -2443,6 +2443,28 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
     ),
     "2222222b",
   );
+  for (const pendingClause of [
+    "Unreviewed tweak at `2222222b`",
+    "Follow-up review pending at `2222222b`",
+    "not yet reviewed at `2222222b`",
+    "awaits review at `2222222b`",
+    "needs review at `2222222b`",
+    "Follow-up review at `2222222b`, pending",
+  ]) {
+    assert.equal(
+      extractReviewedHeadSha(
+        [
+          "### Independent agent review",
+          "| Item | Evidence |",
+          "| --- | --- |",
+          "| Reviewed commit | `1111111a` |",
+          `| Changes after review | ${pendingClause} |`,
+        ].join("\n"),
+      ),
+      "1111111a",
+      `expected 1111111a for pending/incomplete clause: ${pendingClause}`,
+    );
+  }
   assert.equal(
     extractReviewedHeadSha(
       [
@@ -2450,10 +2472,22 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
         "| Item | Evidence |",
         "| --- | --- |",
         "| Reviewed commit | `1111111a` |",
-        "| Changes after review | Unreviewed tweak at `2222222b` |",
+        "| Changes after review | Unreviewed edit at `b0cc3740`, then follow-up review passed at `b0cc3740` |",
       ].join("\n"),
     ),
-    "1111111a",
+    "b0cc3740",
+  );
+  assert.equal(
+    extractReviewedHeadSha(
+      [
+        "### Independent agent review",
+        "| Item | Evidence |",
+        "| --- | --- |",
+        "| Reviewed commit | `1111111a` |",
+        "| Changes after review | Follow-up review passed at `2222222b`, then unreviewed edit at `3333333c` |",
+      ].join("\n"),
+    ),
+    "2222222b",
   );
 
   const repoDir = initGitRepo();
@@ -2553,12 +2587,13 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
         {
           number: 940,
           title: "feat: jobs, root app.py, and server handlers",
+          // Put metricsHandler FIRST before healthHandler, sharing `GET` and `request.user` tokens!
           body: [
             "## Review",
             "- Findings that are not fixed:",
             "  - `app.py`: `retry_loop` is bounded by caller deadline invariant by design",
-            "  - `R-012` (`src/server.ts`): `healthHandler` is unauthenticated for load-balancer probes by design",
-            "  - `R-012` (`src/server.ts`): `metricsHandler` uses mTLS scrape identity instead of `requireAuth` by design",
+            "  - `R-012` (`src/server.ts`): `GET` in `metricsHandler` checks mTLS client cert instead of `request.user` or `requireAuth` by design",
+            "  - `R-012` (`src/server.ts`): `GET` in `healthHandler` skips `request.user` for load-balancer probes by design",
           ].join("\n"),
           mergedAt: "2026-11-14T10:00:00Z",
           headRefOid: sha3,
@@ -2613,7 +2648,7 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
             original_commit_id: sha3,
             created_at: "2026-11-14T08:08:00Z",
             user: { login: "rev", type: "User" },
-            body: "[R-012] Missing `requireAuth` on `healthHandler`?",
+            body: "[R-012] Missing `requireAuth` on `GET` in `healthHandler` (`request.user`)?",
           },
           {
             id: 4006,
@@ -2621,7 +2656,7 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
             path: "src/server.ts",
             created_at: "2026-11-14T08:09:00Z",
             user: { login: "author", type: "User" },
-            body: "R-012 is intentional: `healthHandler` is unauthenticated for load-balancer probes by design.",
+            body: "R-012 is intentional: `GET` in `healthHandler` skips `request.user` for load-balancer probes by design.",
           },
         ],
       },
@@ -2648,6 +2683,69 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
     });
     assert.deepEqual(packet.noisyRulesForNarrowing.map((r) => r.id), ["R-012"]);
     assert.equal(packet.noisyRulesForNarrowing[0].protectedFromRetirement, true);
+
+    // Also verify reverse PR-body order (healthHandler before metricsHandler) + plain-text distinct findings sharing a word
+    const reverseOrderPacket = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      checklistText,
+      prs: [
+        {
+          number: 941,
+          title: "feat: server handlers in reverse order",
+          body: [
+            "## Review",
+            "- Findings that are not fixed:",
+            "  - `R-012` (`src/server.ts`): `GET` in `healthHandler` skips `request.user` for load-balancer probes by design",
+            "  - `R-012` (`src/server.ts`): `GET` in `metricsHandler` checks mTLS client cert instead of `request.user` or `requireAuth` by design",
+            "  - `R-012` (`src/server.ts`): readiness endpoint allows unauthenticated probe traffic at line 88 by design",
+          ].join("\n"),
+          mergedAt: "2026-11-14T11:00:00Z",
+          headRefOid: sha3,
+          mergeCommit: { oid: sha3 },
+          files: [{ path: "src/server.ts", additions: 6, deletions: 0 }],
+        },
+      ],
+      commentsByPr: {
+        941: [
+          {
+            id: 4010,
+            path: "src/server.ts",
+            original_commit_id: sha3,
+            created_at: "2026-11-14T09:00:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-012] Missing `requireAuth` on `GET` in `healthHandler` (`request.user`)?",
+          },
+          {
+            id: 4011,
+            in_reply_to_id: 4010,
+            path: "src/server.ts",
+            created_at: "2026-11-14T09:01:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-012 is intentional: `GET` in `healthHandler` skips `request.user` for load-balancer probes by design.",
+          },
+          {
+            id: 4012,
+            path: "src/server.ts",
+            original_commit_id: sha3,
+            created_at: "2026-11-14T09:02:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-012] Shutdown endpoint probe traffic check?",
+          },
+          {
+            id: 4013,
+            in_reply_to_id: 4012,
+            path: "src/server.ts",
+            created_at: "2026-11-14T09:03:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-012 is satisfied: shutdown drain listener rejects external probe traffic at line 42 by design.",
+          },
+        ],
+      },
+    });
+    assert.equal(reverseOrderPacket.rebuttalCountsByRule["R-012"], 4);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }

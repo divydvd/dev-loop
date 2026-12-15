@@ -29,7 +29,7 @@ Weekly review mining in `infra-review` currently learns only from addressed find
   - Independent Step-5 review (`prepare-review-panel.mjs` + reviewer subagent(s)) at final `HEAD`.
 - **Test matrix:** Saved below before implementation under `skills/dev-loop/references/testing.md`.
 - **Regression selection:** Repo check tier (`AGENTS.md` rule/skill tier): `node scripts/check.mjs`, `scripts/mine-pr-evidence.test.mjs`, `scripts/testing-contract.test.mjs`, temporary Copilot home smoke test, and `writing-skills` check.
-- **Size estimate:** Task 1 `~175` lines + Task 2 `~55` skill/template lines + Task 3 `~0` prod code lines = `~230` estimated (`387` actual insertions in `skills/infra-review/scripts/mine-pr-evidence.mjs`, `<= 400`, `Core Rule 11`).
+- **Size estimate:** Task 1 `~175` lines + Task 2 `~55` skill/template lines + Task 3 `~0` prod code lines = `~230` estimated (`393` actual insertions in `skills/infra-review/scripts/mine-pr-evidence.mjs`, `<= 400`, `Core Rule 11`).
 - **Milestone selection:** Milestone `M2` of 3 independent `main`-based milestones (`M1`, `M2`, `M3`); touches disjoint functional files from `M1` and `M3`.
 - **Out of scope:** Modifying `prepare-review-panel.mjs` or `.dev-loop/pack.json` (`M3`), and modifying `collect-metrics.mjs` (`M1`).
 - **Risky area:** `none` (`com.github.copilot/rules/core.mdc`, approval points, and finish rules are untouched).
