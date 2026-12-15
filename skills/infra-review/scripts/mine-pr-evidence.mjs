@@ -537,7 +537,7 @@ function extractProdDiffForCommit({ checkoutDir, commitSha, prodFiles, execGit }
 }
 
 const UNREVIEWED_CLAUSE_RE = /\b(?:unreviewed|(?:not|never)(?:\s+\w+){0,2}\s+review(?:ed)?|without\s+(?:\w+\s+)?review|no\s+(?:\w+\s+)?review|pending|await(?:s|ing)?|needs?\s+(?:\w+\s+)?review|requires?\s+(?:\w+\s+)?review|harmless|exempt|unavailable)\b/i;
-const splitReviewClauses = (raw) => String(raw || "").split(/[;\n]/).flatMap((seg) => seg.split(/,(?=\s*(?:then\b|plus\b)|[^;\n]*\b[0-9a-f]{7,40}\b)/i)
+const splitReviewClauses = (raw) => String(raw || "").split(/[;\n]/).flatMap((seg) => seg.split(/,(?=\s*(?:then\b|plus\b)|[^;,\n]*\b[0-9a-f]{7,40}\b)/i)
   .reduce((acc, p) => (acc.length && !/\b[0-9a-f]{7,40}\b/i.test(acc[acc.length - 1]) && !/^\s*then\b/i.test(p) ? (acc[acc.length - 1] += `,${p}`, acc) : (acc.push(p), acc)), []));
 function pickCommitShaFromText(rawText) {
   const stripped = String(rawText || "").replace(/<!--[\s\S]*?-->/g, " ").replace(/`?WORKTREE:[0-9a-f]{7,64}`?/gi, " ");

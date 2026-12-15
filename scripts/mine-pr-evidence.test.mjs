@@ -2450,6 +2450,7 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
     "awaits review at `2222222b`",
     "needs review at `2222222b`",
     "Follow-up review at `2222222b`, pending",
+    "Follow-up review at `2222222b`, pending, then unreviewed edit at `3333333c`",
   ]) {
     assert.equal(
       extractReviewedHeadSha(
