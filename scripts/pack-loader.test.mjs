@@ -1438,6 +1438,7 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   writeFileSync(join(realRepoDir, "other/wt/wtfile.txt"), "wt ok\n", "utf8");
   writeFileSync(join(realRepoDir, "sub/DotRules.mk"), "check:\n\t@true\n", "utf8");
   symlinkSync(realOutsideDir, join(realRepoDir, "link"));
+  symlinkSync(join(realRepoDir, "nonexistent-target"), join(realRepoDir, "brokenlink"));
   symlinkSync(realOutsideDir, join(realRepoDir, "sub/sublink"));
   symlinkSync(realOutsideDir, join(realRepoDir, "other/nested/sublink2"));
 
@@ -1448,6 +1449,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "--git-dir=link/repo.git", "diff", "--check"],
     ["git", "--git-dir=link//repo.git", "status"],
     ["git", "--git-dir=link/./repo.git", "status"],
+    ["diff", "-Xlink", "Makefile", "Rules.mk"],
+    ["diff", "-Xbrokenlink", "Makefile", "Rules.mk"],
     ["git", "-C", realOutsideDir, "status"],
     ["git", `-C${realOutsideDir}`, "status"],
     ["git", "-Clink", "status"],
@@ -1457,6 +1460,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "-Csub", "diff", "sublink/secret.txt"],
     ["git", "-C", "sub", "diff", "--", ":(top)link/secret.txt"],
     ["git", "-C", "sub", "diff", "--", ":/link/secret.txt"],
+    ["git", "-C", "sub", "ls-files", "--", ":(attr:!top)sublink/secret.txt"],
+    ["git", "-C", "sub", "ls-files", "--", ":(attr:top)sublink/secret.txt"],
     ["git", "--work-tree=sub", "hash-object", "link/secret.txt"],
     ["git", "--work-tree=sub", "diff", "sublink/secret.txt"],
     ["git", "--work-tree=sublink", "-C", "sub", "status"],
@@ -1503,6 +1508,7 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   }
 
   rmSync(join(realRepoDir, "link"));
+  rmSync(join(realRepoDir, "brokenlink"));
   rmSync(join(realRepoDir, "sub/sublink"));
   rmSync(join(realRepoDir, "other/nested/sublink2"));
   rmSync(join(realRepoDir, ".dev-loop/bad-bare.json"));
@@ -1511,9 +1517,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "--work-tree=sub", "hash-object", "link/secret.txt"],
     ["git", "diff", "link/./secret.txt"],
     ["git", "--git-dir=link//repo.git", "status"],
+    ["diff", "-Xlink", "Makefile", "Rules.mk"],
     ["git", "--work-tree=sublink", "-C", "sub", "status"],
     ["git", "-C", "sub", "diff", "--", ":(top)link/secret.txt"],
     ["git", "-C", "sub", "diff", "--", ":/link/secret.txt"],
+    ["git", "-C", "sub", "ls-files", "--", ":(attr:!top)sublink/secret.txt"],
   ]) {
     assert.throws(
       () =>
@@ -1537,6 +1545,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     );
   }
 
+  writeFileSync(join(realRepoDir, "ExcludeRules.txt"), "ignore\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/AttrFile.txt"), "attr ok\n", "utf8");
   writeFileSync(
     join(realRepoDir, ".dev-loop/make-pack.json"),
     JSON.stringify({
@@ -1546,9 +1556,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
       validators: [
         { id: "make-def", kind: "command", mode: "strict", argv: ["make", "-f", "Makefile", "-C", "sub", "check"] },
         { id: "make-att", kind: "command", mode: "strict", argv: ["make", "-fRules.mk", "check"] },
+        { id: "diff-x-att", kind: "command", mode: "strict", argv: ["diff", "-XExcludeRules.txt", "Makefile", "Rules.mk"] },
         { id: "make-dot", kind: "command", mode: "strict", argv: ["make", "-f", "./sub//DotRules.mk", "check"] },
         { id: "wt-def-hash", kind: "command", mode: "strict", argv: ["git", "--work-tree=wt", "hash-object", "wtfile.txt", "-C", "other"] },
         { id: "git-top-hash", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "diff", "--check", "--", ":(top)Makefile"] },
+        { id: "git-attr-hash", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "ls-files", "--", ":(attr:!top)AttrFile.txt"] },
         { id: "sh-noclobber", kind: "command", mode: "strict", argv: ["sh", "-C", "driver.sh"] },
         { id: "bash-noclobber", kind: "command", mode: "strict", argv: ["bash", "-C", "driver.sh"] },
       ],
@@ -1558,9 +1570,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   const makeLocked = writePackLock({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json" });
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/Makefile"), "deferred -C sub must hash sub/Makefile");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "Rules.mk"), "attached -fRules.mk must hash Rules.mk");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "ExcludeRules.txt"), "attached -XExcludeRules.txt must hash ExcludeRules.txt");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/DotRules.mk"), "internal ./ and // must normalize and hash sub/DotRules.mk");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "other/wt/wtfile.txt"), "--work-tree=wt before -C other must hash other/wt/wtfile.txt");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "Makefile"), "-C sub with :(top)Makefile must hash root Makefile");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/AttrFile.txt"), "-C sub with :(attr:!top)AttrFile.txt must hash sub/AttrFile.txt");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "driver.sh"), "sh/bash -C driver.sh must load and hash driver.sh");
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@false\n", "utf8");
   assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
