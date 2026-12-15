@@ -616,8 +616,11 @@ test("M3-CCR1: extensionless interpreter entry points, non-string secret binding
     /escape|symlink|regular file/i,
   );
 
-  // 1b & 2. Extensionless repo-root entry point is hashed in pack.lock.json, and numeric/boolean secret bindings are redacted
+  // 1b & 2. Extensionless repo-root entry point is hashed in pack.lock.json, shell -eu / node --inspect-port / deno run work, and numeric/boolean secret bindings are redacted
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
   writeFileSync(join(repoDir, "check"), "process.exit(0);\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/ok.sh"), "#!/usr/bin/env bash\nexit 0\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/ok.ts"), "export {};\n", "utf8");
   writeFileSync(
     join(repoDir, ".dev-loop/pack.json"),
     JSON.stringify({
@@ -632,13 +635,37 @@ test("M3-CCR1: extensionless interpreter entry points, non-string secret binding
       },
       validators: [
         { id: "extless-cmd", kind: "command", argv: ["node", "check"] },
+        { id: "shell-eu", kind: "command", argv: ["bash", "-eu", "scripts/ok.sh"] },
+        { id: "inspect-port", kind: "command", argv: ["node", "--inspect-port", "9229", "check"] },
         { id: "ui-tokens", kind: "design-token-literals", mode: "strict", includePaths: ["src/ui/**"] },
       ],
     }),
     "utf8",
   );
+  mkdirSync(join(repoDir, ".dev-loop/interp"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".dev-loop/interp/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "interp-pack",
+      version: "1.0.0",
+      validators: [
+        { id: "deno-run", kind: "command", argv: ["deno", "run", "--allow-read", "scripts/ok.ts"] },
+        { id: "bun-run", kind: "command", argv: ["bun", "run", "scripts/ok.ts"] },
+        { id: "bun-direct", kind: "command", argv: ["bun", "scripts/ok.ts"] },
+      ],
+    }),
+    "utf8",
+  );
+  const interpLock = writePackLock({ repoRoot: repoDir, packPath: ".dev-loop/interp/pack.json" }).lock;
+  assert.ok(Object.hasOwn(interpLock.files, "scripts/ok.ts"), "deno/bun entry script must be hashed in pack.lock.json");
+  for (const badArgv of [["bash", "-euc", "echo nope"], ["php", "-r", "echo 1;"], ["deno", "eval", "1+1"], ["bun", "eval", "1+1"]]) {
+    writeFileSync(join(repoDir, ".dev-loop/bad-eval.json"), JSON.stringify({ schemaVersion: 1, packId: "bad", version: "1.0.0", validators: [{ id: "bad-cmd", kind: "command", argv: badArgv }] }), "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/bad-eval.json" }), /eval|forbidden|missing/i);
+  }
   const { lock } = writePackLock({ repoRoot: repoDir });
   assert.ok(Object.hasOwn(lock.files, "check"), "extensionless interpreter entry script must be hashed in pack.lock.json");
+  assert.ok(Object.hasOwn(lock.files, "scripts/ok.sh"), "bash -eu script must be hashed in pack.lock.json");
 
   const loaded = loadProjectPack({ repoRoot: repoDir, requireLock: true });
   assert.equal(loaded.bindings.password, "[REDACTED]");

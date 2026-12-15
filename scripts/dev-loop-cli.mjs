@@ -10,14 +10,7 @@ import { isDirectCliExecution, runInitCli } from "./init-project.mjs";
 import { loadProjectPack, runPackCli } from "./pack-loader.mjs";
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const USAGE = [
-  "Usage: dev-loop <command> [options]",
-  "  init --host copilot|claude|gemini [--dir <path>] [--force]   Initialize a repository for dev-loop",
-  "  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json]  Collect objective dev-loop metrics",
-  "  pack <init|check|validate|lock|run-validators> [options]     Validate, lock, or run .dev-loop/pack.json",
-  "  -h, --help      Show help",
-  "  -v, --version   Show version",
-].join("\n");
+const USAGE = "Usage: dev-loop <command> [options]\n  init --host copilot|claude|gemini [--dir <path>] [--force]   Initialize a repository for dev-loop\n  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json]  Collect objective dev-loop metrics\n  pack <init|check|validate|lock|run-validators> [options]     Validate, lock, or run .dev-loop/pack.json\n  -h, --help      Show help\n  -v, --version   Show version";
 
 const DAY_MS = 86_400_000;
 const optVal = (a, f) => { for (let i = 0; i < a.length; i += 1) { if (a[i] === f && i + 1 < a.length) return a[i + 1]; if (a[i].startsWith(`${f}=`)) return a[i].slice(f.length + 1); } return null; };
