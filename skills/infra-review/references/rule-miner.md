@@ -30,7 +30,7 @@ node <dev-loop-checkout>/skills/infra-review/scripts/mine-pr-evidence.mjs \
   --json
 ```
 
-Pass `--prs-file <json>` and `--comments-file <json>` when merged PR and review-comment fixtures are already saved locally. For non-GitHub forges, pass `--forge-provider <executable>` instead of `--prs-file` or `--comments-file`; the script runs `<executable> --op pr-evidence --repo <repo> --from <ISO> --to <ISO>` and reads `{ "prs": [...], "prsTruncated": false, "commentsByPr": { "<prNumber>": [...] } }` from stdout.
+Pass `--prs-file <json>` and `--comments-file <json>` when merged PR and review-comment fixtures are already saved locally. For non-GitHub forges, pass `--forge-provider <executable>` instead of `--prs-file` or `--comments-file`; the script runs `<executable> --op pr-evidence --repo <repo> --from <from-minus-14d-ISO> --to <to-ISO>` (requesting the 14-day target-PR lookback while filtering `prsInWindow` to `[<from-ISO>, <to-ISO>]`) and reads `{ "prs": [...], "prsTruncated": false, "commentsByPr": { "<prNumber>": [...] } }` from stdout.
 
 The script outputs:
 - `status` and `prsTruncated`: `"ok"` when the 21-day lookback fits inside the 200-PR ceiling, or `"unavailable"` (`prsTruncated: true`, `eligibleForMining: false`, `null` window counts) when lookback truncation prevents a complete weekly observation.

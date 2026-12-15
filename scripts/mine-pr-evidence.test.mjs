@@ -1813,9 +1813,17 @@ test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments s
         "  prsTruncated: false,",
         "  prs: [",
         "    {",
+        "      number: 949,",
+        '      title: "feat: earlier queue target in 14d lookback",',
+        '      body: "### Independent agent review\\n| Reviewed commit | `88888888` |",',
+        '      mergedAt: "2026-11-05T10:00:00Z",',
+        '      headRefOid: "8888888888888888888888888888888888888888",',
+        '      files: [{ path: "src/queue.ts", additions: 10, deletions: 0 }]',
+        "    },",
+        "    {",
         "      number: 950,",
-        '      title: "feat: add enterprise queue",',
-        '      body: "",',
+        '      title: "fix: repair enterprise queue from #949",',
+        '      body: "Fixes #949",',
         '      mergedAt: "2026-11-14T10:00:00Z",',
         '      headRefOid: "9999999999999999999999999999999999999999",',
         '      files: [{ path: "src/queue.ts", additions: 12, deletions: 1 }]',
@@ -1879,11 +1887,18 @@ test("M2-T5: --forge-provider (--op pr-evidence) loads merged PRs and comments s
       "--repo",
       "corp/app",
       "--from",
-      "2026-11-10T00:00:00.000Z",
+      "2026-10-27T00:00:00.000Z",
       "--to",
       "2026-11-16T23:59:59.000Z",
     ]);
+    assert.deepEqual(parsed.window, {
+      from: "2026-11-10T00:00:00.000Z",
+      to: "2026-11-16T23:59:59.000Z",
+    });
     assert.equal(parsed.summary.mergedPrCount, 1);
+    assert.equal(parsed.fixupSignals.length, 1);
+    assert.deepEqual(parsed.fixupSignals[0].targetPrNumbers, [949]);
+    assert.equal(parsed.fixupSignals[0].reviewedHead, "88888888");
     assert.equal(parsed.rebuttedThreads.length, 1);
     assert.equal(parsed.rebuttedThreads[0].commentId, 701);
 
@@ -2409,6 +2424,235 @@ test("M2-T8: follow-up edge cases — #N-leading continuations, multiline HTML/d
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown commit diffs, 1:1 distinct rebuttals, follow-up reviewed commits, and mixed post-review/unknown fix-ups", () => {
+  // Thread 5 unit checks: latest reviewed commit across follow-up chains and Changes after review (ignoring harmless/unreviewed SHAs)
+  assert.equal(
+    extractReviewedHeadSha("| Reviewed commit | `1111111a` (initial `panel`), `2222222b` (`--follow-up`) |"),
+    "2222222b",
+  );
+  assert.equal(
+    extractReviewedHeadSha(
+      [
+        "### Independent agent review",
+        "| Item | Evidence |",
+        "| --- | --- |",
+        "| Reviewed commit | `1111111a` |",
+        "| Changes after review | Focused `single-reviewer` follow-up review passed at `2222222b`; harmless doc edit at `3333333c` |",
+      ].join("\n"),
+    ),
+    "2222222b",
+  );
+  assert.equal(
+    extractReviewedHeadSha(
+      [
+        "### Independent agent review",
+        "| Item | Evidence |",
+        "| --- | --- |",
+        "| Reviewed commit | `1111111a` |",
+        "| Changes after review | Unreviewed tweak at `2222222b` |",
+      ].join("\n"),
+    ),
+    "1111111a",
+  );
+
+  const repoDir = initGitRepo();
+  try {
+    // PR #920: sha1 (initial review), sha2 (adds bug in src/followUpReviewed.ts AND gets --follow-up review + merges)
+    mkdirSync(join(repoDir, "src/jobs"), { recursive: true });
+    writeFileSync(join(repoDir, "src/followUpReviewed.ts"), "export const v = 1;\n");
+    writeFileSync(join(repoDir, "src/postReviewOnly.ts"), "export const p = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: initial PR 920 commit"]);
+    const sha1 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src/followUpReviewed.ts"), "export const v = 2; // bug reviewed in follow-up\n");
+    git(repoDir, ["add", "src/followUpReviewed.ts"]);
+    git(repoDir, ["commit", "-m", "fix: follow-up reviewed commit on PR 920"]);
+    const sha2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // PR #930: reviewed at sha2, then unreviewed post-review edit on src/postReviewOnly.ts at sha3 (merged)
+    writeFileSync(join(repoDir, "src/postReviewOnly.ts"), "export const p = 2; // unreviewed post-review edit\n");
+    git(repoDir, ["add", "src/postReviewOnly.ts"]);
+    git(repoDir, ["commit", "-m", "chore: unreviewed post-review edit on PR 930"]);
+    const sha3 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Unrelated commit after PR #930 introduces src/unrelatedLater.ts
+    writeFileSync(join(repoDir, "src/unrelatedLater.ts"), "export const u = 1;\n");
+    git(repoDir, ["add", "src/unrelatedLater.ts"]);
+    git(repoDir, ["commit", "-m", "feat: add unrelatedLater after PR 930"]);
+
+    // Fix-up PR #921 (Fixes #920): fixes src/followUpReviewed.ts -> escaped sha2 follow-up review -> HIGH (not LOW!)
+    writeFileSync(join(repoDir, "src/followUpReviewed.ts"), "export const v = 3;\n");
+    git(repoDir, ["add", "src/followUpReviewed.ts"]);
+    git(repoDir, ["commit", "-m", "fix: repair followUpReviewed from #920"]);
+    const fix921Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Fix-up PR #931 (Fixes #930): touches BOTH src/postReviewOnly.ts (post-review edit) AND src/unrelatedLater.ts (absent in #930) -> UNGROUNDED (not LOW!)
+    writeFileSync(join(repoDir, "src/postReviewOnly.ts"), "export const p = 3;\n");
+    writeFileSync(join(repoDir, "src/unrelatedLater.ts"), "export const u = 2;\n");
+    git(repoDir, ["add", "src/postReviewOnly.ts", "src/unrelatedLater.ts"]);
+    git(repoDir, ["commit", "-m", "fix: touch postReviewOnly and unrelatedLater"]);
+    const fix931Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const checklistText = [
+      "## Active rules",
+      "| Rule ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-010 | arch-correctness | `src/api/**`, `src/jobs/**`, `Pool` | Release pool client. | no | 2026-10-01 | 2 | 0 | 0 | #10 |",
+      "| R-011 | arch-correctness | `*.py`, `retry_loop` | Bound retry loop. | no | 2026-10-01 | 2 | 0 | 0 | #11 |",
+      "| R-012 | security-privacy | `src/server.ts`, `requireAuth` | Enforce endpoint auth. | yes | 2026-10-01 | 2 | 0 | 0 | #12 |",
+    ].join("\n");
+
+    const packet = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      checklistText,
+      prs: [
+        {
+          number: 920,
+          title: "feat: follow-up reviewed PR",
+          body: `### Independent agent review\n| Reviewed commit | \`${sha1.slice(0, 8)}\` (initial \`panel\`), \`${sha2.slice(0, 8)}\` (\`--follow-up\`) |`,
+          mergedAt: "2026-11-08T10:00:00Z",
+          headRefOid: sha2,
+          mergeCommit: { oid: sha2 },
+          files: [{ path: "src/followUpReviewed.ts", additions: 1, deletions: 0 }],
+        },
+        {
+          number: 930,
+          title: "feat: post-review edited PR",
+          body: `### Independent agent review\n| Reviewed commit | \`${sha2.slice(0, 8)}\` |`,
+          mergedAt: "2026-11-09T10:00:00Z",
+          headRefOid: sha3,
+          mergeCommit: { oid: sha3 },
+          files: [{ path: "src/postReviewOnly.ts", additions: 1, deletions: 0 }],
+        },
+        {
+          number: 921,
+          title: "fix: repair followUpReviewed",
+          body: "Fixes #920",
+          mergedAt: "2026-11-12T10:00:00Z",
+          headRefOid: fix921Sha,
+          mergeCommit: { oid: fix921Sha },
+          files: [{ path: "src/followUpReviewed.ts", additions: 1, deletions: 1 }],
+        },
+        {
+          number: 931,
+          title: "fix: repair mixed post-review and unknown later file",
+          body: "Fixes #930",
+          mergedAt: "2026-11-13T10:00:00Z",
+          headRefOid: fix931Sha,
+          mergeCommit: { oid: fix931Sha },
+          files: [
+            { path: "src/postReviewOnly.ts", additions: 1, deletions: 1 },
+            { path: "src/unrelatedLater.ts", additions: 1, deletions: 1 },
+          ],
+        },
+        {
+          number: 940,
+          title: "feat: jobs, root app.py, and server handlers",
+          body: [
+            "## Review",
+            "- Findings that are not fixed:",
+            "  - `app.py`: `retry_loop` is bounded by caller deadline invariant by design",
+            "  - `R-012` (`src/server.ts`): `healthHandler` is unauthenticated for load-balancer probes by design",
+            "  - `R-012` (`src/server.ts`): `metricsHandler` uses mTLS scrape identity instead of `requireAuth` by design",
+          ].join("\n"),
+          mergedAt: "2026-11-14T10:00:00Z",
+          headRefOid: sha3,
+          mergeCommit: { oid: sha3 },
+          files: [
+            { path: "src/jobs/runner.ts", additions: 3, deletions: 0 },
+            { path: "app.py", additions: 4, deletions: 0 },
+            { path: "src/server.ts", additions: 6, deletions: 0 },
+          ],
+        },
+      ],
+      commentsByPr: {
+        940: [
+          // Thread 1: comma-separated trigger with leading space before backticks (`src/jobs/**`, `Pool`)
+          {
+            id: 4001,
+            path: "src/jobs/runner.ts",
+            original_commit_id: sha3,
+            created_at: "2026-11-14T08:00:00Z",
+            user: { login: "rev", type: "User" },
+            body: "Does `runner` leak `Pool` connections here?",
+          },
+          {
+            id: 4002,
+            in_reply_to_id: 4001,
+            path: "src/jobs/runner.ts",
+            created_at: "2026-11-14T08:05:00Z",
+            user: { login: "author", type: "User" },
+            body: "`Pool` checkout is released in the outer `using` disposer by design.",
+          },
+          // Thread 3: unknown original_commit_id (!== headRefOid, missing from git) must NOT count as unchanged rebuttal!
+          {
+            id: 4003,
+            path: "src/jobs/runner.ts",
+            original_commit_id: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            created_at: "2026-11-14T08:06:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-010] Another `Pool` question on missing commit.",
+          },
+          {
+            id: 4004,
+            in_reply_to_id: 4003,
+            path: "src/jobs/runner.ts",
+            created_at: "2026-11-14T08:07:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-010 is satisfied: `Pool` is already closed by caller invariant by design.",
+          },
+          // Thread 4: inline rebuttal for healthHandler (duplicated once in PR body, while metricsHandler in PR body is distinct)
+          {
+            id: 4005,
+            path: "src/server.ts",
+            original_commit_id: sha3,
+            created_at: "2026-11-14T08:08:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-012] Missing `requireAuth` on `healthHandler`?",
+          },
+          {
+            id: 4006,
+            in_reply_to_id: 4005,
+            path: "src/server.ts",
+            created_at: "2026-11-14T08:09:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-012 is intentional: `healthHandler` is unauthenticated for load-balancer probes by design.",
+          },
+        ],
+      },
+    });
+
+    const fixupByPr = new Map(packet.fixupSignals.map((s) => [s.prNumber, s]));
+    assert.equal(fixupByPr.get(921).reviewedHead, sha2.slice(0, 8));
+    assert.equal(fixupByPr.get(921).groundingConfidence, "HIGH");
+    assert.equal(fixupByPr.get(931).groundingConfidence, "UNGROUNDED");
+
+    const appPyRebuttal = packet.rebuttedThreads.find((r) => r.path === "app.py");
+    assert.ok(appPyRebuttal, "root-level app.py in pr.files must be detected");
+    assert.deepEqual(appPyRebuttal.matchedRuleIds, ["R-011"]);
+
+    assert.equal(
+      packet.rebuttedThreads.some((r) => r.commentId === 4003),
+      false,
+      "unknown commit diff must not enter rebuttedThreads",
+    );
+    assert.deepEqual(packet.rebuttalCountsByRule, {
+      "R-010": 1,
+      "R-011": 1,
+      "R-012": 2,
+    });
+    assert.deepEqual(packet.noisyRulesForNarrowing.map((r) => r.id), ["R-012"]);
+    assert.equal(packet.noisyRulesForNarrowing[0].protectedFromRetirement, true);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
