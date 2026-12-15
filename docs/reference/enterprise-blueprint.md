@@ -244,7 +244,7 @@ Git receive-pack enforces atomic compare-and-swap (`CAS`) on reference updates w
 
 **Caution:** Git `CAS` enforces atomic ownership only on `refs/dev-loop-leases/${ITEM_ID}`, not on external PR or ticket APIs. Pre-write checks of `expiresAt` and `git ls-remote origin "refs/dev-loop-leases/${ITEM_ID}"` cut wasted work, but a worker can still pause after checking and resume after another worker claims the lease. To prevent stale overwrites or duplicate PRs/comments:
 - Push each attempt to an attempt-unique branch (`task/${ITEM_ID}-attempt-${ATTEMPT}`) with `--force-with-lease="refs/heads/task/${ITEM_ID}-attempt-${ATTEMPT}:${ZERO_OID}"` so a paused earlier attempt never overwrites a newer attempt's branch.
-- Enforce item-level idempotency (query open PRs and ticket comments keyed by `dev-loop-item:${ITEM_ID}` before creating, or validate the active lease token inside a receiver-side webhook or merge gate).
+- Enforce receiver-side atomic deduplication keyed by `dev-loop-item:${ITEM_ID}` (for example, an internal gateway or write service with a unique `item_id` constraint that rejects duplicate PR/comment creation and validates the active lease token). Client-side query-before-create only reduces duplicates because two attempts can query concurrently, and a merge gate only blocks merging a stale attempt's PR rather than preventing duplicate creation.
 
 1. **Acquire a fresh lease (`expected-oid = 0000...0000`):**
    Write a JSON lease commit (`state: "active"`, `worker`, `item`, `attempt`, `expiresAt`) on an empty tree and push it to `refs/dev-loop-leases/<item-id>` expecting the zero OID:
