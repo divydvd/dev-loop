@@ -2752,6 +2752,255 @@ test("M2-T9: handles spaced trigger backticks, root-level PR files, unknown comm
   }
 });
 
+test("M2-T10: handles reviewer-rejected rebuttals, inline unreviewed clauses, merge-only conflicts, main-added files, unknown catch counts, exact root triggers, and numeric commentId collisions", () => {
+  // R2-2: Inline Reviewed head/commit format must filter unreviewed/pending clauses just like table format
+  assert.equal(
+    extractReviewedHeadSha("Reviewed head: `1111111a` (reviewed), `2222222b` (unreviewed post-review edit)"),
+    "1111111a",
+  );
+  assert.equal(
+    extractReviewedHeadSha("Reviewed commit: `1111111a`, pending follow-up at `2222222b`"),
+    "1111111a",
+  );
+
+  const repoDir = initGitRepo();
+  try {
+    // Base commit on main before PR 950 branches
+    writeFileSync(join(repoDir, "src/conflict.ts"), "export const mode = 'base';\n");
+    writeFileSync(join(repoDir, "app.py"), "def retry_loop():\n    return 1\n");
+    mkdirSync(join(repoDir, "sub"), { recursive: true });
+    writeFileSync(join(repoDir, "sub/app.py"), "def retry_loop():\n    return 2\n");
+    writeFileSync(join(repoDir, "src/auth.ts"), "export const auth = true;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: base before PR 950"]);
+
+    // PR 950 branch reviewed at its final head (branch950Sha)
+    git(repoDir, ["checkout", "-b", "pr-950-branch"]);
+    writeFileSync(join(repoDir, "src/conflict.ts"), "export const mode = 'branch-clean';\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: PR 950 reviewed head"]);
+    const branch950Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Main advances independently: adds src/addedOnMain.ts (R2-4) and edits src/conflict.ts
+    git(repoDir, ["checkout", "main"]);
+    writeFileSync(join(repoDir, "src/addedOnMain.ts"), "export const onMain = 1;\n");
+    writeFileSync(join(repoDir, "src/conflict.ts"), "export const mode = 'main-side';\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: main adds file and edits conflict"]);
+
+    // Merge PR 950 into main with a merge-only conflict resolution regression in src/conflict.ts (R2-3)
+    try {
+      git(repoDir, ["merge", "--no-ff", "--no-commit", "pr-950-branch"]);
+    } catch {
+      // Expected conflict on src/conflict.ts
+    }
+    writeFileSync(join(repoDir, "src/conflict.ts"), "export const mode = 'broken-merge-resolution';\n");
+    git(repoDir, ["add", "src/conflict.ts"]);
+    git(repoDir, ["commit", "-m", "Merge pull request #950"]);
+    const merge950Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Fix-up PR 951 fixes the merge-only conflict regression in src/conflict.ts -> MUST be LOW (not HIGH!)
+    writeFileSync(join(repoDir, "src/conflict.ts"), "export const mode = 'fixed-after-merge';\n");
+    git(repoDir, ["add", "src/conflict.ts"]);
+    git(repoDir, ["commit", "-m", "fix: resolve merge regression from #950"]);
+    const fix951Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // PR 952 touches src/addedOnMain.ts (never in PR 950 or branch950Sha) while citing #950 -> MUST be UNGROUNDED (not HIGH!)
+    writeFileSync(join(repoDir, "src/addedOnMain.ts"), "export const onMain = 2;\n");
+    git(repoDir, ["add", "src/addedOnMain.ts"]);
+    git(repoDir, ["commit", "-m", "fix: adjust main file after #950"]);
+    const fix952Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const checklistText = [
+      "# Review Checklist",
+      "",
+      "## Active rules",
+      "| ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-001 | security-privacy | `src/auth.ts`, `req.user` | Check auth invariants | no | 2026-10-01 | 5 | 2 | 0 | #10 |",
+      "| R-020 | arch-correctness | `app.py`, `retry_loop` | Bound `retry_loop` retries | no | 2026-10-01 | 5 | 1 | 1 | #20 |",
+      "| R-021 | arch-correctness | `src/unknown/**`, `unknownTok` | Unknown historical catches | no | 2026-10-01 | 5 | n/a | 3 | #21 |",
+      "| R-022 | arch-correctness | `src/unknown2/**`, `unknownTok2` | Unknown historical rebuttals | no | 2026-10-01 | 5 | 1 | n/a | #22 |",
+    ].join("\n");
+
+    const packet = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      checklistText,
+      prs: [
+        {
+          number: 950,
+          title: "feat: conflict target PR",
+          body: `Reviewed head: \`${branch950Sha.slice(0, 8)}\` (reviewed)`,
+          mergedAt: "2026-11-11T10:00:00Z",
+          headRefOid: branch950Sha,
+          mergeCommit: { oid: merge950Sha },
+          files: [{ path: "src/conflict.ts", additions: 1, deletions: 1 }],
+        },
+        {
+          number: 951,
+          title: "fix: resolve merge regression",
+          body: "Fixes #950.",
+          mergedAt: "2026-11-12T10:00:00Z",
+          headRefOid: fix951Sha,
+          mergeCommit: { oid: fix951Sha },
+          files: [{ path: "src/conflict.ts", additions: 1, deletions: 1 }],
+        },
+        {
+          number: 952,
+          title: "fix: adjust main-only file",
+          body: "Fixes #950.",
+          mergedAt: "2026-11-13T10:00:00Z",
+          headRefOid: fix952Sha,
+          mergeCommit: { oid: fix952Sha },
+          files: [{ path: "src/addedOnMain.ts", additions: 1, deletions: 1 }],
+        },
+        {
+          number: 953,
+          title: "feat: root triggers, rejected rebuttal, and id=1 collision",
+          body: [
+            "## Review",
+            "- Findings that are not fixed:",
+            // R2-7: Distinct finding citing R-001 (contains digit '1'!) must NOT collide with inline comment id: 1
+            "  - `R-001` (`src/auth.ts`): `betaSession` cookie rotation checks `req.user` upstream by design",
+            // Explicit #discussion_r2 SHOULD deduplicate against inline comment id: 2
+            "  - See #discussion_r2 (`R-001` in `src/auth.ts`): `gammaGrant` already checks `req.user` by design",
+          ].join("\n"),
+          mergedAt: "2026-11-14T10:00:00Z",
+          headRefOid: fix952Sha,
+          mergeCommit: { oid: fix952Sha },
+          files: [
+            { path: "app.py", additions: 2, deletions: 0 },
+            { path: "sub/app.py", additions: 2, deletions: 0 },
+            { path: "src/auth.ts", additions: 2, deletions: 0 },
+          ],
+        },
+      ],
+      commentsByPr: {
+        953: [
+          // R2-7: Inline comment id: 1 on R-001 (`alphaToken`) — distinct from PR-body `betaSession`!
+          {
+            id: 1,
+            path: "src/auth.ts",
+            original_commit_id: fix952Sha,
+            created_at: "2026-11-14T08:00:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-001] Missing `req.user` check on `alphaToken`?",
+          },
+          {
+            id: 10,
+            in_reply_to_id: 1,
+            path: "src/auth.ts",
+            created_at: "2026-11-14T08:01:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-001 is satisfied: `alphaToken` verifies `req.user` in middleware by design.",
+          },
+          // Explicit #discussion_r2 duplicate
+          {
+            id: 2,
+            path: "src/auth.ts",
+            original_commit_id: fix952Sha,
+            created_at: "2026-11-14T08:02:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-001] Missing `req.user` check on `gammaGrant`?",
+          },
+          {
+            id: 20,
+            in_reply_to_id: 2,
+            path: "src/auth.ts",
+            created_at: "2026-11-14T08:03:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-001 is satisfied: `gammaGrant` verifies `req.user` in caller by design.",
+          },
+          // R2-1: Reviewer rejects the author's technical rebuttal ("not fixed") -> replyState === "unresolved", must NOT count as rebuttal!
+          {
+            id: 3,
+            path: "src/auth.ts",
+            original_commit_id: fix952Sha,
+            created_at: "2026-11-14T08:04:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-001] Missing `req.user` check on `deltaEndpoint`?",
+          },
+          {
+            id: 30,
+            in_reply_to_id: 3,
+            path: "src/auth.ts",
+            created_at: "2026-11-14T08:05:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-001 is satisfied: `deltaEndpoint` checks `req.user` upstream by design.",
+          },
+          {
+            id: 31,
+            in_reply_to_id: 3,
+            path: "src/auth.ts",
+            created_at: "2026-11-14T08:06:00Z",
+            user: { login: "rev", type: "User" },
+            body: "Not fixed — direct internal callers bypass that middleware.",
+          },
+          // R2-6a: Unlabelled rebuttal on exact root-level file `app.py` mentioning `retry_loop` -> MUST match R-020!
+          {
+            id: 4,
+            path: "app.py",
+            original_commit_id: fix952Sha,
+            created_at: "2026-11-14T08:07:00Z",
+            user: { login: "rev", type: "User" },
+            body: "Unbounded `retry_loop` in entrypoint?",
+          },
+          {
+            id: 40,
+            in_reply_to_id: 4,
+            path: "app.py",
+            created_at: "2026-11-14T08:08:00Z",
+            user: { login: "author", type: "User" },
+            body: "`retry_loop` exits after `MAX_TRIES = 3` in caller invariant by design.",
+          },
+          // R2-6b: Nested `sub/app.py` must NOT match exact root-level trigger `app.py`
+          {
+            id: 5,
+            path: "sub/app.py",
+            original_commit_id: fix952Sha,
+            created_at: "2026-11-14T08:09:00Z",
+            user: { login: "rev", type: "User" },
+            body: "Unbounded `retry_loop` in nested module?",
+          },
+          {
+            id: 50,
+            in_reply_to_id: 5,
+            path: "sub/app.py",
+            created_at: "2026-11-14T08:10:00Z",
+            user: { login: "author", type: "User" },
+            body: "`retry_loop` in nested helper is bounded by caller timeout by design.",
+          },
+        ],
+      },
+    });
+
+    const fixupByPr = new Map(packet.fixupSignals.map((s) => [s.prNumber, s]));
+    // R2-3: Merge-only conflict regression -> LOW (not HIGH!)
+    assert.equal(fixupByPr.get(951).groundingConfidence, "LOW");
+    // R2-4: File added on main after PR diverged -> UNGROUNDED (not HIGH!)
+    assert.equal(fixupByPr.get(952).groundingConfidence, "UNGROUNDED");
+
+    // R2-1 + R2-6 + R2-7:
+    // - R-001 gets 3 rebuttals: id=1 (alphaToken), id=2/#discussion_r2 deduplicated to 1 (gammaGrant), and PR-body betaSession (NOT collapsed by id=1!), while id=3 (rejected by reviewer "Not fixed") is excluded!
+    // - R-020 gets 1 rebuttal from root `app.py` (while `sub/app.py` does NOT match exact root `app.py`!)
+    assert.equal(packet.rebuttedThreads.some((r) => r.commentId === 3), false);
+    assert.deepEqual(packet.rebuttalCountsByRule, {
+      "R-001": 3,
+      "R-020": 1,
+    });
+
+    // R2-5: R-021 (Confirmed catches = n/a) and R-022 (Rebutted = n/a) must NOT appear in noisyRulesForNarrowing or staleRules!
+    const noisyIds = packet.noisyRulesForNarrowing.map((r) => r.id).sort();
+    assert.deepEqual(noisyIds, ["R-001", "R-020"]);
+    assert.equal(packet.checklist.staleRules.some((r) => r.id === "R-021" || r.id === "R-022"), false);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
