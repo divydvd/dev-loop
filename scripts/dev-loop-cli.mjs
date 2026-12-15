@@ -32,19 +32,19 @@ function runMetricsWithOptionalPack(mArgs, io) {
   let fromIso = strOpt(mv.from), toIso = strOpt(mv.to);
   if ((fmt !== "markdown" && fmt !== "json") || !Number.isFinite(matDays) || matDays < 0 || (fromIso !== null && (!fromIso || !Number.isFinite(Date.parse(fromIso)))) || (toIso !== null && (!toIso || !Number.isFinite(Date.parse(toIso))))) return runner(mArgs, io);
   if (daysRaw !== null) {
-    const anchor = toIso !== null ? Date.parse(toIso) : nowMs, days = daysRaw === "" ? NaN : Number(daysRaw);
-    if (fromIso !== null || !Number.isFinite(days) || days <= 0 || !Number.isFinite(anchor)) return runner(mArgs, io);
-    fromIso = new Date(anchor - days * DAY_MS).toISOString(); if (toIso === null) toIso = new Date(anchor).toISOString();
+    const anchor = toIso !== null ? Date.parse(toIso) : nowMs, days = daysRaw === "" ? NaN : Number(daysRaw), startMs = anchor - days * DAY_MS;
+    if (fromIso !== null || !Number.isFinite(days) || days <= 0 || !Number.isFinite(anchor) || Math.abs(anchor) > 8.64e15 || !Number.isFinite(startMs) || Math.abs(startMs) > 8.64e15) return runner(mArgs, io);
+    fromIso = new Date(startMs).toISOString(); if (toIso === null) toIso = new Date(anchor).toISOString();
   }
   if (fromIso && toIso && Date.parse(fromIso) > Date.parse(toIso)) return runner(mArgs, io);
   try {
-    const cutoffMs = fromIso ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN, fpArgs = ["--op", "merged-prs", "--repo", strOpt(mv.repo) ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
+    const cutoffMs = fromIso ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN, fpArgs = ["--op", "merged-prs", "--repo", strOpt(mv.repo) ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) && Math.abs(cutoffMs) <= 8.64e15 ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
     const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:NODE_|GIT_|LD_|DYLD_)/.test(k) && k !== "BASH_ENV" && k !== "ENV"));
     const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: io.forgeTimeoutMs ?? 30_000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
     const prs = Array.isArray(raw) ? raw : Array.isArray(raw?.prs) ? raw.prs : null; if (!prs) throw new Error("forgeProvider must emit { prs: [...] } or [...]");
     const tmp = mkdtempSync(join(tmpdir(), "dev-loop-forge-")), prsPath = join(tmp, "prs.json");
     try { writeFileSync(prsPath, JSON.stringify({ prs, truncated: Boolean(!Array.isArray(raw) && (raw?.truncated || raw?.prsTruncated)) }), "utf8"); return runner([...mArgs, "--prs-file", prsPath], io); } finally { rmSync(tmp, { recursive: true, force: true }); }
-  } catch (e) { errOut(`dev-loop metrics error: ${sanitizeSecretText(e.stderr ? String(e.stderr).trim() || e.message : e.message, 400).replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, "://[REDACTED]@")}`); return 1; }
+  } catch (e) { errOut(`dev-loop metrics error: ${sanitizeSecretText(e.stderr ? String(e.stderr).trim() || e.message : e.message, 400)}`); return 1; }
 }
 
 export function runDevLoopCli(argv = process.argv.slice(2), io = {}) {

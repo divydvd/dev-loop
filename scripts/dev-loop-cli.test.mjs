@@ -500,3 +500,41 @@ process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
   assert.equal(seenRange[seenRange.indexOf("--to") + 1], "2026-12-14T00:00:00.000Z");
 });
 
+test("M3-MERGE-R2: pack forgeProvider redacts boundary URLs and glpat tokens and handles extreme --days without throwing", (t) => {
+  const { root } = makePackRepo(t);
+  mkdirSync(join(root, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(root, ".dev-loop", "forge.mjs"),
+    `process.stderr.write("x".repeat(366) + " https://svc:BoundaryLeakSecret99@gitlab.corp.internal/api glpat-AbCdEfGhIjKlMnOpQrSt1234\\n"); process.exit(1);\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "corp-pack", version: "1.0.0", forgeProvider: ".dev-loop/forge.mjs" }, null, 2),
+    "utf8",
+  );
+  assert.equal(runDevLoopCli(["pack", "lock", "--repo-root", root], { stdout: () => {}, stderr: () => {} }), 0);
+
+  const err1 = [];
+  assert.equal(
+    runDevLoopCli(["metrics", "--checkout", root, "--repo", "corp/app", "--days", "7"], {
+      stdout: () => {},
+      stderr: (s) => err1.push(s),
+    }),
+    1,
+  );
+  assert.ok(!err1.join("\n").includes("Bounda"), `leaked boundary URL secret: ${err1.join("\n")}`);
+  assert.ok(!err1.join("\n").includes("glpat-AbCdEfGhIjKlMnOpQrSt1234"), `leaked glpat token: ${err1.join("\n")}`);
+
+  const err2 = [];
+  assert.equal(
+    runDevLoopCli(["metrics", "--checkout", root, "--repo", "corp/app", "--days", "1000000000"], {
+      stdout: () => {},
+      stderr: (s) => err2.push(s),
+    }),
+    1,
+  );
+  assert.match(err2.join("\n"), /dev-loop metrics error:/);
+});
+
+

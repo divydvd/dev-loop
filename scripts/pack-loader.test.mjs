@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1144,6 +1144,64 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
   }
   assert.ok(performance.now() - t0 < 100, "sanitizeSecretText must stay linear-time on adversarial inputs");
 });
+
+test("M3-MERGE-R1: writePackLock replaces pack.lock.json atomically and sanitizeSecretText redacts glpat and boundary URLs", (t) => {
+  const rawRoot = mkdtempSync(join(tmpdir(), "pack-atomic-"));
+  t.after(() => {
+    try { chmodSync(join(rawRoot, ".dev-loop"), 0o755); } catch {}
+    rmSync(rawRoot, { recursive: true, force: true });
+  });
+  const root = realpathSync(rawRoot);
+  mkdirSync(join(root, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "atomic-pack", version: "1.0.0" }, null, 2),
+    "utf8",
+  );
+
+  const { lockPath } = writePackLock({ repoRoot: root });
+  const oldBytes = readFileSync(lockPath, "utf8");
+  const fd = openSync(lockPath, "r");
+  t.after(() => { try { closeSync(fd); } catch {} });
+  const inoBefore = fstatSync(fd).ino;
+
+  // Updating lock must write to a temp file + rename so concurrent readers keep old inode intact
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "atomic-pack", version: "1.0.1" }, null, 2),
+    "utf8",
+  );
+  writePackLock({ repoRoot: root });
+  assert.notEqual(statSync(lockPath).ino, inoBefore, "writePackLock must atomically replace inode via rename");
+  const fdBuf = Buffer.alloc(Buffer.byteLength(oldBytes));
+  const bytesRead = readSync(fd, fdBuf, 0, fdBuf.length, 0);
+  assert.equal(fdBuf.subarray(0, bytesRead).toString("utf8"), oldBytes);
+  assert.deepEqual(readdirSync(join(root, ".dev-loop")).sort(), ["pack.json", "pack.lock.json"]);
+
+  // Failed temp write in read-only directory must leave existing valid 1.0.1 lock untouched
+  const v101Bytes = readFileSync(lockPath, "utf8");
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "atomic-pack", version: "1.0.2" }, null, 2),
+    "utf8",
+  );
+  if (process.getuid?.() !== 0) {
+    chmodSync(join(root, ".dev-loop"), 0o555);
+    assert.throws(() => writePackLock({ repoRoot: root }));
+    chmodSync(join(root, ".dev-loop"), 0o755);
+    assert.equal(readFileSync(lockPath, "utf8"), v101Bytes);
+  }
+
+  // Pre-truncation URL userinfo and GitLab glpat- redaction
+  const boundaryUrl = `${"x".repeat(366)} https://svc:BoundaryLeakSecret99@gitlab.corp.internal/api/v4/projects`;
+  const sanitizedUrl = sanitizeSecretText(boundaryUrl, 400);
+  assert.ok(!sanitizedUrl.includes("Bounda"), `leaked boundary URL password: ${sanitizedUrl}`);
+  assert.equal(
+    sanitizeSecretText("GitLab error: glpat-AbCdEfGhIjKlMnOpQrSt1234 rejected"),
+    "GitLab error: [REDACTED] rejected",
+  );
+});
+
 
 
 
