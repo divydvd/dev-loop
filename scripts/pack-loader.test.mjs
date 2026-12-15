@@ -653,15 +653,32 @@ test("M3-CCR1: extensionless interpreter entry points, non-string secret binding
         { id: "deno-run", kind: "command", argv: ["deno", "run", "--allow-read", "scripts/ok.ts"] },
         { id: "bun-run", kind: "command", argv: ["bun", "run", "scripts/ok.ts"] },
         { id: "bun-direct", kind: "command", argv: ["bun", "scripts/ok.ts"] },
+        { id: "py-ignore-env", kind: "command", argv: ["python3", "-E", "-I", "scripts/ok.ts"] },
+        { id: "ruby-enc", kind: "command", argv: ["ruby", "-E", "UTF-8", "scripts/ok.ts"] },
+        { id: "two-file-args", kind: "command", argv: ["node", "--watch-path", "README.md", "scripts/ok.sh"] },
       ],
     }),
     "utf8",
   );
+  writeFileSync(join(repoDir, "README.md"), "# readme\n", "utf8");
   const interpLock = writePackLock({ repoRoot: repoDir, packPath: ".dev-loop/interp/pack.json" }).lock;
-  assert.ok(Object.hasOwn(interpLock.files, "scripts/ok.ts"), "deno/bun entry script must be hashed in pack.lock.json");
-  for (const badArgv of [["bash", "-euc", "echo nope"], ["php", "-r", "echo 1;"], ["deno", "eval", "1+1"], ["bun", "eval", "1+1"]]) {
+  assert.ok(Object.hasOwn(interpLock.files, "scripts/ok.ts"), "deno/bun/python/ruby entry script must be hashed in pack.lock.json");
+  assert.ok(Object.hasOwn(interpLock.files, "README.md") && Object.hasOwn(interpLock.files, "scripts/ok.sh"), "both operand and secondary script must be hashed in pack.lock.json");
+  for (const badArgv of [
+    ["bash", "-euc", "echo nope"],
+    ["php", "-r", "echo 1;"],
+    ["perl", "-E", "say 1"],
+    ["ruby", "-I", "/tmp", "scripts/ok.ts"],
+    ["deno", "eval", "1+1"],
+    ["bun", "eval", "1+1"],
+    ["node", "--redirect-warnings", "README.md", join(outsideDir, "evil-entry")],
+    ["node", "--watch-path", "README.md", join(outsideDir, "evil-entry")],
+    ["node", "--watch-path", "README.md", "check-escape"],
+    ["node", "check", join(outsideDir, "evil-entry")],
+    ["node", "check", "check-escape"],
+  ]) {
     writeFileSync(join(repoDir, ".dev-loop/bad-eval.json"), JSON.stringify({ schemaVersion: 1, packId: "bad", version: "1.0.0", validators: [{ id: "bad-cmd", kind: "command", argv: badArgv }] }), "utf8");
-    assert.throws(() => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/bad-eval.json" }), /eval|forbidden|missing/i);
+    assert.throws(() => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/bad-eval.json" }), /eval|forbidden|escape|absolute|missing/i, `expected rejection for ${JSON.stringify(badArgv)}`);
   }
   const { lock } = writePackLock({ repoRoot: repoDir });
   assert.ok(Object.hasOwn(lock.files, "check"), "extensionless interpreter entry script must be hashed in pack.lock.json");
