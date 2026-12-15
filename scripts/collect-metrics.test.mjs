@@ -1457,6 +1457,62 @@ test("M1-T2: collectMetrics attaches additive coverage and unknownBecause across
     assert.equal(unavailRep.coverageSummary.coverage, "unavailable");
     assert.deepEqual(unavailRep.coverageSummary.unknownBecause, ["prs_truncated"]);
     assert.match(formatMarkdownReport(unavailRep), /\[coverage: unavailable — prs_truncated\]/);
+
+    // CCR-1: Uniquely matched session lacking timestamps and usage checkpoints marks route bucket partial
+    const bareSessionsDir = makeTempDir("cov-bare-sessions");
+    try {
+      const bareSDir = join(bareSessionsDir, "s-bare");
+      mkdirSync(bareSDir, { recursive: true });
+      writeFileSync(join(bareSDir, "workspace.yaml"), "id: s-bare\nrepository: org/app\ncreated_at: 2026-11-10T08:00:00Z\n");
+      writeFileSync(join(bareSDir, "events.jsonl"), `${JSON.stringify({ type: "assistant.message", data: { content: "https://github.com/org/app/pull/2" } })}\n`);
+      const bareRep = collectMetrics({
+        repo: "org/app",
+        prs: basePrs,
+        from: "2026-11-06T00:00:00Z",
+        to: "2026-11-13T00:00:00Z",
+        checkoutDir: dir,
+        sessionsDir: bareSessionsDir,
+        ledgerDir: sessionsDir,
+        targetRef: sha2,
+      });
+      assert.equal(bareRep.routeBuckets.small.coverage, "partial");
+      assert.ok(bareRep.routeBuckets.small.unknownBecause.includes("timing_unavailable"));
+      assert.ok(bareRep.routeBuckets.small.unknownBecause.includes("usage_unavailable"));
+    } finally {
+      rmSync(bareSessionsDir, { recursive: true, force: true });
+    }
+
+    // CCR-2: Production PR with non-matching head SHA and no checkoutDir records checkout_unavailable instead of 0% complete
+    const noCheckoutUnresolved = collectMetrics({
+      repo: "org/app",
+      prs: [{ ...basePrs[1], headRefOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: null,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+    });
+    assert.equal(noCheckoutUnresolved.verification.status, "checkout_unavailable");
+    assert.equal(noCheckoutUnresolved.verification.rate, null);
+    assert.equal(noCheckoutUnresolved.verification.coverage, "unavailable");
+    assert.ok(noCheckoutUnresolved.verification.unknownBecause.includes("checkout_unavailable"));
+    assert.equal(noCheckoutUnresolved.durableFirstPassYield.status, "checkout_unavailable");
+
+    // CCR-3: Missing head commit locally propagates verification commits_missing into durableFirstPassYield coverage
+    const missingHeadRep = collectMetrics({
+      repo: "org/app",
+      prs: [{ ...basePrs[1], headRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(missingHeadRep.verification.coverage, "partial");
+    assert.ok(missingHeadRep.verification.unknownBecause.includes("commits_missing"));
+    assert.equal(missingHeadRep.durableFirstPassYield.coverage, "partial");
+    assert.ok(missingHeadRep.durableFirstPassYield.unknownBecause.includes("commits_missing"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(sessionsDir, { recursive: true, force: true });
@@ -1643,6 +1699,19 @@ test("M1-T3 & M1-T4: --forge-provider executes external provider script safely v
     writeFileSync(prsTruncScript, 'process.stdout.write(JSON.stringify({ prsTruncated: true, prs: [] }));\n');
     const prsTruncOut = invokeForgeProvider(prsTruncScript, { repo: "acme/app", cwd: dir });
     assert.equal(prsTruncOut.truncated, true);
+
+    // CCR-4: Reject explicit empty --forge-provider "" / --forge-provider= and --prs-file ""
+    const emptyIsoFlags = ["--sessions-dir", join(dir, "no-sess"), "--ledger-dir", join(dir, "no-led")];
+    for (const emptyArgs of [
+      ["--forge-provider", "", ...emptyIsoFlags],
+      ["--forge-provider=", ...emptyIsoFlags],
+      ["--repo", "acme/app", "--forge-provider", "", ...emptyIsoFlags],
+      ["--prs-file", "", ...emptyIsoFlags],
+    ]) {
+      const emptyErrs = [];
+      assert.equal(runMetricsCli(emptyArgs, { stdout: () => {}, stderr: (l) => emptyErrs.push(l) }), 1);
+      assert.match(emptyErrs.join("\n"), /dev-loop metrics error:/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

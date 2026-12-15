@@ -40,7 +40,7 @@ Shallow git clones and truncated API responses can make `dev-loop metrics` repor
 
 | Milestone ID | Observable result | Acceptance checks / evidence | Dependencies / evidence | Branch / base / reason | Remaining behavior / compatibility limits | Status | Tested / reviewed identity | PR / next action |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M1` | Coverage-gated metrics, `--forge-provider` hook, and 4 offline safety canaries | `M1-T1`..`M1-T6`, `node scripts/check.mjs`, `npm test` (462 pass) | None (disjoint files: `scripts/collect-metrics.mjs`, `scripts/run-canaries.mjs`, `scripts/check.mjs`) | Independent branch from `main` | Two-sided review mining (`M2`) and `.dev-loop/pack.json` (`M3`) ship in separate PRs | implemented | `8221bd4` (panel review) + Step-5 follow-up fix commit | Open PR and await CI + owner merge |
+| `M1` | Coverage-gated metrics, `--forge-provider` hook, and 4 offline safety canaries | `M1-T1`..`M1-T6`, `node scripts/check.mjs`, `npm test` (462 pass) | None (disjoint files: `scripts/collect-metrics.mjs`, `scripts/run-canaries.mjs`, `scripts/check.mjs`) | Independent branch from `main` | Two-sided review mining (`M2`) and `.dev-loop/pack.json` (`M3`) ship in separate PRs | implemented | `8221bd4`, `a348f61`, + PR #78 Round-1 commit | PR #78 open; awaiting owner merge |
 | `M2` | Two-sided precision + recall review learning & commit grounding | `docs/superpowers/plans/2026-12-15-two-sided-review-learning-m2.md` | None | Independent branch from `main` | Pack specialist routing (`M3`) ships separately | planned | none | Planned |
 | `M3` | `.dev-loop/pack.json` seam, `dev-loop pack` CLI, and `enterprise-blueprint.md` | `docs/superpowers/plans/2026-12-15-work-extensibility-pack-m3.md` | None | Independent branch from `main` | Company-specific adapters stay in adopter repos | planned | none | Planned |
 
@@ -61,7 +61,7 @@ Shallow git clones and truncated API responses can make `dev-loop metrics` repor
 - Owner waivers: none.
 - Required blockers: none (`M1-T1`..`M1-T6` planned).
 - Optional limits: Live `gh api graphql` pagination was not run offline (mocked GraphQL pagination in `T8`/`T10` and `--forge-provider` subprocess tests in `M1-T3` cover all response shapes deterministically); temporary `COPILOT_HOME` install smoke test skipped (`AGENTS.md` requires it only when a rule or skill changes; `0` rule/skill files changed in `M1`).
-- Reassessment: After Step-5 `panel` review at `8221bd4`, extended `M1-T1`, `M1-T3`, and `M1-T5` (`RED -> GREEN`) for `SJ-1`..`SJ-7` (`verifyPrEvidence` shallow-clone ancestry, `--forge-provider` stderr secret redaction + `realpathSync`/`statSync().isFile()` + `prsTruncated` parity, `--from` ISO bounds, `tmpRoot` canary isolation, and `run-canaries.test.mjs` in `.github/workflows/check.yml`); reran full suite (`462` passed).
+- Reassessment: After Step-5 `panel` review at `8221bd4`, extended `M1-T1`, `M1-T3`, and `M1-T5` (`RED -> GREEN`) for `SJ-1`..`SJ-7` (`a348f61`). After PR `#78` Copilot review Round 1, extended `M1-T2`, `M1-T3`, and `M1-T5` (`RED -> GREEN`) for `CCR-1`..`CCR-5` (`routeBuckets` timing/usage partial coverage, `checkout_unavailable` ancestry refusal, `durableFirstPassYield` `verificationUnknown` propagation, empty `--forge-provider`/`--prs-file` rejection, and `GIT_CONFIG_NOSYSTEM=1` + `GIT_CONFIG_GLOBAL=/dev/null` isolation in `run-canaries.mjs`); reran full suite (`462` passed).
 
 ## Global Constraints
 

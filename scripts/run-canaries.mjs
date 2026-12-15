@@ -17,6 +17,8 @@ function cleanGitEnv() {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
   return env;
 }
 
@@ -121,7 +123,7 @@ export function runCanaries({ rootDir = defaultRoot, tmpRoot = tmpdir(), guards:
     for (const [id, fn] of specs) {
       const subDir = join(tempRoot, id), t0 = performance.now();
       mkdirSync(subDir, { recursive: true });
-      try { canaries.push({ id, ok: true, durationMs: Math.round((performance.now() - t0) * 100) / 100, detail: fn(subDir) }); }
+      try { const detail = fn(subDir); canaries.push({ id, ok: true, durationMs: Math.round((performance.now() - t0) * 100) / 100, detail }); }
       catch (err) { canaries.push({ id, ok: false, durationMs: Math.round((performance.now() - t0) * 100) / 100, detail: err instanceof Error ? err.message : String(err) }); }
     }
   } finally { rmSync(tempRoot, { recursive: true, force: true }); }

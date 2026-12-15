@@ -234,7 +234,7 @@ export function verifyPrEvidence(pr, { repo = "", ledgerData = null, checkoutDir
         : { verified: false, status: "unverified_prod_after_test", testedSha: anc };
     }
     if (shallow && validatedShas.length > 0) return { verified: null, status: "shallow_clone", testedSha: null };
-  }
+  } else if (validatedShas.length > 0) return { verified: null, status: "checkout_unavailable", testedSha: null };
   return { verified: false, status: "unverified", testedSha: null };
 }
 
@@ -608,14 +608,14 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
         dominantBottleneckShare = sums[dominantBottleneck] / totalBucketSec;
       }
     }
-    const bucketUnknown = truncated
-      ? ["prs_truncated"]
-      : uniqueSorted([
-          ...items.flatMap((i) => i.routeNotes || []),
-          ...(items.length > 0 && sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
-          ...(items.some((i) => i.session?.attribution === "unmatched_non_copilot_or_missing_session") ? ["sessions_unmatched"] : []),
-          ...(items.some((i) => i.session?.sharedSession) ? ["sessions_shared"] : []),
-        ]);
+    const bucketUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
+      ...items.flatMap((i) => i.routeNotes || []),
+      ...(items.length > 0 && sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
+      ...(items.some((i) => i.session?.attribution === "unmatched_non_copilot_or_missing_session") ? ["sessions_unmatched"] : []),
+      ...(items.some((i) => i.session?.sharedSession) ? ["sessions_shared"] : []),
+      ...(u.some((i) => !Number.isFinite(i.session?.activeSec)) ? ["timing_unavailable"] : []),
+      ...(u.some((i) => !Number.isFinite(i.session?.totalNanoAiu)) ? ["usage_unavailable"] : []),
+    ]);
     const bucketCoverage = truncated ? "unavailable" : bucketUnknown.length === 0 ? "complete" : "partial";
     return [route, {
       count: items.length, uniqueSessions: u.length, coverage: bucketCoverage, unknownBecause: bucketUnknown,
@@ -636,16 +636,16 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
   const allItems = Object.values(buckets).flat(), allVerifiable = verifiableCount === windowPrs.length;
   const windowFilesTruncated = windowPrs.some((p) => Boolean(p?.filesTruncated));
   const headMissingLocally = allItems.some((i) => i.evidence?.status === "unverified_head_missing_locally");
-  const verifyShallow = allItems.some((i) => i.evidence?.status === "shallow_clone");
-  const verificationStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : ledgerData ? "ok" : allVerifiable ? "exempt_only" : "unavailable";
-  const yieldStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : !allVerifiable ? "ledger_unavailable" : fixupStatus !== "ok" ? fixupStatus : sessionAnalysis.status !== "ok" ? "sessions_unavailable" : eligibleYieldCount === 0 ? (sessionAnalysis.mappedCount === 0 ? "unmatched_non_copilot_or_missing_session" : "no_attributed_sessions") : "ok";
+  const verifyShallow = allItems.some((i) => i.evidence?.status === "shallow_clone"), verifyNoCheckout = allItems.some((i) => i.evidence?.status === "checkout_unavailable");
+  const verificationStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : verifyNoCheckout ? "checkout_unavailable" : ledgerData ? "ok" : allVerifiable ? "exempt_only" : "unavailable";
+  const yieldStatus = truncated ? "prs_truncated" : windowPrs.length === 0 ? "no_prs" : verifyShallow ? "shallow_clone" : verifyNoCheckout ? "checkout_unavailable" : !allVerifiable ? "ledger_unavailable" : fixupStatus !== "ok" ? fixupStatus : sessionAnalysis.status !== "ok" ? "sessions_unavailable" : eligibleYieldCount === 0 ? (sessionAnalysis.mappedCount === 0 ? "unmatched_non_copilot_or_missing_session" : "no_attributed_sessions") : "ok";
 
   const durabilityUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...(codeSurvival.unknownBecause || []), ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []), ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : [])]);
   const durabilityCoverage = truncated ? "unavailable" : durabilityUnknown.length === 0 ? "complete" : "partial";
   const verificationUnknown = truncated ? ["prs_truncated"] : verificationStatus === "unavailable"
     ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])])
-    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(verifyShallow ? ["shallow_clone"] : []), ...(!ledgerData && !allVerifiable ? ["ledger_unavailable"] : [])]);
-  const verificationCoverage = truncated || verificationStatus === "unavailable" || (verifyShallow && verifiableCount === 0) ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
+    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(verifyShallow ? ["shallow_clone"] : []), ...(verifyNoCheckout ? ["checkout_unavailable"] : []), ...(!ledgerData && !allVerifiable ? ["ledger_unavailable"] : [])]);
+  const verificationCoverage = truncated || verificationStatus === "unavailable" || ((verifyShallow || verifyNoCheckout) && verifiableCount === 0) ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
   const autonomyUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
     ...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
     ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
@@ -653,10 +653,10 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
     ...(commitInfoCount < windowPrs.length ? ["commits_missing"] : []),
   ]);
   const autonomyCoverage = truncated || (windowPrs.length > 0 && sessionAnalysis.status !== "ok" && commitInfoCount === 0) ? "unavailable" : autonomyUnknown.length === 0 ? "complete" : "partial";
-  const yieldReasonMap = { prs_truncated: ["prs_truncated"], ledger_unavailable: ["ledger_unavailable"], shallow_clone: ["shallow_clone"], blame_unavailable: ["checkout_unavailable"], commit_missing: ["commits_missing"], sessions_unavailable: ["sessions_unavailable"], unmatched_non_copilot_or_missing_session: ["sessions_unmatched"], no_attributed_sessions: ["sessions_shared"] };
+  const yieldReasonMap = { prs_truncated: ["prs_truncated"], ledger_unavailable: ["ledger_unavailable"], shallow_clone: ["shallow_clone"], checkout_unavailable: ["checkout_unavailable"], blame_unavailable: ["checkout_unavailable"], commit_missing: ["commits_missing"], sessions_unavailable: ["sessions_unavailable"], unmatched_non_copilot_or_missing_session: ["sessions_unmatched"], no_attributed_sessions: ["sessions_shared"] };
   const yieldUnknown = truncated ? ["prs_truncated"] : windowPrs.length === 0 ? [] : yieldStatus !== "ok"
-    ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...(windowFilesTruncated ? ["files_truncated"] : [])])
-    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(eligibleYieldCount < windowPrs.length ? [...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : [])] : [])]);
+    ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...verificationUnknown])
+    : uniqueSorted([...verificationUnknown, ...(eligibleYieldCount < windowPrs.length ? [...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : [])] : [])]);
   const yieldCoverage = truncated || (windowPrs.length > 0 && yieldStatus !== "ok") ? "unavailable" : yieldUnknown.length === 0 ? "complete" : "partial";
   const summaryUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...durabilityUnknown, ...verificationUnknown, ...autonomyUnknown, ...yieldUnknown, ...Object.values(routeBuckets).flatMap((b) => b.unknownBecause || [])]);
   const summaryCoverage = truncated || [durabilityCoverage, verificationCoverage, autonomyCoverage, yieldCoverage].every((c) => c === "unavailable") ? "unavailable" : summaryUnknown.length === 0 ? "complete" : "partial";
@@ -772,7 +772,7 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
       "ledger-dir": { type: "string", default: join(homedir(), ".copilot", "work-ledger") }, "sessions-dir": { type: "string", default: join(homedir(), ".copilot", "session-state") },
       from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string", default: "14" }, "target-ref": { type: "string", default: "HEAD" }, format: { type: "string", default: "markdown" },
     } });
-    if (v["prs-file"] && v["forge-provider"]) throw new Error("Cannot combine --prs-file with --forge-provider; pass one PR source.");
+    if (v["prs-file"] !== undefined && v["forge-provider"] !== undefined) throw new Error("Cannot combine --prs-file with --forge-provider; pass one PR source.");
     if (v.format !== "markdown" && v.format !== "json") throw new Error(`Invalid --format "${v.format}". Expected markdown or json.`);
     const maturityDays = v["maturity-days"] === "" ? Number.NaN : Number(v["maturity-days"]);
     if (!Number.isFinite(maturityDays) || maturityDays < 0) throw new Error(`Invalid --maturity-days "${v["maturity-days"]}". Expected a number >= 0.`);
@@ -791,14 +791,13 @@ export function runMetricsCli(argv = process.argv.slice(2), { cwd = process.cwd(
     if (fromIso && toIso && Date.parse(fromIso) > Date.parse(toIso)) throw new Error("--from must be <= --to.");
     const cutoffMs = fromIso ? Date.parse(fromIso) - maturityDays * DAY_MS * 2 : -Infinity;
     let prs = [];
-    if (v["prs-file"]) {
+    if (v["prs-file"] !== undefined) {
+      if (!v["prs-file"].trim()) throw new Error(`Invalid --prs-file "${v["prs-file"]}". Expected a JSON file path.`);
       const parsedPrs = JSON.parse(readFileSync(resolve(cwd, v["prs-file"]), "utf8"));
       if (Array.isArray(parsedPrs)) prs = parsedPrs;
-      else if (Array.isArray(parsedPrs?.prs)) {
-        prs = [...parsedPrs.prs];
-        Object.defineProperty(prs, "truncated", { value: Boolean(parsedPrs.truncated || parsedPrs.prsTruncated), enumerable: false });
-      } else throw new Error(`Invalid --prs-file "${v["prs-file"]}". Expected a JSON array or { prs: [...] }.`);
-    } else if (v["forge-provider"]) {
+      else if (Array.isArray(parsedPrs?.prs)) { prs = [...parsedPrs.prs]; Object.defineProperty(prs, "truncated", { value: Boolean(parsedPrs.truncated || parsedPrs.prsTruncated), enumerable: false }); }
+      else throw new Error(`Invalid --prs-file "${v["prs-file"]}". Expected a JSON array or { prs: [...] }.`);
+    } else if (v["forge-provider"] !== undefined) {
       prs = invokeForgeProvider(v["forge-provider"], { repo: v.repo, fromIso, toIso, cutoffMs, cwd });
     } else if (v.repo) {
       prs = fetchMergedPrs(v.repo, { cutoffMs });

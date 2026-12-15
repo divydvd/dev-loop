@@ -81,6 +81,23 @@ test("M1-T5: runCanaries passes all 4 planted-fault safety canaries in <3s, clea
     assert.equal(exitFail, 1);
     assert.match(failErrs.join("\n"), /canary-shallow-clone-metrics/);
 
+    // CCR-5: Isolate canary git fixtures from broken global ~/.gitconfig (commit.gpgsign=true)
+    const poisonedHome = mkdtempSync(join(isolatedTmpRoot, "poisoned-home-"));
+    try {
+      writeFileSync(join(poisonedHome, ".gitconfig"), "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg-binary\n");
+      const prevHome = process.env.HOME;
+      process.env.HOME = poisonedHome;
+      try {
+        const underPoisonedHome = runCanaries({ rootDir: REPO_ROOT, tmpRoot: isolatedTmpRoot });
+        assert.equal(underPoisonedHome.ok, true, `canaries must ignore global gitconfig: ${JSON.stringify(underPoisonedHome.canaries)}`);
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+    } finally {
+      rmSync(poisonedHome, { recursive: true, force: true });
+    }
+
     // Isolated tmpRoot has zero leftover directories even while concurrentSibling exists in os.tmpdir()
     const leaked = readdirSync(isolatedTmpRoot);
     assert.deepEqual(leaked, [], `leaked temp dirs in isolatedTmpRoot: ${leaked.join(", ")}`);
