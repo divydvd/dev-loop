@@ -111,7 +111,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   const readFile = readFileAtRev ? (rel, lbl, opt = false, allowDir = false) => { const c = readFileAtRev(rel, { allowDir }); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } const bytes = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8"); return { bytes, content: bytes.toString("utf8"), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt, resolvedRefs);
   const manifestEntry = readFile(manifestRel, "pack manifest", !explicit), lockEntry = skipLockVerify ? null : readFile(lockRel, "pack lockfile", true);
   if (!manifestEntry) { if (requireLock || lockEntry) throw packError(`Missing pack manifest (${manifestRel}) while lock verification is active.`); return null; }
-  let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${e.message}`); }
+  let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${sanitizeSecretText(e.message, 200)}`); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw packError(`Invalid ${manifestRel}: expected JSON object.`);
   for (const k of Object.keys(raw)) if (!ALLOWED_PACK_KEYS.has(k)) throw packError(`Unknown key '${k}' in ${manifestRel}.`);
   if (raw.schemaVersion !== 1 || typeof raw.packId !== "string" || !PACK_ID_RE.test(raw.packId) || typeof raw.version !== "string" || !raw.version.trim() || (raw.description !== undefined && typeof raw.description !== "string")) throw packError(`Invalid schemaVersion, packId, version, or description in ${manifestRel}.`);
@@ -181,7 +181,7 @@ function stripCommentsForTokens(rawLine, relPath, state) {
     if (!allowHash && ch === "/" && rawLine[i + 1] === "*") { const e = rawLine.indexOf("*/", i + 2); if (e < 0) { cmt += ` ${rawLine.slice(i + 2)}`; inBlock = true; break; } cmt += ` ${rawLine.slice(i + 2, e)}`; i = e + 1; continue; }
     if (allowRx && ch === "/") {
       const prev = nextTok();
-      if (!prev || ctrlClosed || (!/(?:\+\+|--)$/.test(prev) && /[({[};:?,=!?&|+\-*%^~]$/.test(prev)) || /(?:^|[^A-Za-z0-9_$.])(?:return|throw|case|typeof|void|delete|in|instanceof|of|await|yield|else|do)$/.test(prev)) {
+      if (!prev || ctrlClosed || (!/(?:\+\+|--)$/.test(prev) && /(?:=>|\.\.\.|[({[};:?,=!?&|+\-*%^~])$/.test(prev)) || /(?:^|[^A-Za-z0-9_$.])(?:return|throw|case|typeof|void|delete|in|instanceof|of|await|yield|else|do)$/.test(prev)) {
         let j = i + 1, inCls = false; for (; j < rawLine.length; j += 1) { if (rawLine[j] === "\\") j += 1; else if (rawLine[j] === "[") inCls = true; else if (rawLine[j] === "]") inCls = false; else if (rawLine[j] === "/" && !inCls) break; }
         if (j < rawLine.length) { while (/[A-Za-z]/.test(rawLine[j + 1] ?? "")) j += 1; out += rawLine.slice(i, j + 1); tok += "0"; ctrlClosed = false; i = j; continue; }
       }
@@ -240,7 +240,7 @@ export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE",
       }
     } else if (val.kind === "command") {
       try { execFileSync(val.resolvedExec.cmd, val.resolvedExec.args, { cwd: realRepoRoot, env: sanitizedSubprocessEnv({ DEV_LOOP_BASE: String(base), DEV_LOOP_HEAD: String(head), DEV_LOOP_REPO_ROOT: realRepoRoot }), shell: false, timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
-      catch (err) { if (typeof err?.status !== "number") throw packError(`Validator '${val.id}' failed to execute: ${err.message}`); findings.push({ validatorId: val.id, kind: val.kind, rule: "command-exit-nonzero", exitCode: err.status, citedExternalRef: false, severity: effectiveMode === "strict" ? "blocking" : "advisory", snippet: sanitizeSecretText(err.stderr || err.stdout || err.message, 200) }); }
+      catch (err) { if (typeof err?.status !== "number") throw packError(`Validator '${val.id}' failed to execute: ${sanitizeSecretText(String(err?.stderr ?? "").trim() || String(err?.stdout ?? "").trim() || err?.message, 200)}`); findings.push({ validatorId: val.id, kind: val.kind, rule: "command-exit-nonzero", exitCode: err.status, citedExternalRef: false, severity: effectiveMode === "strict" ? "blocking" : "advisory", snippet: sanitizeSecretText(err.stderr || err.stdout || err.message, 200) }); }
     }
     findingsCount += findings.length; blockingCount += findings.filter((f) => f.severity === "blocking").length; results.push({ id: val.id, kind: val.kind, mode: effectiveMode, findings });
   }
@@ -259,7 +259,7 @@ export function runPackCli(argv = process.argv.slice(2), io = {}) {
     if (sub === "check" || sub === "validate") { const pack = loadProjectPack({ repoRoot, packPath, requireLock }); stdout(jsonOut ? `${JSON.stringify(pack ? { present: true, packId: pack.packId, version: pack.version, lockVerified: pack.lockVerified } : { present: false }, null, 2)}\n` : pack ? `Pack ${pack.packId}@${pack.version}: valid (lockVerified=${pack.lockVerified})\n` : "No .dev-loop/pack.json present (optional).\n"); return 0; }
     if (sub === "run-validators") { const res = runPackValidators({ repoRoot, packPath, base: values.base, head: values.head ?? "WORKTREE", strict: Boolean(values.strict), requireLock }); stdout(jsonOut ? `${JSON.stringify(res, null, 2)}\n` : `Pack validators (${res.mode}): ${res.findingsCount} finding(s), ${res.blockingCount} blocking\n`); return res.blockingCount > 0 ? 1 : 0; }
     throw packError(`Unknown pack subcommand: ${sub}.`);
-  } catch (err) { stderr(`Error: ${err.message}\n`); return err.exitCode ?? 2; }
+  } catch (err) { stderr(`Error: ${sanitizeSecretText(err.message, 400)}\n`); return err.exitCode ?? 2; }
 }
 export const isDirectCli = (metaUrl, argv1 = process.argv[1]) => { if (!argv1) return false; try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return resolve(argv1) === fileURLToPath(metaUrl); } };
 if (isDirectCli(import.meta.url)) process.exit(runPackCli());

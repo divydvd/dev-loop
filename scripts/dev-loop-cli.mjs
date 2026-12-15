@@ -26,7 +26,7 @@ function runMetricsWithOptionalPack(mArgs, io) {
   let mv; if (mArgs.includes("-h") || mArgs.includes("--help")) return runner(mArgs, io);
   try { mv = parseArgs({ args: mArgs, options: METRICS_OPTS }).values; } catch { return runner(mArgs, io); }
   const repoRoot = resolve(io.cwd ?? process.cwd(), strOpt(mv.checkout) || "."); if (mv["prs-file"] !== undefined || mv["forge-provider"] !== undefined || !existsSync(repoRoot)) return runner(mArgs, io);
-  let pack = null; try { pack = loadProjectPack({ repoRoot }); } catch (e) { errOut(`dev-loop metrics error: ${e.message}`); return e.exitCode ?? 2; }
+  let pack = null; try { pack = loadProjectPack({ repoRoot }); } catch (e) { errOut(`dev-loop metrics error: ${sanitizeSecretText(e.message, 400)}`); return e.exitCode ?? 2; }
   if (!pack?.resolvedForgeProvider || io.metricsRunner) return runner(pack?.resolvedForgeProvider ? [...mArgs, "--forge-provider", pack.resolvedForgeProvider] : mArgs, io);
   const fmt = strOpt(mv.format) ?? "markdown", daysRaw = strOpt(mv.days), matRaw = strOpt(mv["maturity-days"]) ?? "14", matDays = matRaw === "" ? NaN : Number(matRaw), nowMs = io.nowMs ?? Date.now();
   let fromIso = strOpt(mv.from), toIso = strOpt(mv.to);
@@ -39,7 +39,7 @@ function runMetricsWithOptionalPack(mArgs, io) {
   if (fromIso && toIso && Date.parse(fromIso) > Date.parse(toIso)) return runner(mArgs, io);
   try {
     const cutoffMs = fromIso ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN, fpArgs = ["--op", "merged-prs", "--repo", strOpt(mv.repo) ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) && Math.abs(cutoffMs) <= 8.64e15 ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
-    const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:NODE_|GIT_|LD_|DYLD_)/.test(k) && k !== "BASH_ENV" && k !== "ENV"));
+    const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => (k === "NODE_EXTRA_CA_CERTS" || !/^(?:NODE_|GIT_|LD_|DYLD_)/.test(k)) && k !== "BASH_ENV" && k !== "ENV"));
     const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: io.forgeTimeoutMs ?? 30_000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
     const prs = Array.isArray(raw) ? raw : Array.isArray(raw?.prs) ? raw.prs : null; if (!prs) throw new Error("forgeProvider must emit { prs: [...] } or [...]");
     const tmp = mkdtempSync(join(tmpdir(), "dev-loop-forge-")), prsPath = join(tmp, "prs.json");

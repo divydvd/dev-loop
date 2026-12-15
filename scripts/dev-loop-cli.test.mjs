@@ -537,4 +537,48 @@ test("M3-MERGE-R2: pack forgeProvider redacts boundary URLs and glpat tokens and
   assert.match(err2.join("\n"), /dev-loop metrics error:/);
 });
 
+test("M3-CCR5-CLI: pack forgeProvider preserves NODE_EXTRA_CA_CERTS while stripping preload NODE_ variables", (t) => {
+  const { root } = makePackRepo(t);
+  const envOutPath = join(root, "seen-env.json");
+  const emptyDir = mkdtempSync(join(tmpdir(), "empty-m3-ca-"));
+  t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
+  mkdirSync(join(root, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(root, ".dev-loop", "forge.mjs"),
+    `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(envOutPath)}, JSON.stringify({ ca: process.env.NODE_EXTRA_CA_CERTS ?? null, opts: process.env.NODE_OPTIONS ?? null }));
+process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
+`,
+    "utf8",
+  );
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "ca-pack", version: "1.0.0", forgeProvider: ".dev-loop/forge.mjs" }, null, 2),
+    "utf8",
+  );
+  assert.equal(runDevLoopCli(["pack", "lock", "--repo-root", root], { stdout: () => {}, stderr: () => {} }), 0);
+
+  const prevCa = process.env.NODE_EXTRA_CA_CERTS;
+  const prevOpts = process.env.NODE_OPTIONS;
+  process.env.NODE_EXTRA_CA_CERTS = "/etc/ssl/certs/corp-root-ca.pem";
+  process.env.NODE_OPTIONS = "--title=should-be-stripped";
+  t.after(() => {
+    if (prevCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+    else process.env.NODE_EXTRA_CA_CERTS = prevCa;
+    if (prevOpts === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = prevOpts;
+  });
+
+  const err = [];
+  const exit = runDevLoopCli(
+    ["metrics", "--checkout", root, "--repo", "corp/app", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+    { stdout: () => {}, stderr: (s) => err.push(s) },
+  );
+  assert.equal(exit, 0, err.join("\n"));
+  const seenEnv = JSON.parse(readFileSync(envOutPath, "utf8"));
+  assert.equal(seenEnv.ca, "/etc/ssl/certs/corp-root-ca.pem");
+  assert.equal(seenEnv.opts, null);
+});
+
+
 

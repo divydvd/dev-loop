@@ -1239,6 +1239,71 @@ test("M3-MERGE-R1: writePackLock replaces pack.lock.json atomically and sanitize
   );
 });
 
+test("M3-CCR5-PACK: recognizes arrow-function regex literals before hex tokens and redacts signal-killed validator stderr", (t) => {
+  const { repoDir, baseSha } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(
+    join(repoDir, "src", "widget.ts"),
+    "export const matches = value => /[/*]/.test(value);\nexport const color = '#abcdef';\n",
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, ".dev-loop", "sigterm-leak.mjs"),
+    'process.stderr.write("fatal: password=syntheticCredential123456\\n"); process.kill(process.pid, "SIGTERM");\n',
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, ".dev-loop", "pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "ccr5-pack",
+        version: "1.0.0",
+        validators: [{ id: "tokens", kind: "design-token-literals", mode: "strict", includePaths: ["src/**"] }],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const res = runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true });
+  assert.equal(res.blockingCount, 1);
+  assert.equal(res.results[0].findings[0]?.literal, "#abcdef");
+
+  writeFileSync(
+    join(repoDir, ".dev-loop", "pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "ccr5-pack",
+        version: "1.0.0",
+        validators: [{ id: "sigterm-val", kind: "command", mode: "strict", argv: [process.execPath, ".dev-loop/sigterm-leak.mjs"] }],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  assert.throws(
+    () => runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true }),
+    (err) => {
+      assert.ok(!err.message.includes("syntheticCredential123456"), `leaked credential in error: ${err.message}`);
+      assert.match(err.message, /\[REDACTED\]/);
+      return true;
+    },
+  );
+  const cliErr = [];
+  const cliCode = runPackCli(["run-validators", "--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--strict"], {
+    stdout: () => {},
+    stderr: (s) => cliErr.push(s),
+  });
+  assert.equal(cliCode, 2);
+  assert.ok(!cliErr.join("").includes("syntheticCredential123456"), `leaked credential on stderr: ${cliErr.join("")}`);
+  assert.match(cliErr.join(""), /\[REDACTED\]/);
+});
+
+
 
 
 
