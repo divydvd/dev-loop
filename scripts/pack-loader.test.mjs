@@ -1039,12 +1039,14 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
           jsonSingleConn: JSON.stringify({ conn: "password='alpha \\'BRAVO\\' CHARLIE' mode=ro" }),
           jsonBacktickConn: JSON.stringify({ conn: "api_key=`alpha \\`BRAVO\\` CHARLIE` mode=ro" }),
           jsonSingleSlash: JSON.stringify({ conn: "password='slash\\\\' mode=ro" }),
+          backslashEarly: "host=db password=abc\\defghijklmnop mode=ro",
+          backslashLate: "host=db password=abcdefgh\\ijklmnop mode=ro",
         },
         specialistRoles: [
           {
             id: "json-focus-audit",
             focus: JSON.stringify({
-              auth: "Bearer 'alpha \\'BRAVO\\' CHARLIE' and Basic `delta \\`ECHO\\` FOXTROT` mode=ro",
+              auth: "Bearer 'alpha \\'BRAVO\\' CHARLIE' and Basic `delta \\`ECHO\\` FOXTROT` and Bearer abc\\defghijklmnop and Basic abcdefgh\\ijklmnop mode=ro",
             }),
             triggerPaths: ["src/**"],
           },
@@ -1066,9 +1068,11 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
   assert.equal(pack.bindings.jsonSingleConn, '{"conn":"password=\'[REDACTED]\' mode=ro"}');
   assert.equal(pack.bindings.jsonBacktickConn, '{"conn":"api_key=`[REDACTED]` mode=ro"}');
   assert.equal(pack.bindings.jsonSingleSlash, '{"conn":"password=\'[REDACTED]\' mode=ro"}');
+  assert.equal(pack.bindings.backslashEarly, "host=db password=[REDACTED] mode=ro");
+  assert.equal(pack.bindings.backslashLate, "host=db password=[REDACTED] mode=ro");
   assert.equal(
     pack.specialistRoles[0].focus,
-    '{"auth":"Bearer \'[REDACTED]\' and Basic `[REDACTED]` mode=ro"}',
+    '{"auth":"Bearer \'[REDACTED]\' and Basic `[REDACTED]` and Bearer [REDACTED] and Basic [REDACTED] mode=ro"}',
   );
 
   assert.equal(
@@ -1115,6 +1119,16 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
     sanitizeSecretText('host=db password="unclosed secret phrase with spaces', 240),
     'host=db password="[REDACTED]"',
   );
+  assert.equal(sanitizeSecretText("password=abc\\defghijklmnop"), "password=[REDACTED]");
+  assert.equal(sanitizeSecretText("password=abcdefgh\\ijklmnop"), "password=[REDACTED]");
+  assert.equal(sanitizeSecretText("Bearer abc\\defghijklmnop"), "Bearer [REDACTED]");
+  assert.equal(sanitizeSecretText("Bearer abcdefgh\\ijklmnop"), "Bearer [REDACTED]");
+  assert.equal(sanitizeSecretText("Basic abc\\defghijklmnop"), "Basic [REDACTED]");
+  assert.equal(sanitizeSecretText("Basic abcdefgh\\ijklmnop"), "Basic [REDACTED]");
+  assert.equal(
+    sanitizeSecretText('\\"conn\\":\\"password=abc\\\\defghijklmnop\\"'),
+    '\\"conn\\":\\"password=[REDACTED]\\"',
+  );
 
   const t0 = performance.now();
   for (const adv of [
@@ -1123,6 +1137,8 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
     `connection=${"token_".repeat(20000)}`,
     `"${'\\"'.repeat(2500)}password=`,
     `{"conn":"${"password='' ".repeat(2000)}"}`,
+    `password=${"\\".repeat(20000)}"`,
+    `password=${"\\".repeat(5)}"`,
   ]) {
     sanitizeSecretText(adv);
   }
