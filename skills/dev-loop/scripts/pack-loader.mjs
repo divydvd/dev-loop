@@ -63,48 +63,47 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false, re
   if (!Array.isArray(argv) || argv.length === 0 || argv.length > 32) throw packError(`Validator ${id}: invalid argv.`);
   const localScripts = [], resolvedArgs = [], execReal = realpathSync(process.execPath);
   const loadScript = (relRaw, idx) => { const relNorm = normalizeRepoRelPath(relRaw, `validators[${id}].argv[${idx}]`), loaded = readFile(relNorm, `validator script (${id})`); localScripts.push({ relPath: relNorm, bytes: loaded.bytes }); return loaded.realAbs ?? join(realRepoRoot, relNorm); };
-  let resolvedCmd = "", cmdBase = "", entrySeen = false, subcmdSeen = false, isInterp = false;
+  let resolvedCmd = "", cmdBase = "", entrySeen = false, subcmdSeen = false, isInterp = false, cwdRel = ""; const relSeen = [];
+  const noTrav = (s, idx) => { if (typeof s !== "string" || s.includes("\0") || /(?:^|[\\/=]|^-[A-Za-z0-9])\.\.(?:[\\/]|$)/.test(s)) throw packError(`Validator ${id}: '..' traversal or invalid argv[${idx}].`); };
+  const extractCand = (s) => { if (/^(?:--?[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+)=/.test(s)) { let v = s.slice(s.indexOf("=") + 1); for (let k = v.indexOf("="); k > 0 && /^[A-Za-z0-9_.-]+$/.test(v.slice(0, k)); k = v.indexOf("=")) v = v.slice(k + 1); return { cand: v, hash: true }; } if (/^-[A-Za-z0-9]/.test(s) && s.length > 2) { const rest = s.slice(2); if (rest.includes("/") || rest.includes("\\") || /^[A-Za-z]:[\\/]/.test(rest)) return { cand: rest, hash: true }; if (/^-[CILfo]/.test(s)) return { cand: rest, hash: false }; } return { cand: s, hash: true }; };
+  const checkPath = (rawCand, idx, hashFile = true, rec = true) => {
+    const t0 = rawCand.trim(), cand = t0.replace(/^:(?:\([^)]*\)|[/!^])+/, ""); if (/^file:/i.test(t0) || /^file:/i.test(cand) || cand.startsWith("~")) throw packError(`Validator ${id}: forbidden path in argv[${idx}].`); let norm = null;
+    if (isAbsolute(cand) || cand.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(cand) || (process.platform === "win32" && /^[A-Za-z]:/.test(cand))) { if (!isAbsolute(cand)) throw packError(`Validator ${id}: argv[${idx}] escapes repository root.`); const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${idx}] escapes repository root.`); norm = r; }
+    else if (!cand.startsWith("-") && !cand.includes("://")) { const c = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, ""); if (c && !c.split("/").some((p) => !p || p === "." || p === "..")) { if (rec) relSeen.push([c, idx]); norm = cwdRel ? `${cwdRel}/${c}` : c; } else if ((cand === "." || cand === "./") && cwdRel) norm = cwdRel; }
+    if (!norm) return null; const parts = norm.split("/"), wIdx = parts.findIndex((p) => /[*?[\]]/.test(p)); if (wIdx === 0) return null; if (wIdx > 0) { norm = parts.slice(0, wIdx).join("/"); hashFile = false; }
+    if (isRev) { const f = readFile(norm, `validator arg (${id})`, true, true); if (f && hashFile) localScripts.push({ relPath: norm, bytes: f.bytes }); }
+    else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`, resolvedRefs); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${idx}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${idx}] escapes repository root.`); if (hashFile && statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
+    return norm; };
+  const setCwd = (rawDir, idx) => { if (!rawDir.trim() || /[*?[\]]/.test(rawDir)) throw packError(`Validator ${id}: invalid path in argv[${idx}].`); const d = checkPath(rawDir, idx, false, false); if (d !== null) { cwdRel = d; for (const [rc, ri] of relSeen) checkPath(rc, ri, false, false); } };
   for (let i = 0; i < argv.length; i += 1) {
-    const item = argv[i];
-    if (typeof item !== "string" || (i === 0 && !item.trim()) || item.includes("\0") || /(?:^|[\\/=])\.\.(?:[\\/]|$)/.test(item)) throw packError(`Validator ${id}: '..' traversal or invalid argv[${i}].`);
+    const item = argv[i]; noTrav(item, i); if (i === 0 && !item.trim()) throw packError(`Validator ${id}: invalid argv[0].`);
     if (i === 0) {
-      const t = item.trim();
-      if (/^env(?:\.exe)?$/i.test(t)) throw packError(`Validator ${id}: 'env' wrapper is forbidden in argv[0].`);
+      const t = item.trim(); if (/^env(?:\.exe)?$/i.test(t)) throw packError(`Validator ${id}: 'env' wrapper is forbidden in argv[0].`);
       if (!t.includes("/") && !t.includes("\\") && !/^[A-Za-z]:/.test(t)) { resolvedCmd = cmdBase = t; isInterp = INTERP_RE.test(t); continue; }
-      if (isAbsolute(t)) {
-        let binReal = null; try { binReal = realpathSync(t); } catch { binReal = null; }
-        if (binReal === execReal) { resolvedCmd = execReal; cmdBase = "node"; isInterp = true; continue; }
-        const r = relative(realRepoRoot, resolve(t)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[0] escapes repository root.`);
-        resolvedCmd = loadScript(r, 0); entrySeen = true; continue;
-      }
+      if (isAbsolute(t)) { let binReal = null; try { binReal = realpathSync(t); } catch { binReal = null; } if (binReal === execReal) { resolvedCmd = execReal; cmdBase = "node"; isInterp = true; continue; } const r = relative(realRepoRoot, resolve(t)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[0] escapes repository root.`); resolvedCmd = loadScript(r, 0); entrySeen = true; continue; }
       resolvedCmd = loadScript(t, 0); entrySeen = true; continue;
     }
+    const isJs = /^(?:node|nodejs|deno|bun|tsx|ts-node)(?:\.exe)?$/i.test(cmdBase);
     if (!entrySeen) {
-      const isSh = /^(?:sh|bash|zsh|dash|ksh)(?:\.exe)?$/i.test(cmdBase), isPy = /^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(cmdBase), isRb = /^ruby(?:\.exe)?$/i.test(cmdBase), isPl = /^perl(?:\.exe)?$/i.test(cmdBase), isPhp = /^php(?:\.exe)?$/i.test(cmdBase), isJs = /^(?:node|nodejs|deno|bun|tsx|ts-node)(?:\.exe)?$/i.test(cmdBase);
-      const badEval = isSh ? /^-[A-Za-z]*c|^--command(?:=|$)/ : isPy ? /^-[A-Za-z]*[cm]/ : isRb ? /^-[A-Za-z]*[exS]|^--eval(?:=|$)/ : isPl ? /^-[A-Za-z]*[eExS]/ : isPhp ? /^-[A-Za-z]*[rc]|^--(?:run|php-ini)(?:=|$)/ : isJs ? /^-[A-Za-z]*[ep]|^--(?:eval|print|redirect-warnings|diagnostic-dir|openssl-config|icu-data-dir|cpu-prof|heap-prof|test-reporter)(?:=|$|-)/ : /^-(?:e|p|c)|^--(?:eval|print|command)(?:=|$)/;
+      const isSh = /^(?:sh|bash|zsh|dash|ksh)(?:\.exe)?$/i.test(cmdBase), isPy = /^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(cmdBase), isRb = /^ruby(?:\.exe)?$/i.test(cmdBase), isPl = /^perl(?:\.exe)?$/i.test(cmdBase), isPhp = /^php(?:\.exe)?$/i.test(cmdBase);
+      const badEval = isSh ? /^-[A-Za-z]*c|^--command(?:=|$)/ : isPy ? /^-[A-Za-z]*[cm]/ : isRb ? /^-[A-Za-z]*[exS]|^--eval(?:=|$)/ : isPl ? /^-[A-Za-z]*[eExS]/ : isPhp ? /^-[A-Za-z]*[rc]|^--(?:run|php-ini)(?:=|$)/ : isJs ? /^-[A-Za-z]*[ep]|^--(?:eval|print|redirect-warnings|diagnostic-dir|openssl-config|icu-data-dir|cpu-prof|heap-prof|test-reporter)(?:=|$|-)/ : /^-(?:e|p|c)|^--(?:eval|print|command|config-env)(?:=|$)/;
       if (badEval.test(item) || ((isRb || isPl || isPhp) && /^-I/.test(item))) throw packError(`Validator ${id}: forbidden eval or config flag in argv[${i}].`);
       if (/^(?:deno|bun)(?:\.exe)?$/i.test(cmdBase) && !subcmdSeen && !item.startsWith("-")) { if (item === "run") { subcmdSeen = true; resolvedArgs.push(item); continue; } if (/^deno/i.test(cmdBase) || /^(?:eval|exec|x)$/i.test(item)) throw packError(`Validator ${id}: forbidden ${cmdBase} subcommand '${item}'.`); }
-      if (item === "--") { resolvedArgs.push("--"); if (isInterp) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing script after '--'.`); resolvedArgs.push(loadScript(String(argv[++i]), i)); entrySeen = true; } continue; }
-      const preloadEq = item.match(/^(-r|--require|--import|--(?:experimental-)?loader|--env-file(?:-if-exists)?|--rcfile|--init-file|--import-map|--config)=(.+)$/);
-      if (preloadEq) { const p = loadScript(preloadEq[2], i); resolvedArgs.push(`${preloadEq[1]}=${/^--(?:import|(?:experimental-)?loader)$/.test(preloadEq[1]) ? pathToFileURL(p).href : p}`); continue; }
-      if (/^(?:-r|--require|--import|--(?:experimental-)?loader|--env-file(?:-if-exists)?|--rcfile|--init-file|--import-map|--config)$/.test(item)) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing path after ${item}.`); const p = loadScript(String(argv[++i]), i); resolvedArgs.push(item, /^--(?:import|(?:experimental-)?loader)$/.test(item) ? pathToFileURL(p).href : p); continue; }
-      const takesVal = (isJs && /^(?:-C|--conditions|--input-type|--inspect-port|--title)$/.test(item)) || (isPy && /^-[WX]$/.test(item)) || (isRb && item === "-E") || (isSh && item === "-o");
-      if (takesVal && i + 1 < argv.length && typeof argv[i + 1] === "string" && !argv[i + 1].includes("\0")) { resolvedArgs.push(item, argv[++i]); continue; }
-      if (!item.startsWith("-") && (isInterp || (!item.includes("://") && (item.includes("/") || item.includes("\\") || /^[A-Za-z]:/.test(item) || /\.(?:mjs|cjs|js|ts|sh|py|rb|pl|php)$/i.test(item))))) { resolvedArgs.push(loadScript(item, i)); entrySeen = true; continue; }
-    } else {
-      const cand = (item.match(/^--?[A-Za-z0-9_.-]+=(.+)$/)?.[1] ?? item).trim();
-      let norm = null;
-      if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) { const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); norm = r; }
-      else if (!cand.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) { const c = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, ""); if (c && !c.split("/").some((p) => !p || p === "." || p === "..")) norm = c; }
-      if (norm) {
-        if (isRev) { const f = readFile(norm, `validator arg (${id})`, true, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
-        else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`, resolvedRefs); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
+      if (item === "--") { resolvedArgs.push("--"); if (isInterp) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing script after '--'.`); noTrav(argv[i + 1], i + 1); resolvedArgs.push(loadScript(argv[++i], i)); } entrySeen = true; continue; }
+      if (!isJs && /^(?:-C|--work-tree|--directory)$/.test(item)) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing path after ${item}.`); const nx = argv[++i]; noTrav(nx, i); setCwd(nx, i); resolvedArgs.push(item, nx); continue; }
+      const cdEq = !isJs && item.match(/^(?:-C|--(?:work-tree|directory)=)(.+)$/); if (cdEq) { setCwd(cdEq[1], i); resolvedArgs.push(item); continue; }
+      if (isInterp) {
+        const preloadEq = item.match(/^(-r|--require|--import|--(?:experimental-)?loader|--env-file(?:-if-exists)?|--rcfile|--init-file|--import-map|--config)=(.+)$/);
+        if (preloadEq) { const p = loadScript(preloadEq[2], i); resolvedArgs.push(`${preloadEq[1]}=${/^--(?:import|(?:experimental-)?loader)$/.test(preloadEq[1]) ? pathToFileURL(p).href : p}`); continue; }
+        if (/^(?:-r|--require|--import|--(?:experimental-)?loader|--env-file(?:-if-exists)?|--rcfile|--init-file|--import-map|--config)$/.test(item)) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing path after ${item}.`); const nx = argv[++i]; noTrav(nx, i); const p = loadScript(nx, i); resolvedArgs.push(item, /^--(?:import|(?:experimental-)?loader)$/.test(item) ? pathToFileURL(p).href : p); continue; }
+        const takesVal = (isJs && /^(?:-C|--conditions|--input-type|--inspect-port|--title)$/.test(item)) || (isPy && /^-[WX]$/.test(item)) || (isRb && item === "-E") || (isSh && item === "-o");
+        if (takesVal) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing value after ${item}.`); const nx = argv[++i]; noTrav(nx, i); checkPath(extractCand(nx).cand, i, false); resolvedArgs.push(item, nx); continue; }
+        if (!item.startsWith("-")) { resolvedArgs.push(loadScript(item, i)); entrySeen = true; continue; }
       }
     }
-    resolvedArgs.push(item);
+    const { cand, hash } = extractCand(item); for (const p of (/^--(?:allow|deny)-[a-z-]+=/i.test(item) ? cand.split(",") : [cand])) { noTrav(p, i); checkPath(p, i, hash); } resolvedArgs.push(item);
   }
-  if (isInterp && !entrySeen) throw packError(`Validator ${id}: missing interpreter entry script.`);
-  return { localScripts, resolvedExec: { cmd: resolvedCmd, args: resolvedArgs } };
+  if (isInterp && !entrySeen) throw packError(`Validator ${id}: missing interpreter entry script.`); return { localScripts, resolvedExec: { cmd: resolvedCmd, args: resolvedArgs } };
 }
 function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, skipLockVerify = false, readFileAtRev = null }) {
   const { manifestRel, lockRel, explicit } = resolvePackLocations(realRepoRoot, packPath), resolvedRefs = new Set();

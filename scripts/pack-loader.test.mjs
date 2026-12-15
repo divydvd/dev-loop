@@ -1415,6 +1415,126 @@ writeFileSync(${JSON.stringify(envReportPath)}, JSON.stringify({
   });
 });
 
+test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands while preserving safe flags, in-repo paths, and interpreters", (t) => {
+  const { repoDir, outsideDir, baseSha } = makeTempRepo(t);
+  const realRepoDir = realpathSync(repoDir);
+  const realOutsideDir = realpathSync(outsideDir);
+  mkdirSync(join(realRepoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(realRepoDir, "sub"), { recursive: true });
+  mkdirSync(join(realRepoDir, "src"), { recursive: true });
+  mkdirSync(join(realOutsideDir, "repo.git"), { recursive: true });
+  writeFileSync(join(realOutsideDir, "secret.txt"), "secret\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/sample.txt"), "clean line\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/attached-only.txt"), "attached clean\n", "utf8");
+  writeFileSync(join(realRepoDir, "src/index.ts"), "export const ok = 1;\n", "utf8");
+  writeFileSync(join(realRepoDir, "driver.mjs"), "process.exit(0);\n", "utf8");
+  writeFileSync(join(realRepoDir, "preload.mjs"), "export const p = 1;\n", "utf8");
+  symlinkSync(realOutsideDir, join(realRepoDir, "link"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "sub/sublink"));
+
+  for (const badArgv of [
+    ["git", `--git-dir=${join(realOutsideDir, "repo.git")}`, "diff", "--check"],
+    ["git", "--git-dir", join(realOutsideDir, "repo.git"), "diff", "--check"],
+    ["git", `--git-dir=${join(realRepoDir, "link/repo.git")}`, "diff", "--check"],
+    ["git", "--git-dir=link/repo.git", "diff", "--check"],
+    ["git", "-C", realOutsideDir, "status"],
+    ["git", `-C${realOutsideDir}`, "status"],
+    ["git", "-Clink", "status"],
+    ["git", "-C./link", "status"],
+    ["git", "-Clink/repo.git", "status"],
+    ["git", "-C", "sub", "diff", "sublink/secret.txt"],
+    ["git", "-Csub", "diff", "sublink/secret.txt"],
+    ["git", "--git-dir=sublink/repo.git", "-C", "sub", "diff", "--check"],
+    ["git", "--git-dir=~/outside/repo.git", "status"],
+    ["git", "--git-dir=\\\\evil.host\\share\\repo.git", "status"],
+    ["deno", "run", `--allow-read=src,${realOutsideDir}`, "src/index.ts"],
+    ["git", "-C../outside", "status"],
+    ["git", "../outside"],
+    ["git", "--git-dir=../outside", "status"],
+    ["git", "diff", join(realOutsideDir, "secret.txt")],
+    ["git", "diff", "--", join(realOutsideDir, "secret.txt")],
+    ["git", "diff", "link/secret.txt"],
+    ["git", "diff", "link/*.txt"],
+    ["git", "--config-env=core.hooksPath=EVIL_HOOKS", "status"],
+    ["git", "ls-remote", `file://${join(realOutsideDir, "repo.git")}`],
+    ["make", `SRCDIR=${realOutsideDir}`, "check"],
+    ["git", `--opt=dir=${realOutsideDir}`, "status"],
+    ["node", `--watch-path=${realOutsideDir}`, "driver.mjs"],
+    ["python3", "-X", `pycache_prefix=${realOutsideDir}`, "driver.mjs"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/bad-bare.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "bad-bare",
+        version: "1.0.0",
+        validators: [{ id: "bare-escape", kind: "command", mode: "strict", argv: badArgv }],
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/bad-bare.json" }),
+      /escape|symlink|traversal|forbidden|absolute/i,
+      `expected containment rejection for ${JSON.stringify(badArgv)}`,
+    );
+  }
+
+  rmSync(join(realRepoDir, "link"));
+  rmSync(join(realRepoDir, "sub/sublink"));
+  rmSync(join(realRepoDir, ".dev-loop/bad-bare.json"));
+
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "bare-ok",
+        version: "1.0.0",
+        validators: [
+          { id: "git-check", kind: "command", mode: "strict", argv: ["git", "diff", "--check"] },
+          { id: "git-subdir", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "diff", "--check", `${baseSha}..HEAD`] },
+          { id: "git-attached-sub", kind: "command", mode: "strict", argv: ["git", "--git-dir=.git", "--work-tree=sub", "diff", "--check", "--", "attached-only.txt"] },
+          { id: "git-file-arg", kind: "command", mode: "strict", argv: ["git", "diff", "--check", "--", "sub/sample.txt"] },
+          { id: "git-glob-arg", kind: "command", mode: "strict", argv: ["git", "ls-files", "--", "src/**/*.ts"] },
+          { id: "git-short-r", kind: "command", mode: "strict", argv: ["git", "ls-tree", "-r", "HEAD"] },
+          { id: "node-preload", kind: "command", mode: "strict", argv: [process.execPath, "--import=./preload.mjs", "--inspect-port", "0", "driver.mjs"] },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const { lock } = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(lock.files, "sub/sample.txt"), "existing in-repo file operand on bare command must be hashed in pack.lock.json");
+  assert.ok(Object.hasOwn(lock.files, "sub/attached-only.txt"), "operand after -Csub must resolve and hash relative to sub/");
+  assert.ok(Object.hasOwn(lock.files, "driver.mjs") && Object.hasOwn(lock.files, "preload.mjs"));
+
+  git(realRepoDir, ["add", "."]);
+  git(realRepoDir, ["commit", "-q", "-m", "commit valid bare-command pack"]);
+  const headSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+
+  const loadedRev = loadProjectPack({
+    repoRoot: realRepoDir,
+    requireLock: true,
+    readFileAtRev: (rel, opts) => {
+      const c = rel.replace(/\/+$/, "");
+      const tree = git(realRepoDir, ["ls-tree", headSha, "--", c]);
+      if (!tree) return null;
+      if (tree.startsWith("040000 ")) {
+        if (!opts?.allowDir) throw new Error(`unexpected directory read without allowDir: ${c}`);
+        return null;
+      }
+      return Buffer.from(execFileSync("git", ["show", `${headSha}:${c}`], { cwd: realRepoDir }));
+    },
+  });
+  assert.equal(loadedRev.lockVerified, true);
+
+  const runRes = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(runRes.blockingCount, 0, JSON.stringify(runRes.results));
+});
+
+
 
 
 
