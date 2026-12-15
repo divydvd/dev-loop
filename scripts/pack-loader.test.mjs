@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -909,5 +909,114 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
   assert.ok(findings.find((f) => f.literal === "#654321" && f.severity === "blocking"), "#654321 after else /[/*]/ must stay blocking");
   assert.ok(f32 && f32.citedExternalRef === true && f32.severity === "advisory", "Math.max(10, 4) \\n / 2 followed by // https://... waives 32px");
 });
+
+test("M3-CCR3: absolute directory symlink ancestor escape, hard-linked pack.lock.json refusal, and git textconv diff bypass", async (t) => {
+  await t.test("1. rejects absolute and trailing-slash directory operands whose in-repo ancestor symlink escapes repoRoot", (t2) => {
+    const { repoDir, outsideDir } = makeTempRepo(t2);
+    const realRepoDir = realpathSync(repoDir);
+    const realOutsideDir = realpathSync(outsideDir);
+    mkdirSync(join(realRepoDir, ".dev-loop"), { recursive: true });
+    mkdirSync(join(realRepoDir, "real-policy"), { recursive: true });
+    mkdirSync(join(realOutsideDir, "policy"), { recursive: true });
+    writeFileSync(join(realRepoDir, "driver.mjs"), "process.exit(0);\n", "utf8");
+    symlinkSync(realOutsideDir, join(realRepoDir, "link"));
+    symlinkSync(join(realRepoDir, "real-policy"), join(realRepoDir, "in-repo-link"));
+
+    for (const badArg of [
+      `--policy-dir=${join(realRepoDir, "link/policy")}`,
+      join(realRepoDir, "link/policy"),
+      "link/policy/",
+      "--policy-dir=link/policy/",
+    ]) {
+      writeFileSync(
+        join(realRepoDir, ".dev-loop/escape-dir.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packId: "escape-dir",
+          version: "1.0.0",
+          validators: [{ id: "dir-escape", kind: "command", argv: ["node", "driver.mjs", badArg] }],
+        }),
+        "utf8",
+      );
+      assert.throws(
+        () => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/escape-dir.json" }),
+        /escape|symlink/i,
+        `expected symlink escape rejection for ${badArg}`,
+      );
+    }
+
+    // Contained in-repo symlink directory remains allowed and records real-policy in referencedFiles
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "ok-dir",
+        version: "1.0.0",
+        validators: [{ id: "dir-ok", kind: "command", argv: ["node", "driver.mjs", `--policy-dir=${join(realRepoDir, "in-repo-link")}`] }],
+      }),
+      "utf8",
+    );
+    writePackLock({ repoRoot: realRepoDir });
+    const loaded = loadProjectPack({ repoRoot: realRepoDir, requireLock: true });
+    assert.equal(loaded.lockVerified, true);
+    assert.ok(loaded.referencedFiles.includes("real-policy"));
+  });
+
+  await t.test("2. refuses to overwrite hard-linked pack.lock.json (st.nlink > 1)", (t2) => {
+    const { repoDir, outsideDir } = makeTempRepo(t2);
+    mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".dev-loop/pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "hl-pack", version: "1.0.0" }),
+      "utf8",
+    );
+    const victimPath = join(outsideDir, "external-victim.json");
+    writeFileSync(victimPath, "DO NOT OVERWRITE\n", "utf8");
+    const lockPath = join(repoDir, ".dev-loop/pack.lock.json");
+    linkSync(victimPath, lockPath);
+
+    assert.throws(() => writePackLock({ repoRoot: repoDir }), /hard-link|non-regular/i);
+    assert.equal(readFileSync(victimPath, "utf8"), "DO NOT OVERWRITE\n");
+    assert.equal(runPackCli(["lock", "--checkout", repoDir], { stdout: () => {}, stderr: () => {} }), 2);
+    assert.equal(readFileSync(victimPath, "utf8"), "DO NOT OVERWRITE\n");
+
+    unlinkSync(lockPath);
+    assert.equal(runPackCli(["lock", "--checkout", repoDir], { stdout: () => {}, stderr: () => {} }), 0);
+  });
+
+  await t.test("3. passes --no-textconv to git diff so textconv drivers cannot hide added raw literals", (t2) => {
+    const { repoDir } = makeTempRepo(t2);
+    mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+    mkdirSync(join(repoDir, "src/ui"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".dev-loop/pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "tc-pack",
+        version: "1.0.0",
+        validators: [{ id: "ui-tokens", kind: "design-token-literals", mode: "strict", includePaths: ["src/ui/**"] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(join(repoDir, ".gitattributes"), "*.tsx diff=stripall\n", "utf8");
+    writeFileSync(join(repoDir, "src/ui/TextconvCard.tsx"), "export const v = 1;\n", "utf8");
+    git(repoDir, ["add", ".gitattributes", "src/ui/TextconvCard.tsx"]);
+    git(repoDir, ["commit", "-q", "-m", "seed textconv fixture"]);
+    const tcBaseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["config", "diff.stripall.textconv", "true"]);
+
+    writeFileSync(
+      join(repoDir, "src/ui/TextconvCard.tsx"),
+      "export const v = 1;\nexport const rawHex = '#112233';\n",
+      "utf8",
+    );
+
+    const res = runPackValidators({ repoRoot: repoDir, base: tcBaseSha, head: "WORKTREE", strict: true });
+    const findings = res.results.find((r) => r.id === "ui-tokens").findings;
+    const hexFinding = findings.find((f) => f.file === "src/ui/TextconvCard.tsx" && f.literal === "#112233");
+    assert.ok(hexFinding && hexFinding.line === 2 && hexFinding.severity === "blocking");
+  });
+});
+
 
 

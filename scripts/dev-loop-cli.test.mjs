@@ -370,3 +370,101 @@ setTimeout(() => process.exit(0), 2500);
   assert.match(bpText, /task\/\$\{ITEM_ID\}-attempt-/);
   assert.doesNotMatch(bpText, /-b task\/\$\{ITEM_ID\}\s/);
 });
+
+test("M3-CCR3: repeated metrics flags (--checkout, --repo, --days, --from, --to, --maturity-days) use last-value-wins", (t) => {
+  const wrong = makePackRepo(t);
+  const right = makePackRepo(t);
+  const emptyDir = join(right.root, ".empty-copilot");
+  mkdirSync(emptyDir, { recursive: true });
+
+  writeFile(
+    wrong.root,
+    ".dev-loop/pack.json",
+    JSON.stringify({ schemaVersion: 1, packId: "wrong-pack", version: "1.0.0", forgeProvider: ".dev-loop/forge.mjs" }, null, 2)
+  );
+  writeFile(wrong.root, ".dev-loop/forge.mjs", "#!/usr/bin/env node\nprocess.stderr.write('wrong checkout used\\n');\nprocess.exit(99);\n", true);
+
+  const argsCapturePath = join(right.root, "captured-args.json");
+  const rightForgeAbs = writeFile(
+    right.root,
+    ".dev-loop/forge.mjs",
+    `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
+`,
+    true
+  );
+  writeFile(
+    right.root,
+    ".dev-loop/pack.json",
+    JSON.stringify({ schemaVersion: 1, packId: "right-pack", version: "1.0.0", forgeProvider: ".dev-loop/forge.mjs" }, null, 2)
+  );
+
+  // 1. Native metricsRunner forwarding resolves pack from LAST --checkout
+  const forwarded = [];
+  assert.equal(
+    runDevLoopCli(
+      ["metrics", `--checkout=${wrong.root}`, "--checkout", right.root, "--repo=corp/first", "--repo", "corp/second"],
+      { metricsRunner: (a) => (forwarded.push(a), 0) }
+    ),
+    0
+  );
+  assert.equal(forwarded[0].at(-1), rightForgeAbs);
+
+  // 2. Standalone fallback resolves pack, --repo, --days, and --maturity-days using last-value-wins
+  const out = [], err = [];
+  const exit = runDevLoopCli(
+    [
+      "metrics",
+      "--checkout", wrong.root,
+      "--checkout", right.root,
+      "--repo", "corp/first",
+      "--repo=corp/second",
+      "--days", "30",
+      "--days", "7",
+      "--maturity-days", "30",
+      "--maturity-days=5",
+      "--ledger-dir", emptyDir,
+      "--sessions-dir", emptyDir,
+      "--format", "json",
+    ],
+    {
+      nowMs: Date.parse("2026-12-15T00:00:00.000Z"),
+      stdout: (s) => out.push(s),
+      stderr: (s) => err.push(s),
+    }
+  );
+  assert.equal(exit, 0, err.join("\n"));
+  const seen = JSON.parse(readFileSync(argsCapturePath, "utf8"));
+  assert.equal(seen[seen.indexOf("--repo") + 1], "corp/second");
+  assert.equal(seen[seen.indexOf("--from") + 1], "2026-12-08T00:00:00.000Z");
+  assert.equal(seen[seen.indexOf("--cutoff") + 1], "2026-11-28T00:00:00.000Z");
+  assert.equal(JSON.parse(out.join("\n")).repo, "corp/second");
+
+  // 3. Explicit repeated --from / --to also use last-value-wins
+  const outRange = [], errRange = [];
+  assert.equal(
+    runDevLoopCli(
+      [
+        "metrics",
+        "--checkout", right.root,
+        "--repo", "corp/second",
+        "--from", "2026-11-01T00:00:00.000Z",
+        "--from=2026-12-10T00:00:00.000Z",
+        "--to=2026-12-11T00:00:00.000Z",
+        "--to", "2026-12-14T00:00:00.000Z",
+        "--ledger-dir", emptyDir,
+        "--sessions-dir", emptyDir,
+        "--format", "json",
+      ],
+      { stdout: (s) => outRange.push(s), stderr: (s) => errRange.push(s) }
+    ),
+    0,
+    errRange.join("\n")
+  );
+  const seenRange = JSON.parse(readFileSync(argsCapturePath, "utf8"));
+  assert.equal(seenRange[seenRange.indexOf("--from") + 1], "2026-12-10T00:00:00.000Z");
+  assert.equal(seenRange[seenRange.indexOf("--to") + 1], "2026-12-14T00:00:00.000Z");
+});
+

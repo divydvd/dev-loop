@@ -61,7 +61,7 @@ export function globToRegExp(globPattern) {
   for (let i = 0; i < norm.length; i += 1) { const ch = norm[i]; if (ch === "*" && norm[i + 1] === "*") { rx += norm[i + 2] === "/" ? "(?:.*/)?" : ".*"; i += norm[i + 2] === "/" ? 2 : 1; } else rx += ch === "*" ? "[^/]*" : ch === "?" ? "[^/]" : "+.^$|()[]{}\\".includes(ch) ? `\\${ch}` : ch; }
   return new RegExp(`${rx}$`);
 }
-function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false) {
+function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false, resolvedRefs = null) {
   if (!Array.isArray(argv) || argv.length === 0 || argv.length > 32) throw packError(`Validator ${id}: invalid argv.`);
   const localScripts = [], resolvedArgs = [], execReal = realpathSync(process.execPath);
   const loadScript = (relRaw, idx) => { const relNorm = normalizeRepoRelPath(relRaw, `validators[${id}].argv[${idx}]`), loaded = readFile(relNorm, `validator script (${id})`); localScripts.push({ relPath: relNorm, bytes: loaded.bytes }); return loaded.realAbs ?? join(realRepoRoot, relNorm); };
@@ -94,16 +94,13 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false) {
       if (takesVal && i + 1 < argv.length && typeof argv[i + 1] === "string" && !argv[i + 1].includes("\0")) { resolvedArgs.push(item, argv[++i]); continue; }
       if (!item.startsWith("-") && (isInterp || (!item.includes("://") && (item.includes("/") || item.includes("\\") || /^[A-Za-z]:/.test(item) || /\.(?:mjs|cjs|js|ts|sh|py|rb|pl|php)$/i.test(item))))) { resolvedArgs.push(loadScript(item, i)); entrySeen = true; continue; }
     } else {
-      const cand = (item.match(/^--?[A-Za-z0-9_-]+=(.+)$/)?.[1] ?? item).trim();
-      if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) {
-        const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`);
-        if (isRev || !lstatOrNull(join(realRepoRoot, r))?.isDirectory()) { const f = readFile(r, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: r, bytes: f.bytes }); }
-      } else if (!cand.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) {
-        const norm = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-        if (norm && !norm.split("/").some((p) => !p || p === "." || p === "..")) {
-          if (isRev) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
-          else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
-        }
+      const cand = (item.match(/^--?[A-Za-z0-9_.-]+=(.+)$/)?.[1] ?? item).trim();
+      let norm = null;
+      if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) { const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); norm = r; }
+      else if (!cand.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) { const c = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, ""); if (c && !c.split("/").some((p) => !p || p === "." || p === "..")) norm = c; }
+      if (norm) {
+        if (isRev) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
+        else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`, resolvedRefs); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
       }
     }
     resolvedArgs.push(item);
@@ -148,7 +145,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
       const id = String(v?.id ?? ""), mode = v?.mode ?? "shadow"; if (!v || Array.isArray(v) || !SLUG_ID_RE.test(id) || seen.has(id) || (mode !== "shadow" && mode !== "strict")) throw packError(`Invalid validator '${id}'.`);
       seen.add(id);
       if (v.kind === "design-token-literals") { if (!Array.isArray(v.includePaths) || !v.includePaths.length) throw packError(`Validator '${id}' requires includePaths.`); validators.push({ id, kind: v.kind, mode, includePaths: v.includePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].includePaths`, true)), excludePaths: Array.isArray(v.excludePaths) ? v.excludePaths.map((p) => normalizeRepoRelPath(p, `validators[${id}].excludePaths`, true)) : [] }); }
-      else if (v.kind === "command") { const { localScripts, resolvedExec } = validateCommandArgv(v.argv, id, realRepoRoot, readFile, Boolean(readFileAtRev)); for (const s of localScripts) fileHashes.set(s.relPath, sha256Hex(s.bytes)); validators.push({ id, kind: v.kind, mode, argv: [...v.argv], localScripts: localScripts.map((s) => s.relPath), resolvedExec }); }
+      else if (v.kind === "command") { const { localScripts, resolvedExec } = validateCommandArgv(v.argv, id, realRepoRoot, readFile, Boolean(readFileAtRev), resolvedRefs); for (const s of localScripts) fileHashes.set(s.relPath, sha256Hex(s.bytes)); validators.push({ id, kind: v.kind, mode, argv: [...v.argv], localScripts: localScripts.map((s) => s.relPath), resolvedExec }); }
       else throw packError(`Validator '${id}': unsupported kind '${v.kind}'.`);
     }
   }
@@ -168,7 +165,7 @@ export const computePackLock = ({ repoRoot, packPath } = {}) => { const p = pars
 export const writePackLock = ({ repoRoot, packPath } = {}) => {
   const realRepoRoot = mustRepo(repoRoot), p = parseAndValidatePack({ realRepoRoot, packPath, skipLockVerify: true });
   if (!p) throw packError("Cannot lock pack: .dev-loop/pack.json was not found."); ensureAncestorsContained(realRepoRoot, p.lockRelPath, "pack lockfile");
-  const lockAbs = join(realRepoRoot, p.lockRelPath), st = lstatOrNull(lockAbs); if (st && (st.isSymbolicLink() || !st.isFile())) throw packError(`Refusing to write lockfile to non-regular path: ${p.lockRelPath}`);
+  const lockAbs = join(realRepoRoot, p.lockRelPath), st = lstatOrNull(lockAbs); if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink > 1)) throw packError(`Refusing to write lockfile to non-regular or hard-linked path: ${p.lockRelPath}`);
   mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(p.expectedLock, null, 2)}\n`, "utf8"); return { lockPath: lockAbs, lock: p.expectedLock };
 };
 function stripCommentsForTokens(rawLine, relPath, state) {
@@ -202,7 +199,7 @@ function collectAddedLinesByFile(realRepoRoot, base, head) {
   const checkRef = (r, flag) => { const s = String(r ?? "").trim(); if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw packError(`Invalid ${flag}: ${r}`); return s; };
   const validBase = checkRef(base, "--base"), validHead = head === "WORKTREE" ? "WORKTREE" : checkRef(head, "--head");
   let diffBase = validBase; try { diffBase = runGit(realRepoRoot, ["merge-base", validBase, validHead === "WORKTREE" ? "HEAD" : validHead]).trim() || validBase; } catch { diffBase = validBase; }
-  const rawDiff = runGit(realRepoRoot, ["--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", diffBase, ...(validHead === "WORKTREE" ? ["--"] : [validHead, "--"])]), addedByFile = new Map();
+  const rawDiff = runGit(realRepoRoot, ["--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", diffBase, ...(validHead === "WORKTREE" ? ["--"] : [validHead, "--"])]), addedByFile = new Map();
   let curFile = null, curLine = 0, oldRem = 0, newRem = 0;
   for (const line of rawDiff.split(/\r?\n/)) {
     if (oldRem > 0 || newRem > 0) {

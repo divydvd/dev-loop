@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 import { runMetricsCli } from "./collect-metrics.mjs";
 import { isDirectCliExecution, runInitCli } from "./init-project.mjs";
@@ -19,23 +20,24 @@ const USAGE = [
   "  -v, --version   Show version",
 ].join("\n");
 
-const DAY_MS = 86_400_000;
-const optVal = (a, f) => { for (let i = 0; i < a.length; i += 1) { if (a[i] === f && i + 1 < a.length) return a[i + 1]; if (a[i].startsWith(`${f}=`)) return a[i].slice(f.length + 1); } return null; };
-const hasFlag = (args, f) => args.some((a) => a === f || a.startsWith(`${f}=`));
+const DAY_MS = 86_400_000, METRICS_OPTS = { repo: { type: "string" }, days: { type: "string" }, "prs-file": { type: "string" }, checkout: { type: "string" }, "ledger-dir": { type: "string" }, "sessions-dir": { type: "string" }, from: { type: "string" }, to: { type: "string" }, "maturity-days": { type: "string" }, "target-ref": { type: "string" }, format: { type: "string" }, "forge-provider": { type: "string" } };
+const strOpt = (v) => (typeof v === "string" ? v : null);
 function runMetricsWithOptionalPack(mArgs, io) {
   const runner = io.metricsRunner ?? runMetricsCli, errOut = io.stderr ?? ((s) => console.error(s));
-  if (["-h", "--help", "--prs-file", "--forge-provider"].some((f) => hasFlag(mArgs, f))) return runner(mArgs, io);
-  const repoRoot = resolve(io.cwd ?? process.cwd(), optVal(mArgs, "--checkout") ?? ".");
+  if (mArgs.includes("-h") || mArgs.includes("--help")) return runner(mArgs, io);
+  const { values: mv } = parseArgs({ args: mArgs, options: METRICS_OPTS, strict: false, allowPositionals: true });
+  if (mv["prs-file"] !== undefined || mv["forge-provider"] !== undefined) return runner(mArgs, io);
+  const repoRoot = resolve(io.cwd ?? process.cwd(), strOpt(mv.checkout) || ".");
   let pack = null; try { pack = loadProjectPack({ repoRoot }); } catch (e) { errOut(`dev-loop metrics error: ${e.message}`); return e.exitCode ?? 2; }
   if (!pack?.resolvedForgeProvider) return runner(mArgs, io);
   let h = ""; if (!io.metricsRunner) runMetricsCli(["--help"], { stdout: (s) => { h += s; } });
   if (io.metricsRunner || h.includes("--forge-provider")) return runner([...mArgs, "--forge-provider", pack.resolvedForgeProvider], io);
   try {
-    const daysRaw = optVal(mArgs, "--days"), matDays = Number(optVal(mArgs, "--maturity-days") ?? "14"), nowMs = io.nowMs ?? Date.now();
-    let fromIso = optVal(mArgs, "--from"), toIso = optVal(mArgs, "--to");
-    if (daysRaw !== null && fromIso === null) { const anchor = toIso ? Date.parse(toIso) : nowMs; if (Number.isFinite(Number(daysRaw)) && Number(daysRaw) > 0 && Number.isFinite(anchor)) { fromIso = new Date(anchor - Number(daysRaw) * DAY_MS).toISOString(); toIso ??= new Date(anchor).toISOString(); } }
-    const cutoffMs = fromIso && Number.isFinite(matDays) ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN;
-    const fpArgs = ["--op", "merged-prs", "--repo", optVal(mArgs, "--repo") ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
+    const daysRaw = strOpt(mv.days), matRaw = strOpt(mv["maturity-days"]) ?? "14", matDays = matRaw === "" ? NaN : Number(matRaw), nowMs = io.nowMs ?? Date.now();
+    let fromIso = strOpt(mv.from) || null, toIso = strOpt(mv.to) || null;
+    if (daysRaw !== null && mv.from === undefined) { const anchor = mv.to !== undefined ? Date.parse(toIso ?? "") : nowMs; if (daysRaw !== "" && Number.isFinite(Number(daysRaw)) && Number(daysRaw) > 0 && Number.isFinite(anchor)) { fromIso = new Date(anchor - Number(daysRaw) * DAY_MS).toISOString(); if (mv.to === undefined) toIso = new Date(anchor).toISOString(); } }
+    const cutoffMs = fromIso && Number.isFinite(matDays) && matDays >= 0 ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN;
+    const fpArgs = ["--op", "merged-prs", "--repo", strOpt(mv.repo) ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
     const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
     const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: io.forgeTimeoutMs ?? 30_000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
     const prs = Array.isArray(raw) ? raw : Array.isArray(raw?.prs) ? raw.prs : null;
