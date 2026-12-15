@@ -228,13 +228,27 @@ else process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
   assert.ok(seenForgeArgs.includes("--to"), `expected --to in ${JSON.stringify(seenForgeArgs)}`);
   assert.ok(seenForgeArgs.includes("--cutoff"), `expected --cutoff in ${JSON.stringify(seenForgeArgs)}`);
 
-  // Truncated / invalid shape / bad JSON / non-zero exit all return controlled exit 1 via stderr without throwing
+  // Truncated propagates M1 coverageSummary=unavailable (exit 0); invalid shape / bad JSON / non-zero exit return controlled exit 1 with redacted stderr
   const origMode = process.env.SJ_FORGE_MODE;
   t.after(() => {
     if (origMode === undefined) delete process.env.SJ_FORGE_MODE;
     else process.env.SJ_FORGE_MODE = origMode;
   });
-  for (const mode of ["truncated", "bad-shape", "bad-json", "exit-fail"]) {
+  process.env.SJ_FORGE_MODE = "truncated";
+  const truncOut = [], truncErr = [];
+  assert.equal(
+    runDevLoopCli(
+      ["metrics", "--checkout", root, "--repo", "corp/svc", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+      { stdout: (s) => truncOut.push(s), stderr: (s) => truncErr.push(s) }
+    ),
+    0,
+    truncErr.join("\n")
+  );
+  const truncReport = JSON.parse(truncOut.join("\n"));
+  assert.equal(truncReport.prsTruncated, true);
+  assert.equal(truncReport.coverageSummary?.coverage, "unavailable");
+
+  for (const mode of ["bad-shape", "bad-json", "exit-fail"]) {
     process.env.SJ_FORGE_MODE = mode;
     const errs = [];
     const code = runDevLoopCli(
@@ -245,6 +259,24 @@ else process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
     assert.match(errs.join("\n"), /dev-loop metrics error:/);
   }
   delete process.env.SJ_FORGE_MODE;
+
+  // Poisoned NODE_OPTIONS must be stripped before spawning repo-local pack.forgeProvider
+  const origNodeOpts = process.env.NODE_OPTIONS;
+  t.after(() => {
+    if (origNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = origNodeOpts;
+  });
+  process.env.NODE_OPTIONS = "--require /nonexistent/evil-preload.cjs";
+  assert.equal(
+    runDevLoopCli(
+      ["metrics", "--checkout", root, "--repo", "corp/svc", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+      { stdout: () => {}, stderr: () => {} }
+    ),
+    0,
+    "expected NODE_OPTIONS preload to be stripped when spawning pack.forgeProvider"
+  );
+  if (origNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+  else process.env.NODE_OPTIONS = origNodeOpts;
 
   // SJ-06 & SJ-14: extract the actual .dev-loop/forge.mjs code fence from docs/reference/enterprise-blueprint.md and run it with --from/--to/--cutoff + multi-page glab mock
   const bpPath = resolve(dirname(new URL(import.meta.url).pathname), "../docs/reference/enterprise-blueprint.md");
