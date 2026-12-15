@@ -1036,7 +1036,19 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
           multiConn: 'user=svc secret="phrase with slash\\\\" token=unquoted_secret_token_99 mode=rw',
           emptyThenReal: 'password="" secret="correct horse battery staple" mode=ro',
           shortQuoted: 'host=db passwd="s3cr3t" mode=ro',
+          jsonSingleConn: JSON.stringify({ conn: "password='alpha \\'BRAVO\\' CHARLIE' mode=ro" }),
+          jsonBacktickConn: JSON.stringify({ conn: "api_key=`alpha \\`BRAVO\\` CHARLIE` mode=ro" }),
+          jsonSingleSlash: JSON.stringify({ conn: "password='slash\\\\' mode=ro" }),
         },
+        specialistRoles: [
+          {
+            id: "json-focus-audit",
+            focus: JSON.stringify({
+              auth: "Bearer 'alpha \\'BRAVO\\' CHARLIE' and Basic `delta \\`ECHO\\` FOXTROT` mode=ro",
+            }),
+            triggerPaths: ["src/**"],
+          },
+        ],
       },
       null,
       2,
@@ -1051,6 +1063,13 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
   assert.equal(pack.bindings.multiConn, 'user=svc secret="[REDACTED]" token=[REDACTED] mode=rw');
   assert.equal(pack.bindings.emptyThenReal, 'password="" secret="[REDACTED]" mode=ro');
   assert.equal(pack.bindings.shortQuoted, 'host=db passwd="[REDACTED]" mode=ro');
+  assert.equal(pack.bindings.jsonSingleConn, '{"conn":"password=\'[REDACTED]\' mode=ro"}');
+  assert.equal(pack.bindings.jsonBacktickConn, '{"conn":"api_key=`[REDACTED]` mode=ro"}');
+  assert.equal(pack.bindings.jsonSingleSlash, '{"conn":"password=\'[REDACTED]\' mode=ro"}');
+  assert.equal(
+    pack.specialistRoles[0].focus,
+    '{"auth":"Bearer \'[REDACTED]\' and Basic `[REDACTED]` mode=ro"}',
+  );
 
   assert.equal(
     sanitizeSecretText('{"host":"db","password":"correct horse \\"battery\\" staple","mode":"ro"}'),
@@ -1063,6 +1082,30 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
   assert.equal(
     sanitizeSecretText(JSON.stringify({ conn: 'host=db password="slash\\\\" mode=ro' })),
     '{"conn":"host=db password=\\"[REDACTED]\\" mode=ro"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ auth: "Bearer 'alpha \\'BRAVO\\' CHARLIE' tail" })),
+    '{"auth":"Bearer \'[REDACTED]\' tail"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ auth: "Bearer `alpha \\`BRAVO\\` CHARLIE` tail" })),
+    '{"auth":"Bearer `[REDACTED]` tail"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ auth: "Basic 'alpha \\'BRAVO\\' CHARLIE' tail" })),
+    '{"auth":"Basic \'[REDACTED]\' tail"}',
+  );
+  assert.equal(
+    sanitizeSecretText(JSON.stringify({ auth: "Basic `alpha \\`BRAVO\\` CHARLIE` tail" })),
+    '{"auth":"Basic `[REDACTED]` tail"}',
+  );
+  assert.equal(
+    sanitizeSecretText(`It's broken: ${JSON.stringify({ conn: "password='alpha \\'BRAVO\\' CHARLIE' mode=ro" })}`),
+    'It\'s broken: {"conn":"password=\'[REDACTED]\' mode=ro"}',
+  );
+  assert.equal(
+    sanitizeSecretText('{"conn":"password=\'alpha \\\\\'BRAVO', 240),
+    '{"conn":"password=\'[REDACTED]\'',
   );
   assert.equal(
     sanitizeSecretText('Authorization: Bearer "correct horse \\"battery\\" staple"'),
@@ -1078,6 +1121,8 @@ test("M3-CCR4: redacts quoted credential values with whitespace and escaped quot
     `password="${"correct horse ".repeat(5000)}`,
     `${'password="" '.repeat(5000)}`,
     `connection=${"token_".repeat(20000)}`,
+    `"${'\\"'.repeat(2500)}password=`,
+    `{"conn":"${"password='' ".repeat(2000)}"}`,
   ]) {
     sanitizeSecretText(adv);
   }
