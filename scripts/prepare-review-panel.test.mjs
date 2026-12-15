@@ -2688,5 +2688,51 @@ test("M3-CCR2: committed symlinked .dev-loop directory resolution/containment an
   assert.match(escapeRes.stderr, /escape|repo-root/i);
 });
 
+test("M3-CCR3-F1: committed pack allows contained symlinked directory operands (link/ and --policy-dir=link/) while rejecting directory lockfiles", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir, baseSha } = makeFixtureRepo(t, {
+    "driver.mjs": "process.exit(0);\n",
+    "real-policy/rule.txt": "allow\n",
+    ".dev-loop/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "dir-symlink-pack",
+        version: "1.0.0",
+        validators: [
+          {
+            id: "policy-check",
+            kind: "command",
+            mode: "strict",
+            argv: ["node", "driver.mjs", "link/", "--policy-dir=link/", "--alt-dir=link"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  });
+
+  symlinkSync("real-policy", join(repoDir, "link"));
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add pack with symlinked directory validator operands"]);
+  const packHead = git(repoDir, ["rev-parse", "HEAD"]);
+
+  const okRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", packHead, "--json"]);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.equal(JSON.parse(okRes.stdout).packId, "dir-symlink-pack");
+
+  // Replacing .dev-loop/pack.lock.json with a directory in a commit must fail closed rather than skip lock verification
+  unlinkSync(join(repoDir, ".dev-loop/pack.lock.json"));
+  mkdirSync(join(repoDir, ".dev-loop/pack.lock.json"), { recursive: true });
+  writeFileSync(join(repoDir, ".dev-loop/pack.lock.json/keep"), "x\n", "utf8");
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "replace pack.lock.json with directory"]);
+  const dirLockHead = git(repoDir, ["rev-parse", "HEAD"]);
+  const dirLockRes = runRouterCli(["--repo-root", repoDir, "--base", packHead, "--head", dirLockHead, "--json"]);
+  assert.notEqual(dirLockRes.status, 0, "directory at pack.lock.json must fail closed");
+});
+
+
 
 

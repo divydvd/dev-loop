@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Contained .dev-loop/pack.json loader, SHA-256 lockfile verifier, and deterministic validator runner.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -14,8 +13,7 @@ const SECRET_KEY_RE = /(?:^|[_.-])(?:secret|password|passwd|token|authorization|
 const SECRET_CAMEL_RE = /(?:Secret|Password|Passwd|Token|Authorization|Credential|ApiKey|AccountKey|AuthToken|AccessToken|PrivateKey|ClientSecret)$/;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$))/g;
 const LABELED_SECRET_RE = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:api[_-]?key|account[_-]?key|secret|token|password|passwd|authorization)["']?\??\s*(?::=|:|=)\s*)(["'`]?)([^\s"'`,;()]{8,})\2/gi;
-const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i;
-const TOKEN_FILE_RE = /(?:^|\/|[-_.])(?:tokens?|themes?|palettes?)(?:[-_.]|\.[A-Za-z0-9]+$|$)/i;
+const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\/\d+\b|\bIssue\s+#\d+\b|\bRFC\s+\d+\b)/i, TOKEN_FILE_RE = /(?:^|\/|[-_.])(?:tokens?|themes?|palettes?)(?:[-_.]|\.[A-Za-z0-9]+$|$)/i;
 const HASH_COMMENT_EXT_RE = /\.(?:py|pyi|sh|bash|zsh|rb|ya?ml|toml|conf|ini)$/i, INTERP_RE = /^(?:node|nodejs|deno|bun|tsx|ts-node|sh|bash|zsh|dash|ksh|python(?:\d+(?:\.\d+)?)?|py|ruby|perl|php)(?:\.exe)?$/i;
 const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g, PX_LITERAL_RE = /\b\d+px\b/g;
 const packError = (msg, exitCode = 2) => Object.assign(new Error(msg), { exitCode }), sha256Hex = (b) => createHash("sha256").update(b).digest("hex"), cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -99,7 +97,7 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false, re
       if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) { const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); norm = r; }
       else if (!cand.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) { const c = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, ""); if (c && !c.split("/").some((p) => !p || p === "." || p === "..")) norm = c; }
       if (norm) {
-        if (isRev) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
+        if (isRev) { const f = readFile(norm, `validator arg (${id})`, true, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
         else { ensureAncestorsContained(realRepoRoot, norm, `validator arg (${id})`, resolvedRefs); const abs = join(realRepoRoot, norm), st = lstatOrNull(abs); if (st) { let real; try { real = realpathSync(abs); } catch { throw packError(`Validator ${id}: broken symlink in argv[${i}].`); } if (real !== realRepoRoot && !real.startsWith(`${realRepoRoot}${sep}`)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`); if (statSync(real).isFile()) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); } } }
       }
     }
@@ -110,7 +108,7 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false, re
 }
 function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, skipLockVerify = false, readFileAtRev = null }) {
   const { manifestRel, lockRel, explicit } = resolvePackLocations(realRepoRoot, packPath), resolvedRefs = new Set();
-  const readFile = readFileAtRev ? (rel, lbl, opt = false) => { const c = readFileAtRev(rel); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } const bytes = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8"); return { bytes, content: bytes.toString("utf8"), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt, resolvedRefs);
+  const readFile = readFileAtRev ? (rel, lbl, opt = false, allowDir = false) => { const c = readFileAtRev(rel, { allowDir }); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } const bytes = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8"); return { bytes, content: bytes.toString("utf8"), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt, resolvedRefs);
   const manifestEntry = readFile(manifestRel, "pack manifest", !explicit), lockEntry = skipLockVerify ? null : readFile(lockRel, "pack lockfile", true);
   if (!manifestEntry) { if (requireLock || lockEntry) throw packError(`Missing pack manifest (${manifestRel}) while lock verification is active.`); return null; }
   let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${e.message}`); }
