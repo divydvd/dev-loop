@@ -352,18 +352,19 @@ function extractPrBodyRebuttals(pr, activeRules) {
   const rebuttals = [], deferredPaths = [], prFilesSet = extractPrFileSet(pr);
   let deferredCount = 0;
   const stripRange = (s) => s.replace(/^[\s`]+|[\s`]+$/g, "").replace(/(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)$/i, "").replace(/^\.\//, "").trim();
-  const isLikelyRepoPath = (p) => !/\s/.test(p) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p) && (prFilesSet.has(p) || (p.includes("/") && /\.[a-z][a-z0-9]{0,9}$/i.test(p)));
+  const isLikelyRepoPath = (p) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(p) && (prFilesSet.has(p) || (!/\s/.test(p) && p.includes("/") && /\.[a-z][a-z0-9]{0,9}$/i.test(p)));
   const lines = precleanPrBody(pr.body || "").split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(/^([ \t]*)[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
     if (!m) continue;
     const { endIdx, consumed } = consumeIndentedBlock(lines, i, indentWidth(m[1])), items = m[2].trim() ? [m[2].trim()] : [];
+    let siblingIndent = Infinity;
     i = endIdx;
     for (const next of consumed) {
-      const sub = next.match(/^[ \t]+(?:[-*+]|\d+[.)])\s+(.*)$/);
-      if (sub) items.push(sub[1].trim());
-      else if (items.length > 0) items[items.length - 1] = `${items[items.length - 1]} ${next.trim()}`;
-      else items.push(next.trim());
+      const sub = next.match(/^[ \t]+(?:[-*+]|\d+[.)])\s+(.*)$/), ind = indentWidth(next);
+      if (sub && ind <= siblingIndent) { siblingIndent = ind; items.push(sub[1].trim()); }
+      else if (items.length > 0) items[items.length - 1] = `${items[items.length - 1]} ${(sub ? sub[1] : next).trim()}`;
+      else items.push((sub ? sub[1] : next).trim());
     }
     for (const rawItem of items) {
       const sanitized = sanitizeUntrustedText(rawItem);
@@ -661,8 +662,8 @@ function selectNoisyRulesForNarrowing(activeRules, rebuttalCountsByRule) {
     if (r.inShadow || r.confirmedCatches === null || r.rebutted === null) continue;
     const { confirmedCatches, rebutted } = r, newlyMatchedRebuttals = rebuttalCountsByRule[r.id] || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
     if (totalRebutted < 2 || totalRebutted <= confirmedCatches) continue;
-    const precision = Number((confirmedCatches / (confirmedCatches + totalRebutted)).toFixed(4));
-    noisy.push({ id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, safety: r.safety, confirmedCatches, rebutted, newlyMatchedRebuttals, totalRebutted, precision, protectedFromRetirement: Boolean(r.safety || precision >= 0.30) });
+    const rawPrecision = confirmedCatches / (confirmedCatches + totalRebutted), precision = Number(rawPrecision.toFixed(4));
+    noisy.push({ id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, safety: r.safety, confirmedCatches, rebutted, newlyMatchedRebuttals, totalRebutted, precision, protectedFromRetirement: Boolean(r.safety || rawPrecision >= 0.30) });
   }
   return noisy;
 }

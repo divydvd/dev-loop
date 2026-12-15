@@ -3126,6 +3126,55 @@ test("M2-T11: handles blank lines in findings sub-lists, reviewer Resolved ackno
   }
 });
 
+test("M2-T12: preserves exact PR paths containing spaces, attaches nested evidence sub-bullets to parent finding, and uses unrounded ratio for 0.30 retirement boundary", () => {
+  const checklistText = [
+    "# Review Checklist",
+    "",
+    "## Active rules",
+    "| ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| R-030 | security-privacy | `Sources/**`, `requireAuth` | Enforce `requireAuth` | no | 2026-10-01 | 5 | 2 | 0 | #30 |",
+    "| R-031 | arch-correctness | `src/**`, `checkQuota` | Enforce `checkQuota` | no | 2026-10-01 | 5 | 602 | 1405 | #31 |",
+  ].join("\n");
+
+  const packet = minePrEvidence({
+    repo: "owner/repo",
+    from: "2026-11-10T00:00:00Z",
+    to: "2026-11-16T23:59:59Z",
+    checklistText,
+    prs: [
+      {
+        number: 970,
+        title: "feat: swift app auth",
+        body: [
+          "## Review",
+          "- Findings that are not fixed:",
+          "  - `Sources/My App/Auth.swift`: public splash screen skips `requireAuth` by design:",
+          "    - Verified `Sources/My App/Auth.swift` only renders unauthenticated onboarding before `requireAuth`",
+          "    - Caller `AppDelegate` gates session routes with `requireAuth` upstream",
+        ].join("\n"),
+        mergedAt: "2026-11-13T10:00:00Z",
+        headRefOid: "1111111111111111111111111111111111111111",
+        mergeCommit: { oid: "1111111111111111111111111111111111111111" },
+        files: [{ path: "Sources/My App/Auth.swift", additions: 5, deletions: 0 }],
+      },
+    ],
+    commentsByPr: {},
+  });
+
+  // 1) Exact PR file path with spaces matches and nested evidence bullets stay attached as 1 finding (not 3)
+  assert.equal(packet.rebuttedThreads.length, 1);
+  assert.equal(packet.rebuttedThreads[0].path, "Sources/My App/Auth.swift");
+  assert.deepEqual(packet.rebuttedThreads[0].matchedRuleIds, ["R-030"]);
+  assert.equal(packet.rebuttalCountsByRule["R-030"], 1);
+
+  // 2) Unrounded ratio 602 / 2007 = 0.29995017 < 0.30 agrees between staleRules and protectedFromRetirement
+  assert.equal(packet.checklist.staleRules.some((r) => r.id === "R-031"), true);
+  const r031Noisy = packet.noisyRulesForNarrowing.find((r) => r.id === "R-031");
+  assert.ok(r031Noisy);
+  assert.equal(r031Noisy.protectedFromRetirement, false);
+});
+
 
 
 
