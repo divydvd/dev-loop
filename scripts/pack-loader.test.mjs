@@ -858,6 +858,12 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
       "export const ratio = 10 / /* https://figma.com/file/123 */ 2; export const waivedPx = '22px';",
       "export const postInc = count++ / 2; // https://figma.com/file/456",
       "export const waivedAfterInc = '24px';",
+      "export const mlDiv = 10",
+      "  / 2; // https://figma.com/file/901",
+      "export const waivedAfterMlDiv = '28px';",
+      "export const mlBlock = (100",
+      "  / 2); /* multiline comment with #fedcba",
+      "  and 30px inside block comment */",
       "",
     ].join("\n"),
     "utf8",
@@ -879,11 +885,14 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
   const f22 = findings.find((f) => f.literal === "22px");
   const f24 = findings.find((f) => f.literal === "24px");
   const f26 = findings.find((f) => f.literal === "26px");
+  const f28 = findings.find((f) => f.literal === "28px");
   assert.ok(fHex && fHex.severity === "blocking", "#abcdef after /[/*]/ regex literal must be caught as blocking");
   assert.ok(f16 && f16.severity === "blocking", "16px after /[/*]/ regex literal must be caught as blocking");
   assert.ok(f22 && f22.citedExternalRef === true && f22.severity === "advisory", "division followed by /* https://... */ comment still waives 22px");
   assert.ok(f24 && f24.citedExternalRef === true && f24.severity === "advisory", "count++ / 2 followed by // https://... still waives 24px");
   assert.ok(f26 && f26.citedExternalRef === true && f26.severity === "advisory", "JSX </Box> followed by // https://... still waives 26px");
+  assert.ok(f28 && f28.citedExternalRef === true && f28.severity === "advisory", "multiline 10 \\n / 2 followed by // https://... waives 28px");
+  assert.equal(findings.find((f) => f.literal === "#fedcba" || f.literal === "30px"), undefined, "multiline (100 \\n / 2); /* ... */ keeps #fedcba and 30px inside block comment");
 });
 
 
