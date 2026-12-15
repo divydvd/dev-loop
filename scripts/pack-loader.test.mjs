@@ -15,6 +15,7 @@ import {
   sanitizeSecretText,
   writePackLock,
 } from "../skills/dev-loop/scripts/pack-loader.mjs";
+import { prepareReviewPanel } from "../skills/dev-loop/scripts/prepare-review-panel.mjs";
 
 function sanitizedGitEnv() {
   const env = {};
@@ -1861,6 +1862,109 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     /escapes repository root/i,
     "revision mode must not trust directories that exist only in the live worktree",
   );
+
+  // R3 regressions: literal :(top) & scheme:// operands on non-git/file flags, clustered -uS/-uG pickaxe, and literal-bracket -C app/[id]
+  rmSync(join(realRepoDir, ".dev-loop/pack.lock.json"), { force: true });
+  symlinkSync(realOutsideDir, join(realRepoDir, ":(top)escape"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "cache:"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "app-[escape]"));
+  for (const r3Bad of [
+    ["cat", ":(top)escape/secret.txt"],
+    ["cat", "cache://secret.txt"],
+    ["git", "config", "-f", ":(top)escape/secret.txt"],
+    ["git", "--literal-pathspecs", "diff", "--", ":(top)escape/secret.txt"],
+    ["git", "diff", "-uS", "/api/", "HEAD", "--", "cache://secret.txt"],
+    ["git", "-C", "app-[escape]", "diff", "--check"],
+    ["make", "-C", "app-[escape]", "check"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/r3-bad.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r3-bad", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: r3Bad }] }),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/r3-bad.json" }),
+      /escape|symlink|traversal|forbidden|invalid/i,
+      `expected R3 worktree rejection for ${JSON.stringify(r3Bad)}`,
+    );
+  }
+  rmSync(join(realRepoDir, ":(top)escape"));
+  rmSync(join(realRepoDir, "cache:"));
+  rmSync(join(realRepoDir, "app-[escape]"));
+  rmSync(join(realRepoDir, ".dev-loop/r3-bad.json"));
+
+  for (const r3RevBad of [
+    ["cat", ":(top)escape/secret.txt"],
+    ["cat", "cache://secret.txt"],
+    ["git", "-C", "app-[escape]", "diff", "--check"],
+  ]) {
+    assert.throws(
+      () =>
+        loadProjectPack({
+          repoRoot: realRepoDir,
+          readFileAtRev: (rel) => {
+            if (rel === ".dev-loop/pack.json") {
+              return JSON.stringify({ schemaVersion: 1, packId: "r3-rev-bad", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: r3RevBad }] });
+            }
+            if (rel.startsWith(":(top)escape") || rel.startsWith("cache:") || rel.startsWith("app-[escape]")) {
+              throw new Error(`Symlinked config escapes --repo-root: ${rel}`);
+            }
+            return null;
+          },
+        }),
+      (err) => err?.exitCode === 2 && /escapes/i.test(err.message),
+      `expected R3 revision rejection for ${JSON.stringify(r3RevBad)}`,
+    );
+  }
+
+  mkdirSync(join(realRepoDir, "cache:"), { recursive: true });
+  mkdirSync(join(realRepoDir, "app/[id]"), { recursive: true });
+  writeFileSync(join(realRepoDir, "policy.txt"), "unrelated root policy\n", "utf8");
+  writeFileSync(join(realRepoDir, ":(top)policy.txt"), "literal top-prefixed file\n", "utf8");
+  writeFileSync(join(realRepoDir, "cache:/policy.txt"), "literal colon-dir file\n", "utf8");
+  writeFileSync(join(realRepoDir, "app/[id]/Makefile"), "check:\n\t@true\n", "utf8");
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "r3-valid",
+        version: "1.0.0",
+        validators: [
+          { id: "cat-lit-top", kind: "command", mode: "strict", argv: ["cat", ":(top)policy.txt"] },
+          { id: "cat-cache-colon", kind: "command", mode: "strict", argv: ["cat", "cache://policy.txt"] },
+          { id: "pickaxe-cluster-sep", kind: "command", mode: "strict", argv: ["git", "diff", "-uS", "/api/", "HEAD", "--", "Makefile"] },
+          { id: "pickaxe-cluster-trav", kind: "command", mode: "strict", argv: ["git", "diff", "-uSfoo/../bar", "HEAD"] },
+          { id: "git-c-bracket", kind: "command", mode: "strict", argv: ["git", "-C", "app/[id]", "diff", "--check"] },
+          { id: "make-c-bracket", kind: "command", mode: "strict", argv: ["make", "-C", "app/[id]", "check"] },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const r3Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r3Lock.lock.files, ":(top)policy.txt"), "cat :(top)policy.txt must hash literal ':(top)policy.txt'");
+  assert.ok(!Object.hasOwn(r3Lock.lock.files, "policy.txt"), "cat :(top)policy.txt must not hash unrelated 'policy.txt'");
+  assert.ok(Object.hasOwn(r3Lock.lock.files, "cache:/policy.txt"), "cat cache://policy.txt must hash 'cache:/policy.txt'");
+  assert.ok(Object.hasOwn(r3Lock.lock.files, "app/[id]/Makefile"), "make -C app/[id] must hash 'app/[id]/Makefile'");
+  const r3Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r3Run.blockingCount, 0, JSON.stringify(r3Run.results));
+
+  writeFileSync(join(realRepoDir, ":(top)policy.txt"), "tampered literal top file\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i);
+  writeFileSync(join(realRepoDir, ":(top)policy.txt"), "literal top-prefixed file\n", "utf8");
+
+  writeFileSync(join(realRepoDir, "cache:/policy.txt"), "tampered colon-dir file\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i);
+  writeFileSync(join(realRepoDir, "cache:/policy.txt"), "literal colon-dir file\n", "utf8");
+
+  git(realRepoDir, ["add", "-A"]);
+  git(realRepoDir, ["commit", "-q", "-m", "commit r3 literal paths and bracket dir"]);
+  const r3Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  const r3Panel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r3Sha });
+  assert.equal(r3Panel.packId, "r3-valid");
 });
 
 

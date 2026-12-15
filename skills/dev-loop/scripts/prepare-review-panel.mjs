@@ -26,18 +26,18 @@ const ROLE_FOCUS = {
 };
 const sanitizedGitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
 const runGit = (cwd, args, encoding = "utf8") => execFileSync("git", args, { cwd, env: sanitizedGitEnv(), encoding, maxBuffer: 32 * 1024 * 1024 });
-const gitBlobOrNull = (cwd, rev, rel) => { try { const c = String(rel || "").replace(/\/+$/, ""); if (!c) return null; const t = runGit(cwd, ["ls-tree", rev, "--", c]).trim(); return !/^(?:100644|100755) /.test(t) ? null : runGit(cwd, ["show", `${rev}:${c}`]); } catch { return null; } };
+const gitBlobOrNull = (cwd, rev, rel) => { try { const c = String(rel || "").replace(/\/+$/, ""); if (!c) return null; const t = runGit(cwd, ["--literal-pathspecs", "ls-tree", rev, "--", c]).trim(); return !/^(?:100644|100755) /.test(t) ? null : runGit(cwd, ["cat-file", "blob", t.split(/\s+/)[2]]); } catch { return null; } };
 const gitConfigOrNull = (cwd, rev, rel, seen = null, depth = 0, asBuffer = false, wantTree = false, inSym = false, allowDir = true) => {
   const c = String(rel || "").replace(/\/+$/, "");
   if (!c) return null;
   if (depth > 8) throw new Error(`Symlink loop reading ${c} at ${rev}`);
   seen?.add(c);
   let treeLine = "";
-  try { treeLine = runGit(cwd, ["ls-tree", rev, "--", c]).trim(); } catch { return null; }
-  if (!treeLine && c.includes("/")) { const parts = c.split("/"), symAnc = runGit(cwd, ["ls-tree", rev, "--", ...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"))]).split(/\r?\n/).find((l) => l.startsWith("120000 "))?.split("\t")[1]; if (symAnc) { const anc = gitConfigOrNull(cwd, rev, symAnc, seen, depth + 1, false, true); return anc ? gitConfigOrNull(cwd, rev, posix.join(anc, c.slice(symAnc.length + 1)), seen, depth + 1, asBuffer, wantTree, inSym, allowDir) : null; } }
+  try { treeLine = runGit(cwd, ["--literal-pathspecs", "ls-tree", rev, "--", c]).trim(); } catch { return null; }
+  if (!treeLine && c.includes("/")) { const parts = c.split("/"), symAnc = runGit(cwd, ["--literal-pathspecs", "ls-tree", rev, "--", ...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"))]).split(/\r?\n/).find((l) => l.startsWith("120000 "))?.split("\t")[1]; if (symAnc) { const anc = gitConfigOrNull(cwd, rev, symAnc, seen, depth + 1, false, true); return anc ? gitConfigOrNull(cwd, rev, posix.join(anc, c.slice(symAnc.length + 1)), seen, depth + 1, asBuffer, wantTree, inSym, allowDir) : null; } }
   if (treeLine.startsWith("040000 ")) { if (wantTree) return c; if (inSym) return Symbol.for("dev-loop.tree"); if (!allowDir) throw new Error(`Expected regular file, got directory: ${c}`); return null; }
   if (!/^(?:100644|100755|120000) /.test(treeLine)) return null;
-  const body = runGit(cwd, ["show", `${rev}:${c}`], asBuffer && !treeLine.startsWith("120000 ") ? "buffer" : "utf8");
+  const body = runGit(cwd, ["cat-file", "blob", treeLine.split(/\s+/)[2]], asBuffer && !treeLine.startsWith("120000 ") ? "buffer" : "utf8");
   if (!treeLine.startsWith("120000 ")) return wantTree ? null : body;
   const rawTarget = body.trim().replaceAll("\\", "/");
   const next = (posix.isAbsolute(rawTarget) ? "" : posix.normalize(posix.join(posix.dirname(c), rawTarget))).replace(/\/+$/, "");
