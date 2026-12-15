@@ -204,7 +204,7 @@ function collectAddedLinesByFile(realRepoRoot, base, head) {
   }
   return { addedByFile, validHead };
 }
-export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE", strict = false, requireLock = false } = {}) {
+export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE", strict = false, requireLock = false, timeoutMs = 60_000 } = {}) {
   if (!repoRoot || !base) throw packError("runPackValidators requires repoRoot and base.");
   const realRepoRoot = realpathSync(resolve(repoRoot)), pack = parseAndValidatePack({ realRepoRoot, packPath, requireLock });
   if (!pack || pack.validators.length === 0) return { mode: strict ? "strict" : "shadow", findingsCount: 0, blockingCount: 0, results: [] };
@@ -229,7 +229,7 @@ export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE",
         }
       }
     } else if (val.kind === "command") {
-      try { execFileSync(val.resolvedExec.cmd, val.resolvedExec.args, { cwd: realRepoRoot, env: sanitizedSubprocessEnv({ DEV_LOOP_BASE: String(base), DEV_LOOP_HEAD: String(head), DEV_LOOP_REPO_ROOT: realRepoRoot }), shell: false, timeout: 60_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+      try { execFileSync(val.resolvedExec.cmd, val.resolvedExec.args, { cwd: realRepoRoot, env: sanitizedSubprocessEnv({ DEV_LOOP_BASE: String(base), DEV_LOOP_HEAD: String(head), DEV_LOOP_REPO_ROOT: realRepoRoot }), shell: false, timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
       catch (err) { if (typeof err?.status !== "number") throw packError(`Validator '${val.id}' failed to execute: ${err.message}`); findings.push({ validatorId: val.id, kind: val.kind, rule: "command-exit-nonzero", exitCode: err.status, citedExternalRef: false, severity: effectiveMode === "strict" ? "blocking" : "advisory", snippet: sanitizeSecretText(err.stderr || err.stdout || err.message, 200) }); }
     }
     findingsCount += findings.length; blockingCount += findings.filter((f) => f.severity === "blocking").length;

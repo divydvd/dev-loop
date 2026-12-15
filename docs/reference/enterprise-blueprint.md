@@ -110,7 +110,7 @@ const { values } = parseArgs({
   strict: false,
 });
 const run = (bin, args, env = process.env) =>
-  JSON.parse(execFileSync(bin, args, { env, shell: false, timeout: 30_000, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
+  JSON.parse(execFileSync(bin, args, { env, shell: false, timeout: 30_000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
 
 if (values.op === "merged-prs") {
   // Option A — GitLab CLI (`glab`) with multi-page lookback and explicit truncation flag:
@@ -135,9 +135,10 @@ if (values.op === "merged-prs") {
         mergeCommit: { oid: mr.merge_commit_sha },
         headRefOid: mr.sha,
         body: mr.description ?? "", // Include Jira keys (e.g. ACME-142) if needed downstream.
-        filesTruncated: false,
-        files: [],
-        commits: [],
+        // Fetch `/merge_requests/:iid/changes` and `/commits` for complete arrays; never emit `[]` for unfetched lists.
+        filesTruncated: true,
+        files: null,
+        commits: null,
       });
     }
     const oldestMs = mrs.length ? Date.parse(mrs.at(-1).updated_at || mrs.at(-1).merged_at || "") : NaN;
@@ -241,21 +242,24 @@ Do not use GitHub REST `PATCH /repos/{owner}/{repo}/issues/{number}` or issue co
 
 Git receive-pack enforces atomic compare-and-swap (`CAS`) on reference updates when you pass `--force-with-lease=<refname>:<expected-oid>`. Exactly one worker wins each ref transition; every other worker receives a non-zero exit code.
 
-**Caution:** Git `CAS` protects only the lease reference itself, not external APIs. A paused worker must verify both its local `expiresAt` deadline and that `git ls-remote origin "refs/dev-loop-leases/${ITEM_ID}"` still matches `LEASE_COMMIT` immediately before side-effectful steps (pushing a task branch, opening a PR, or posting ticket comments), and downstream writes must be idempotent or branch-scoped as a fencing guard.
+**Caution:** Git `CAS` enforces atomic ownership only on `refs/dev-loop-leases/${ITEM_ID}`, not on external PR or ticket APIs. Pre-write checks of `expiresAt` and `git ls-remote origin "refs/dev-loop-leases/${ITEM_ID}"` cut wasted work, but a worker can still pause after checking and resume after another worker claims the lease. To prevent stale overwrites or duplicate PRs/comments:
+- Push each attempt to an attempt-unique branch (`task/${ITEM_ID}-attempt-${ATTEMPT}`) with `--force-with-lease="refs/heads/task/${ITEM_ID}-attempt-${ATTEMPT}:${ZERO_OID}"` so a paused earlier attempt never overwrites a newer attempt's branch.
+- Enforce item-level idempotency (query open PRs and ticket comments keyed by `dev-loop-item:${ITEM_ID}` before creating, or validate the active lease token inside a receiver-side webhook or merge gate).
 
 1. **Acquire a fresh lease (`expected-oid = 0000...0000`):**
    Write a JSON lease commit (`state: "active"`, `worker`, `item`, `attempt`, `expiresAt`) on an empty tree and push it to `refs/dev-loop-leases/<item-id>` expecting the zero OID:
 
    ```bash
    ZERO_OID=0000000000000000000000000000000000000000
+   ATTEMPT=1
    LEASE_TREE=$(git mktree </dev/null)
    EXPIRES_AT=$(( $(date +%s) + 900 ))
-   LEASE_COMMIT=$(printf '{"state":"active","worker":"%s","item":"%s","attempt":1,"expiresAt":%d}\n' "$WORKER_ID" "$ITEM_ID" "$EXPIRES_AT" | git commit-tree "$LEASE_TREE")
+   LEASE_COMMIT=$(printf '{"state":"active","worker":"%s","item":"%s","attempt":%d,"expiresAt":%d}\n' "$WORKER_ID" "$ITEM_ID" "$ATTEMPT" "$EXPIRES_AT" | git commit-tree "$LEASE_TREE")
    git push --force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${ZERO_OID}" origin "${LEASE_COMMIT}:refs/dev-loop-leases/${ITEM_ID}"
    ```
 
-2. **Execute inside an isolated worktree:**
-   If `git push` exits `0`, create a dedicated worktree (`git worktree add ../wt-${ITEM_ID} -b task/${ITEM_ID} origin/main`) so workers never share a working tree or index.
+2. **Execute inside an isolated worktree on an attempt-unique branch:**
+   If `git push` exits `0`, create a dedicated worktree (`git worktree add ../wt-${ITEM_ID}-${ATTEMPT} -b task/${ITEM_ID}-attempt-${ATTEMPT} origin/main`) so workers never share a working tree, index, or remote task branch.
 3. **Renew the heartbeat and verify ownership before side effects:**
    Every `300` seconds, create a child commit `NEW_COMMIT` with an updated `expiresAt` and renew with `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${LEASE_COMMIT}"`. Update `LEASE_COMMIT=$NEW_COMMIT` only when the push succeeds; abort local work immediately if renewal fails or `$(date +%s) >= EXPIRES_AT`.
 4. **Mark completed work with a terminal `CAS` transition:**

@@ -566,4 +566,28 @@ test("M3-SJ: deterministic lock key order, raw byte hashing, spaced/preload argv
   assert.ok(f14 && f14.citedExternalRef === false && f14.severity === "blocking");
   assert.ok(fHex && fHex.citedExternalRef === false && fHex.severity === "blocking");
   assert.ok(f20 && f20.citedExternalRef === true && f20.severity === "advisory");
+
+  // M3-SJ-FU: command validator ignoring SIGTERM must be terminated promptly via SIGKILL at timeoutMs
+  mkdirSync(join(repoDir, ".dev-loop/hang"), { recursive: true });
+  writeFileSync(
+    join(repoDir, "scripts/hang-ignore-term.mjs"),
+    "process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 2500);\n",
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, ".dev-loop/hang/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "hang-pack",
+      version: "1.0.0",
+      validators: [{ id: "hang-cmd", kind: "command", argv: [process.execPath, "scripts/hang-ignore-term.mjs"] }],
+    }),
+    "utf8",
+  );
+  const t0 = Date.now();
+  assert.throws(
+    () => runPackValidators({ repoRoot: repoDir, packPath: ".dev-loop/hang/pack.json", base: baseSha, head: "WORKTREE", timeoutMs: 150 }),
+    /failed to execute|ETIMEDOUT|timed out/i,
+  );
+  assert.ok(Date.now() - t0 < 1200, "expected SIGKILL to enforce bounded validator deadline even when child ignores SIGTERM");
 });

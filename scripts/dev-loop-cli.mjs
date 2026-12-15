@@ -20,7 +20,7 @@ const USAGE = [
 ].join("\n");
 
 const DAY_MS = 86_400_000;
-const optVal = (args, f) => { const i = args.indexOf(f); return i >= 0 && i + 1 < args.length ? args[i + 1] : null; };
+const optVal = (a, f) => { for (let i = 0; i < a.length; i += 1) { if (a[i] === f && i + 1 < a.length) return a[i + 1]; if (a[i].startsWith(`${f}=`)) return a[i].slice(f.length + 1); } return null; };
 const hasFlag = (args, f) => args.some((a) => a === f || a.startsWith(`${f}=`));
 function runMetricsWithOptionalPack(mArgs, io) {
   const runner = io.metricsRunner ?? runMetricsCli, errOut = io.stderr ?? ((s) => console.error(s));
@@ -37,7 +37,7 @@ function runMetricsWithOptionalPack(mArgs, io) {
     const cutoffMs = fromIso && Number.isFinite(matDays) ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN;
     const fpArgs = ["--op", "merged-prs", "--repo", optVal(mArgs, "--repo") ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
     const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
-    const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: 30_000, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
+    const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: io.forgeTimeoutMs ?? 30_000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
     const prs = Array.isArray(raw) ? raw : Array.isArray(raw?.prs) ? raw.prs : null;
     if (!prs || raw?.truncated) throw new Error(!prs ? "forgeProvider must emit { prs: [...] } or [...]" : "forgeProvider returned truncated=true; narrow --days/--from");
     const tmp = mkdtempSync(join(tmpdir(), "dev-loop-forge-")), prsPath = join(tmp, "prs.json");

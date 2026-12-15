@@ -316,4 +316,57 @@ if (mode === "capped") {
   assert.match(htmlFence, /codeSurvival/);
   assert.match(bpText, /"state"\s*:\s*"completed"/);
   assert.match(bpText, /fencing|idempotent|before side[- ]effect/i);
+
+  // Follow-up F-1 (arch): GitLab blueprint PR output fed to collect-metrics.mjs must NOT falsely score 100% verified or 100% firstPushGreen without file/commit data
+  const bpPrsPath = join(root, "bp-prs.json");
+  writeFileSync(bpPrsPath, JSON.stringify(twoPageJson.prs.slice(0, 2)), "utf8");
+  let collectorOut = "";
+  const colCode = runDevLoopCli(
+    ["metrics", "--checkout", root, "--prs-file", bpPrsPath, "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-15T00:00:00Z", "--format", "json"],
+    { stdout: (line) => { collectorOut += line; }, stderr: () => {} }
+  );
+  assert.equal(colCode, 0);
+  const colJson = JSON.parse(collectorOut);
+  assert.equal(colJson.verification?.verifiedCount ?? 0, 0, "unfetched GitLab MR file lists must not masquerade as exempt_no_prod_code verified PRs");
+  assert.equal(colJson.autonomy?.firstPushGreenRate ?? null, null, "unfetched GitLab MR commit lists must not masquerade as 100% first-push green");
+
+  // Follow-up F-2 (arch): --days=7 (--flag=value form) forwards --from, --to, and --cutoff in standalone bridge
+  writeFile(root, "captured-forge-args.json", "[]");
+  const eqCode = runDevLoopCli(
+    ["metrics", `--checkout=${root}`, "--repo=corp/svc", "--days=7", `--ledger-dir=${emptyDir}`, `--sessions-dir=${emptyDir}`, "--format=json"],
+    {
+      nowMs: Date.parse("2026-12-15T00:00:00.000Z"),
+      stdout: () => {},
+      stderr: () => {},
+    }
+  );
+  assert.equal(eqCode, 0);
+  const eqArgs = JSON.parse(readFileSync(argsCapturePath, "utf8"));
+  assert.ok(eqArgs.includes("--from") && eqArgs.includes("--to") && eqArgs.includes("--cutoff"), `expected --days=7 to forward window args, got ${JSON.stringify(eqArgs)}`);
+
+  // Follow-up F-1 (concurrency): forgeProvider ignoring SIGTERM is killed promptly via SIGKILL at forgeTimeoutMs
+  writeFile(
+    root,
+    ".dev-loop/forge.mjs",
+    `#!/usr/bin/env node
+process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 2500);
+`,
+    true
+  );
+  const t0 = Date.now();
+  const hangCode = runDevLoopCli(
+    ["metrics", "--checkout", root, "--repo", "corp/svc", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir],
+    {
+      forgeTimeoutMs: 150,
+      stdout: () => {},
+      stderr: () => {},
+    }
+  );
+  assert.equal(hangCode, 1);
+  assert.ok(Date.now() - t0 < 1200, "expected SIGKILL to enforce forgeProvider timeout even when child ignores SIGTERM");
+
+  // Follow-up F-2 (concurrency): CAS worktree recipe uses attempt-unique branches rather than shared task/${ITEM_ID}
+  assert.match(bpText, /task\/\$\{ITEM_ID\}-attempt-/);
+  assert.doesNotMatch(bpText, /-b task\/\$\{ITEM_ID\}\s/);
 });
