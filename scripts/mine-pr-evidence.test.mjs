@@ -3001,6 +3001,131 @@ test("M2-T10: handles reviewer-rejected rebuttals, inline unreviewed clauses, me
   }
 });
 
+test("M2-T11: handles blank lines in findings sub-lists, reviewer Resolved acknowledgements on rebuttals, and missing local mergeCommit", () => {
+  const repoDir = initGitRepo();
+  try {
+    writeFileSync(join(repoDir, "src/auth.ts"), "export const checkAuth = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: PR 960 reviewed head"]);
+    const branch960Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repoDir, "src/auth.ts"), "export const checkAuth = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "fix: update auth after #960"]);
+    const fix961Sha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const checklistText = [
+      "# Review Checklist",
+      "",
+      "## Active rules",
+      "| ID | Domain | Trigger paths or tokens | Check | Safety? | Added | Active weeks | Confirmed catches | Rebutted false positives | Source PRs |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| R-001 | security-privacy | `src/auth.ts`, `req.user` | Check auth invariants | no | 2026-10-01 | 5 | 2 | 0 | #10 |",
+    ].join("\n");
+
+    const packet = minePrEvidence({
+      repo: "owner/repo",
+      from: "2026-11-10T00:00:00Z",
+      to: "2026-11-16T23:59:59Z",
+      checkoutDir: repoDir,
+      checklistText,
+      prs: [
+        {
+          number: 960,
+          title: "feat: initial auth check",
+          body: `### Independent agent review\n| Reviewed commit | \`${branch960Sha.slice(0, 8)}\` |`,
+          mergedAt: "2026-11-11T10:00:00Z",
+          headRefOid: branch960Sha,
+          // Unfetched merge commit OID on main: branch head resolves locally, integrated merge commit does not
+          mergeCommit: { oid: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" },
+          files: [{ path: "src/auth.ts", additions: 1, deletions: 0 }],
+        },
+        {
+          number: 961,
+          title: "fix: real fixup citing #960",
+          body: "Fixes #960.",
+          mergedAt: "2026-11-12T10:00:00Z",
+          headRefOid: fix961Sha,
+          mergeCommit: { oid: fix961Sha },
+          files: [{ path: "src/auth.ts", additions: 1, deletions: 1 }],
+        },
+        {
+          number: 962,
+          title: "feat: loose findings list and reviewer acknowledgement",
+          body: [
+            "## Summary",
+            "Adds logout session cleanup.",
+            "",
+            "## Review",
+            "- Findings that are not fixed:",
+            "",
+            "  - `R-001` (`src/auth.ts`): `healthCheck` skips `req.user` by design",
+            "",
+            "  - `R-001` (`src/auth.ts`): `metricsCheck` skips `req.user` by design; fixes #960 context",
+            "",
+            "  - `F-3` (`src/auth.ts`): deferred to follow-up PR",
+          ].join("\n"),
+          mergedAt: "2026-11-13T10:00:00Z",
+          headRefOid: fix961Sha,
+          mergeCommit: { oid: fix961Sha },
+          files: [{ path: "src/auth.ts", additions: 1, deletions: 1 }],
+        },
+      ],
+      commentsByPr: {
+        962: [
+          {
+            id: 9601,
+            path: "src/auth.ts",
+            original_commit_id: fix961Sha,
+            created_at: "2026-11-13T09:00:00Z",
+            user: { login: "rev", type: "User" },
+            body: "[R-001] Missing `req.user` check on `logoutHandler`?",
+          },
+          {
+            id: 9602,
+            in_reply_to_id: 9601,
+            path: "src/auth.ts",
+            created_at: "2026-11-13T09:05:00Z",
+            user: { login: "author", type: "User" },
+            body: "R-001 is intentional: `logoutHandler` clears cookies without requiring `req.user` by design.",
+          },
+          {
+            id: 9603,
+            in_reply_to_id: 9601,
+            path: "src/auth.ts",
+            created_at: "2026-11-13T09:10:00Z",
+            user: { login: "rev", type: "User" },
+            body: "Resolved, thanks for the explanation.",
+          },
+          {
+            id: 9604,
+            in_reply_to_id: 9601,
+            path: "src/auth.ts",
+            created_at: "2026-11-13T09:11:00Z",
+            user: { login: "ci-helper[bot]", type: "Bot" },
+            body: "Fixed in build.",
+          },
+        ],
+      },
+    });
+
+    // 1) Loose findings list: PR 962 must NOT leak "fixes #960" into fixupSignals
+    assert.deepEqual(packet.fixupSignals.map((s) => s.prNumber), [961]);
+
+    // 2) Missing local mergeCommit on target PR 960 must preserve UNGROUNDED (never HIGH from branch history alone)
+    assert.equal(packet.fixupSignals[0].reviewedHead, branch960Sha.slice(0, 8));
+    assert.equal(packet.fixupSignals[0].groundingConfidence, "UNGROUNDED");
+
+    // 3) Reviewer "Resolved, thanks..." acknowledgement and bot reply must NOT turn unchanged rebuttal 9601 into addressedThreads
+    assert.equal(packet.addressedThreads.length, 0);
+    assert.equal(packet.rebuttedThreads.some((r) => r.commentId === 9601), true);
+    assert.equal(packet.rebuttalCountsByRule["R-001"], 3);
+    assert.equal(packet.summary.deferredThreadCount, 1);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

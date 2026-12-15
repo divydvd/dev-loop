@@ -27,7 +27,6 @@ const DEFERRED_REBUTTAL_RE = /\b(?:out\s+of\s+scope|follow[- ]?up|later\s+pr|nex
 const TECHNICAL_REBUTTAL_RE = /`[^`\n]+`|\b(?:by\s+design|as\s+designed|working\s+as\s+intended|invariant|caller|upstream|downstream|verified|intentional(?:ly)?|line\s+\d+|:[0-9]+)\b|(?:^|[\s(])#\d+\b/i;
 const PURE_HEX_WORD_RE = /^(?:acceded|defaced|effaced|receded)$/i;
 const EXPLICIT_FIXUP_RE = /\b(?:fix(?:es|ed|up)?|fix-up|revert(?:s|ed|ing)?(?:\s+of)?|regress(?:ion|ed)\s+(?:in|from|after)|broke\s+in|broken\s+by|introduced\s+(?:by|in)|after\s+regression\s+in)(?:\s+\w+){0,3}\s+(?:PR\s+)?(?:https?:\/\/[^\s/]+\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)|([\w.-]+\/[\w.-]+)?#(\d+))/gi;
-const PR_TEMPLATE_META_LINE_RE = /^\s*[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:[^\r\n]*(?:\r?\n[ \t]+[-*][^\r\n]*)*/gim;
 const DIRECTIVE_TAG_RE = /<\/?(?:system(?:[-_][\w-]+)?|hard[-_]gate|extremely[-_]important|subagent[-_]stop|developer(?:[-_][\w-]+)?|assistant(?:[-_][\w-]+)?|user(?:[-_][\w-]+)?|instruction(?:s|[-_][\w-]+)?|prompt(?:[-_][\w-]+)?|override(?:[-_][\w-]+)?|rule[-_]miner(?:[-_][\w-]+)?)\b[^>]*>/gi;
 const SECRET_PATTERNS = [/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g, /\bAKIA[0-9A-Z]{16}\b/g, /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g, /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi];
 
@@ -242,15 +241,20 @@ function normalizeCommentsMap({ prsInWindow, repo, commentsByPr, parsedCommentsF
   return fetched;
 }
 
-function classifyThreadReplies(replies, mergedMs) {
+const isHumanResponder = (reply, rootLogin, rl = String(reply?.user?.login || reply?.author?.login || "").trim()) =>
+  Boolean(rl && rl.toLowerCase() !== String(rootLogin || "").toLowerCase() && !NOISY_BOT_LOGIN_RE.test(rl) && String(reply?.user?.type || "").toLowerCase() !== "bot");
+
+function classifyThreadReplies(replies, mergedMs, rootLogin) {
   let state = "none", matchedReply = null;
   const ordered = [...replies].sort((a, b) => (Date.parse(a.created_at || "") || 0) - (Date.parse(b.created_at || "") || 0) || (Number(a.id) || 0) - (Number(b.id) || 0));
   for (const reply of ordered) {
     const replyMs = Date.parse(reply.created_at || "");
     if (Number.isFinite(mergedMs) && Number.isFinite(replyMs) && replyMs > mergedMs) continue;
+    const rl = String(reply?.user?.login || reply?.author?.login || "").trim();
+    if (NOISY_BOT_LOGIN_RE.test(rl) || String(reply?.user?.type || "").toLowerCase() === "bot") continue;
     const body = String(reply.body || "");
     if (NEGATED_FIX_REPLY_RE.test(body)) { state = "unresolved"; matchedReply = reply; }
-    else if (POSITIVE_FIX_REPLY_RE.test(body) && !FALSE_POSITIVE_GUARD_RE.test(body)) { state = "confirmed"; matchedReply = reply; }
+    else if (isHumanResponder(reply, rootLogin) && POSITIVE_FIX_REPLY_RE.test(body) && !FALSE_POSITIVE_GUARD_RE.test(body)) { state = "confirmed"; matchedReply = reply; }
     else if (UNRESOLVED_REPLY_RE.test(body)) { state = "unresolved"; matchedReply = reply; }
   }
   return { state, reply: state === "confirmed" ? matchedReply : null, ordered };
@@ -323,15 +327,25 @@ function precleanPrBody(rawText) {
   return cleaned;
 }
 
+function consumeIndentedBlock(lines, startIdx, baseIndent) {
+  const consumed = [];
+  let i = startIdx;
+  for (let j = i + 1; j < lines.length; j = i + 1) {
+    while (j < lines.length && !lines[j].trim()) j += 1;
+    if (j >= lines.length || isAtxHeading(lines[j]) || indentWidth(lines[j]) <= baseIndent) break;
+    consumed.push(lines[(i = j)]);
+  }
+  return { endIdx: i, consumed };
+}
+
 function stripPrBodyMetaBlocks(rawText) {
   const lines = precleanPrBody(rawText).split("\n"), kept = [];
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(/^([ \t]*)[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:/i);
-    if (!m) { kept.push(lines[i]); continue; }
-    const baseIndent = indentWidth(m[1]);
-    while (i + 1 < lines.length && lines[i + 1].trim() && !isAtxHeading(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) i += 1;
+    if (m) i = consumeIndentedBlock(lines, i, indentWidth(m[1])).endIdx;
+    else kept.push(lines[i]);
   }
-  return kept.join("\n").replace(PR_TEMPLATE_META_LINE_RE, "");
+  return kept.join("\n");
 }
 
 function extractPrBodyRebuttals(pr, activeRules) {
@@ -343,10 +357,10 @@ function extractPrBodyRebuttals(pr, activeRules) {
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(/^([ \t]*)[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
     if (!m) continue;
-    const baseIndent = indentWidth(m[1]), items = [];
-    if (m[2].trim()) items.push(m[2].trim());
-    while (i + 1 < lines.length && lines[i + 1].trim() && !isAtxHeading(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) {
-      const next = lines[++i], sub = next.match(/^[ \t]+(?:[-*+]|\d+[.)])\s+(.*)$/);
+    const { endIdx, consumed } = consumeIndentedBlock(lines, i, indentWidth(m[1])), items = m[2].trim() ? [m[2].trim()] : [];
+    i = endIdx;
+    for (const next of consumed) {
+      const sub = next.match(/^[ \t]+(?:[-*+]|\d+[.)])\s+(.*)$/);
       if (sub) items.push(sub[1].trim());
       else if (items.length > 0) items[items.length - 1] = `${items[items.length - 1]} ${next.trim()}`;
       else items.push(next.trim());
@@ -355,17 +369,13 @@ function extractPrBodyRebuttals(pr, activeRules) {
       const sanitized = sanitizeUntrustedText(rawItem);
       if (!sanitized || /^(?:none\.?|n\/a|<each\b.*>|-)$/i.test(sanitized)) continue;
       const unbackticked = sanitized.replace(CODE_SPAN_RE, " ").replace(/[a-z][a-z0-9+.-]*:\/\/[^\s<>`]+/gi, " ");
-      const candidates = [
-        ...[...sanitized.matchAll(CODE_SPAN_RE)].flatMap((x) => [x[2], ...[...x[2].matchAll(/`([^`\n]+)`/g)].map((k) => k[1])]),
-        ...[...unbackticked.matchAll(/(?<![:\w/])([\w./-]+\.[a-z0-9]{1,10})(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)?/gi)].map((x) => x[1]),
-      ].map(stripRange).filter((p) => isLikelyRepoPath(p) && isProductionPath(p));
+      const rawCands = [...[...sanitized.matchAll(CODE_SPAN_RE)].flatMap((x) => [x[2], ...[...x[2].matchAll(/`([^`\n]+)`/g)].map((k) => k[1])]), ...[...unbackticked.matchAll(/(?<![:\w/])([\w./-]+\.[a-z0-9]{1,10})(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)?/gi)].map((x) => x[1])];
+      const candidates = rawCands.map(stripRange).filter((p) => isLikelyRepoPath(p) && isProductionPath(p));
       const detectedPath = candidates.find((p) => prFilesSet.has(p)) || candidates[0] || null;
       if (!isTechnicalRebuttalText(sanitized)) { deferredCount += 1; deferredPaths.push(detectedPath); continue; }
       rebuttals.push({
-        untrusted: true, prNumber: pr.number, source: "pr_body", commentId: null, path: detectedPath,
-        classification: "dismissed-with-technical-rebuttal",
-        matchedRuleIds: matchRebuttalRuleIds(activeRules, detectedPath, sanitized),
-        body: sanitized, rebuttalBody: sanitized,
+        untrusted: true, prNumber: pr.number, source: "pr_body", commentId: null, path: detectedPath, classification: "dismissed-with-technical-rebuttal",
+        matchedRuleIds: matchRebuttalRuleIds(activeRules, detectedPath, sanitized), body: sanitized, rebuttalBody: sanitized,
       });
     }
   }
@@ -412,7 +422,7 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
         const createdMs = Date.parse(root.created_at || "");
         if (Number.isFinite(mergedMs) && Number.isFinite(createdMs) && createdMs > mergedMs) continue;
 
-        const { state: replyState, reply: fixReply, ordered } = classifyThreadReplies(repliesByRoot.get(root.id) || [], mergedMs);
+        const { state: replyState, reply: fixReply, ordered } = classifyThreadReplies(repliesByRoot.get(root.id) || [], mergedMs, login);
         const originalSha = String(root.original_commit_id || "").trim(), headSha = String(pr.headRefOid || "").trim();
         const changedState = (originalSha && headSha) ? (originalSha === headSha ? false : fileChangedBetweenCommits(checkoutDir, originalSha, headSha, root.path, execGit)) : null;
         const modifiedAfterComment = changedState === true;
@@ -432,11 +442,7 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
 
         if (changedState !== false || fixReply) continue;
         const preMergeReplies = ordered.filter((r) => { const ms = Date.parse(r.created_at || ""); return !Number.isFinite(mergedMs) || !Number.isFinite(ms) || ms <= mergedMs; });
-        const responderReplies = preMergeReplies.filter((reply) => {
-          const replyLogin = String(reply?.user?.login || reply?.author?.login || "").trim();
-          if (!replyLogin || replyLogin.toLowerCase() === login.toLowerCase()) return false;
-          return !NOISY_BOT_LOGIN_RE.test(replyLogin) && String(reply?.user?.type || "").toLowerCase() !== "bot";
-        });
+        const responderReplies = preMergeReplies.filter((reply) => isHumanResponder(reply, login));
         if (responderReplies.length === 0) continue;
         const sanitizedRoot = sanitizeUntrustedText(root.body || ""), sanitizedReply = sanitizeUntrustedText(responderReplies.at(-1).body || "");
         if (replyState !== "unresolved" && isTechnicalRebuttalText(sanitizedReply)) {
@@ -585,19 +591,19 @@ function groundFixupSignal({ targetPrNumbers, prodFiles, allPrsByNum, checkoutDi
     if (reviewedHead === null && candidateHead) reviewedHead = candidateHead;
     if (!checkoutDir || isShallow || !candidateHead || prodFiles.length === 0 || !gitCommitExists(checkoutDir, candidateHead, execGit)) continue;
     const mergeOid = (typeof targetPr.mergeCommit === "string" ? targetPr.mergeCommit : targetPr.mergeCommit?.oid) || null;
-    const mergeValid = Boolean(mergeOid && gitCommitExists(checkoutDir, mergeOid, execGit));
+    if (!mergeOid || !gitCommitExists(checkoutDir, mergeOid, execGit)) continue;
     const targetEndSha = (targetPr.headRefOid && gitCommitExists(checkoutDir, targetPr.headRefOid, execGit))
       ? targetPr.headRefOid
-      : (mergeValid && gitCommitExists(checkoutDir, `${mergeOid}^2`, execGit) ? `${mergeOid}^2` : (mergeValid ? mergeOid : null));
-    if (!targetEndSha || tryGit(["merge-base", "--is-ancestor", candidateHead, targetEndSha]) === null) continue;
-    const targetFiles = extractPrFileSet(targetPr), mParent = mergeValid && gitCommitExists(checkoutDir, `${mergeOid}^1`, execGit) ? `${mergeOid}^1` : null;
+      : (gitCommitExists(checkoutDir, `${mergeOid}^2`, execGit) ? `${mergeOid}^2` : mergeOid);
+    if (tryGit(["merge-base", "--is-ancestor", candidateHead, targetEndSha]) === null) continue;
+    const targetFiles = extractPrFileSet(targetPr), mParent = gitCommitExists(checkoutDir, `${mergeOid}^1`, execGit) ? `${mergeOid}^1` : null;
     let headFiles, postReviewFiles;
     try {
       headFiles = new Set(splitGitPaths(execGit(checkoutDir, ["ls-tree", "-r", "-z", "--name-only", candidateHead, "--", ...prodFiles])));
       const prBase = (mParent && tryGit(["merge-base", mParent, candidateHead])?.trim()) || (gitCommitExists(checkoutDir, `${candidateHead}^1`, execGit) ? `${candidateHead}^1` : null);
       if (prBase) for (const p of splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "--diff-filter=D", "-z", "--name-only", prBase, candidateHead, "--", ...prodFiles]))) headFiles.add(p);
       postReviewFiles = new Set(splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "-z", "--name-only", candidateHead, targetEndSha, "--", ...prodFiles])));
-      if (mergeValid && mergeOid !== targetEndSha) {
+      if (mergeOid !== targetEndSha) {
         const mergeDrift = splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "-z", "--name-only", targetEndSha, mergeOid, "--", ...prodFiles]));
         const mergedInPr = mParent ? new Set(splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "-z", "--name-only", mParent, mergeOid, "--", ...prodFiles]))) : null;
         const prChanged = prBase ? new Set(splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "-z", "--name-only", prBase, targetEndSha, "--", ...prodFiles]))) : null;
@@ -653,15 +659,10 @@ function selectNoisyRulesForNarrowing(activeRules, rebuttalCountsByRule) {
   const noisy = [];
   for (const r of activeRules) {
     if (r.inShadow || r.confirmedCatches === null || r.rebutted === null) continue;
-    const { confirmedCatches, rebutted } = r;
-    const newlyMatchedRebuttals = rebuttalCountsByRule[r.id] || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
+    const { confirmedCatches, rebutted } = r, newlyMatchedRebuttals = rebuttalCountsByRule[r.id] || 0, totalRebutted = rebutted + newlyMatchedRebuttals;
     if (totalRebutted < 2 || totalRebutted <= confirmedCatches) continue;
     const precision = Number((confirmedCatches / (confirmedCatches + totalRebutted)).toFixed(4));
-    noisy.push({
-      id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, safety: r.safety,
-      confirmedCatches, rebutted, newlyMatchedRebuttals, totalRebutted, precision,
-      protectedFromRetirement: Boolean(r.safety || precision >= 0.30),
-    });
+    noisy.push({ id: r.id, domain: r.domain, triggers: r.triggers, check: r.check, safety: r.safety, confirmedCatches, rebutted, newlyMatchedRebuttals, totalRebutted, precision, protectedFromRetirement: Boolean(r.safety || precision >= 0.30) });
   }
   return noisy;
 }
@@ -671,29 +672,22 @@ function loadForgeProviderEvidence({ forgeProvider, repo, fromIso, toIso }) {
   const providerPath = resolve(String(forgeProvider));
   if (!existsSync(providerPath)) throw new Error(`Forge provider not found: ${providerPath}`);
   const env = buildChildEnv(), lookbackIso = new Date(Date.parse(fromIso) - FIXUP_WINDOW_MS).toISOString();
-  const providerArgs = ["--op", "pr-evidence", "--repo", repo, "--from", lookbackIso, "--to", toIso];
-  const useNode = /\.(?:mjs|cjs|js)$/i.test(providerPath);
+  const providerArgs = ["--op", "pr-evidence", "--repo", repo, "--from", lookbackIso, "--to", toIso], useNode = /\.(?:mjs|cjs|js)$/i.test(providerPath);
   const rawOut = execFileSync(useNode ? process.execPath : providerPath, useNode ? [providerPath, ...providerArgs] : providerArgs, {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024, shell: false, env,
   });
   let parsed;
   try { parsed = JSON.parse(rawOut); }
   catch (err) { throw new Error(`Invalid JSON from --forge-provider (${providerPath}): ${err.message}`); }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.prs)) {
-    throw new Error(`Invalid payload from --forge-provider (${providerPath}): expected object with prs array.`);
-  }
-  if (parsed.commentsByPr !== undefined && (!parsed.commentsByPr || typeof parsed.commentsByPr !== "object" || Array.isArray(parsed.commentsByPr))) {
-    throw new Error(`Invalid commentsByPr from --forge-provider (${providerPath}): expected object.`);
-  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.prs)) throw new Error(`Invalid payload from --forge-provider (${providerPath}): expected object with prs array.`);
+  if (parsed.commentsByPr !== undefined && (!parsed.commentsByPr || typeof parsed.commentsByPr !== "object" || Array.isArray(parsed.commentsByPr))) throw new Error(`Invalid commentsByPr from --forge-provider (${providerPath}): expected object.`);
   return { prs: parsed.prs, prsTruncated: Boolean(parsed.prsTruncated || parsed.truncated), commentsByPr: parsed.commentsByPr || {} };
 }
 
 export function minePrEvidence(options = {}) {
   const repo = options.repo || null;
   if (repo !== null && !REPO_SLUG_RE.test(repo)) throw new Error(`Invalid --repo value: ${repo}. Expected <owner/repo>.`);
-  if (options.forgeProvider && (options.prs || options.prsFile || options.commentsByPr || options.commentsFile)) {
-    throw new Error("Cannot combine --forge-provider with --prs-file or --comments-file.");
-  }
+  if (options.forgeProvider && (options.prs || options.prsFile || options.commentsByPr || options.commentsFile)) throw new Error("Cannot combine --forge-provider with --prs-file or --comments-file.");
   const toIso = normalizeBoundIso(options.to || new Date().toISOString(), true);
   const fromIso = normalizeBoundIso(options.from || new Date(Date.parse(toIso) - 7 * 86_400_000).toISOString(), false);
   if (Date.parse(fromIso) > Date.parse(toIso)) throw new Error(`Invalid window: --from (${fromIso}) is after --to (${toIso}).`);
