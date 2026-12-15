@@ -867,6 +867,9 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
       "if (rawAfterRegex)",
       "  /[/*]/.test(rawAfterRegex);",
       "export const afterIfRegex = '#123456';",
+      `if (${Array.from({ length: 12 }, (_, idx) => `Boolean(rawAfterRegex_${idx}_longIdentifierSegment)`).join(" &&\n    ")})`,
+      "  /[/*]/.test(rawAfterRegex);",
+      "export const afterLongIfRegex = '#abcdef01';",
       "else /[/*]/.test(gapAfterRegex); export const afterElseRegex = '#654321';",
       "export const fnDiv = Math.max(10, 4)",
       "  / 2; // https://figma.com/file/902",
@@ -902,6 +905,7 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
   assert.ok(f28 && f28.citedExternalRef === true && f28.severity === "advisory", "multiline 10 \\n / 2 followed by // https://... waives 28px");
   assert.equal(findings.find((f) => f.literal === "#fedcba" || f.literal === "30px"), undefined, "multiline (100 \\n / 2); /* ... */ keeps #fedcba and 30px inside block comment");
   assert.ok(findings.find((f) => f.literal === "#123456" && f.severity === "blocking"), "#123456 after multiline if (...) \\n /[/*]/ must stay blocking");
+  assert.ok(findings.find((f) => f.literal === "#abcdef01" && f.severity === "blocking"), "#abcdef01 after >300-char multiline if (...) \\n /[/*]/ must stay blocking");
   assert.ok(findings.find((f) => f.literal === "#654321" && f.severity === "blocking"), "#654321 after else /[/*]/ must stay blocking");
   assert.ok(f32 && f32.citedExternalRef === true && f32.severity === "advisory", "Math.max(10, 4) \\n / 2 followed by // https://... waives 32px");
 });

@@ -171,31 +171,32 @@ export const writePackLock = ({ repoRoot, packPath } = {}) => {
   const lockAbs = join(realRepoRoot, p.lockRelPath), st = lstatOrNull(lockAbs); if (st && (st.isSymbolicLink() || !st.isFile())) throw packError(`Refusing to write lockfile to non-regular path: ${p.lockRelPath}`);
   mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(p.expectedLock, null, 2)}\n`, "utf8"); return { lockPath: lockAbs, lock: p.expectedLock };
 };
-const isCtrlParen = (s) => { if (!s.endsWith(")")) return false; for (let i = s.length - 1, d = 0; i >= 0; i -= 1) { if (s[i] === ")") d += 1; else if (s[i] === "(" && --d === 0) return /(?:^|[^A-Za-z0-9_$.])(?:if|while|for|with)\s*$/.test(s.slice(0, i)); } return false; };
 function stripCommentsForTokens(rawLine, relPath, state) {
   const allowHash = HASH_COMMENT_EXT_RE.test(relPath), allowSlashLine = !allowHash && !/\.css$/i.test(relPath), allowRx = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i.test(relPath);
-  let out = "", tok = "", cmt = "", q = state.inTpl ? "`" : "", inBlock = Boolean(state.inBlock), inHtml = Boolean(state.inHtml), prevTok = state.prevTok ?? "";
-  const nextTok = () => `${prevTok} ${tok}`.trim().slice(-240);
+  let out = "", tok = "", cmt = "", q = state.inTpl ? "`" : "", inBlock = Boolean(state.inBlock), inHtml = Boolean(state.inHtml), prevTok = state.prevTok ?? "", ctrlClosed = Boolean(state.ctrlClosed);
+  const parens = [...(state.parens ?? [])], nextTok = () => { const t = `${prevTok} ${tok}`.trim(); return t.length > 64 ? t.slice(Math.max(0, t.search(/[A-Za-z0-9_$.]*$/) - 2)) : t; };
   for (let i = 0; i < rawLine.length; i += 1) {
-    if (inBlock) { const e = rawLine.indexOf("*/", i); if (e < 0) return { code: out, comment: `${cmt} ${rawLine.slice(i)}`, state: { inBlock: true, inHtml: false, inTpl: false, prevTok: nextTok() } }; cmt += ` ${rawLine.slice(i, e)}`; i = e + 1; inBlock = false; continue; }
-    if (inHtml) { const e = rawLine.indexOf("-->", i); if (e < 0) return { code: out, comment: `${cmt} ${rawLine.slice(i)}`, state: { inBlock: false, inHtml: true, inTpl: false, prevTok: nextTok() } }; cmt += ` ${rawLine.slice(i, e)}`; i = e + 2; inHtml = false; continue; }
+    if (inBlock) { const e = rawLine.indexOf("*/", i); if (e < 0) return { code: out, comment: `${cmt} ${rawLine.slice(i)}`, state: { inBlock: true, inHtml: false, inTpl: false, prevTok: nextTok(), parens, ctrlClosed } }; cmt += ` ${rawLine.slice(i, e)}`; i = e + 1; inBlock = false; continue; }
+    if (inHtml) { const e = rawLine.indexOf("-->", i); if (e < 0) return { code: out, comment: `${cmt} ${rawLine.slice(i)}`, state: { inBlock: false, inHtml: true, inTpl: false, prevTok: nextTok(), parens, ctrlClosed } }; cmt += ` ${rawLine.slice(i, e)}`; i = e + 2; inHtml = false; continue; }
     const ch = rawLine[i];
-    if (q) { if (ch === "\\") { out += rawLine.slice(i, i + 2); i += 1; continue; } if (ch === q) { q = ""; tok += '""'; } out += ch; continue; }
-    if (ch === '"' || ch === "'" || ch === "`") { q = ch; out += ch; continue; }
+    if (q) { if (ch === "\\") { out += rawLine.slice(i, i + 2); i += 1; continue; } if (ch === q) { q = ""; tok += '""'; ctrlClosed = false; } out += ch; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { q = ch; out += ch; ctrlClosed = false; continue; }
     if (allowSlashLine && ch === "/" && rawLine[i + 1] === "/") { cmt += ` ${rawLine.slice(i + 2)}`; break; }
     if (!allowHash && ch === "/" && rawLine[i + 1] === "*") { const e = rawLine.indexOf("*/", i + 2); if (e < 0) { cmt += ` ${rawLine.slice(i + 2)}`; inBlock = true; break; } cmt += ` ${rawLine.slice(i + 2, e)}`; i = e + 1; continue; }
     if (allowRx && ch === "/") {
       const prev = nextTok();
-      if (!prev || isCtrlParen(prev) || (!/(?:\+\+|--)$/.test(prev) && /[({[};:?,=!?&|+\-*%^~]$/.test(prev)) || /(?:^|[^A-Za-z0-9_$.])(?:return|throw|case|typeof|void|delete|in|instanceof|of|await|yield|else|do)$/.test(prev)) {
+      if (!prev || ctrlClosed || (!/(?:\+\+|--)$/.test(prev) && /[({[};:?,=!?&|+\-*%^~]$/.test(prev)) || /(?:^|[^A-Za-z0-9_$.])(?:return|throw|case|typeof|void|delete|in|instanceof|of|await|yield|else|do)$/.test(prev)) {
         let j = i + 1, inCls = false; for (; j < rawLine.length; j += 1) { if (rawLine[j] === "\\") j += 1; else if (rawLine[j] === "[") inCls = true; else if (rawLine[j] === "]") inCls = false; else if (rawLine[j] === "/" && !inCls) break; }
-        if (j < rawLine.length) { while (/[A-Za-z]/.test(rawLine[j + 1] ?? "")) j += 1; out += rawLine.slice(i, j + 1); tok += "0"; i = j; continue; }
+        if (j < rawLine.length) { while (/[A-Za-z]/.test(rawLine[j + 1] ?? "")) j += 1; out += rawLine.slice(i, j + 1); tok += "0"; ctrlClosed = false; i = j; continue; }
       }
     }
     if (rawLine.startsWith("<!--", i)) { const e = rawLine.indexOf("-->", i + 4); if (e < 0) { cmt += ` ${rawLine.slice(i + 4)}`; inHtml = true; break; } cmt += ` ${rawLine.slice(i + 4, e)}`; i = e + 2; continue; }
     if (allowHash && ch === "#" && (i === 0 || /\s/.test(rawLine[i - 1]))) { cmt += ` ${rawLine.slice(i + 1)}`; break; }
+    if (ch === "(") parens.push(/(?:^|[^A-Za-z0-9_$.])(?:if|while|for|with)$/.test(nextTok()) ? 1 : 0), ctrlClosed = false;
+    else ctrlClosed = ch === ")" ? parens.pop() === 1 : (/\s/.test(ch) ? ctrlClosed : false);
     out += ch; tok += ch;
   }
-  return { code: out, comment: cmt, state: { inBlock, inHtml, inTpl: q === "`", prevTok: nextTok() } };
+  return { code: out, comment: cmt, state: { inBlock, inHtml, inTpl: q === "`", prevTok: nextTok(), parens, ctrlClosed } };
 }
 function collectAddedLinesByFile(realRepoRoot, base, head) {
   const checkRef = (r, flag) => { const s = String(r ?? "").trim(); if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw packError(`Invalid ${flag}: ${r}`); return s; };
