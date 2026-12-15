@@ -1724,6 +1724,143 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
 
   const runRes = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
   assert.equal(runRes.blockingCount, 0, JSON.stringify(runRes.results));
+
+  // R2 regressions: git subcommand short-option arity, untrimmed space paths, revision-only dirs, and git -S/-G pickaxe
+  rmSync(join(realRepoDir, ".dev-loop/pack.lock.json"), { force: true });
+  symlinkSync(realOutsideDir, join(realRepoDir, "link"));
+  symlinkSync(realOutsideDir, join(realRepoDir, " onlyspacedlink"));
+  for (const r2Bad of [
+    ["git", "grep", "-nf/etc/hosts", "--", "Makefile"],
+    ["git", "grep", "-nflink/secret.txt", "--", "Makefile"],
+    ["git", "grep", "-Fflink/secret.txt", "--", "Makefile"],
+    ["git", "ls-files", "-oXlink/secret.txt"],
+    ["git", "config", "-lf/etc/gitconfig"],
+    ["make", "-jf/etc/hosts", "check"],
+    ["cat", " onlyspacedlink/secret.txt"],
+    ["cat", " /etc/hosts"],
+    ["cat", " ../outside"],
+    ["git", "diff", "-S", "/api/", "--", "link/secret.txt"],
+    ["git", "blame", "-S/etc/hosts", "Makefile"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/r2-bad.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r2-bad", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: r2Bad }] }),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/r2-bad.json" }),
+      /escape|symlink|traversal|forbidden|absolute|invalid/i,
+      `expected R2 worktree rejection for ${JSON.stringify(r2Bad)}`,
+    );
+  }
+  rmSync(join(realRepoDir, "link"));
+  rmSync(join(realRepoDir, " onlyspacedlink"));
+  rmSync(join(realRepoDir, ".dev-loop/r2-bad.json"));
+
+  for (const r2RevBad of [
+    ["git", "grep", "-nf/etc/hosts", "--", "Makefile"],
+    ["git", "grep", "-nflink/secret.txt", "--", "Makefile"],
+    ["git", "ls-files", "-oXlink/secret.txt"],
+    ["cat", " onlyspacedlink/secret.txt"],
+  ]) {
+    assert.throws(
+      () =>
+        loadProjectPack({
+          repoRoot: realRepoDir,
+          readFileAtRev: (rel) => {
+            if (rel === ".dev-loop/pack.json") {
+              return JSON.stringify({ schemaVersion: 1, packId: "r2-rev-bad", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: r2RevBad }] });
+            }
+            if (rel.startsWith("link/") || rel === "link" || rel.startsWith(" onlyspacedlink/") || rel === " onlyspacedlink") {
+              throw new Error(`Symlinked config escapes --repo-root: ${rel}`);
+            }
+            return null;
+          },
+        }),
+      (err) => err?.exitCode === 2 && /escapes/i.test(err.message),
+      `expected R2 revision rejection for ${JSON.stringify(r2RevBad)}`,
+    );
+  }
+
+  mkdirSync(join(realRepoDir, " spaced"), { recursive: true });
+  mkdirSync(join(realRepoDir, "spaced"), { recursive: true });
+  mkdirSync(join(realRepoDir, "revisiononly"), { recursive: true });
+  writeFileSync(join(realRepoDir, " spaced/target.txt"), "actual spaced file\n", "utf8");
+  writeFileSync(join(realRepoDir, "spaced/target.txt"), "unrelated trimmed file\n", "utf8");
+  writeFileSync(join(realRepoDir, "revisiononly/check.mjs"), "export const revOnly = 1;\n", "utf8");
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "r2-valid",
+        version: "1.0.0",
+        validators: [
+          { id: "git-grep-nf", kind: "command", mode: "strict", argv: ["git", "grep", "-nfClusterPat.txt", "--", "Makefile"] },
+          { id: "spaced-cat", kind: "command", mode: "strict", argv: ["cat", " spaced/target.txt"] },
+          { id: "revonly-arg", kind: "command", mode: "strict", argv: [process.execPath, "driver.mjs", "-Xrevisiononly/check.mjs"] },
+          { id: "pickaxe-s-att", kind: "command", mode: "strict", argv: ["git", "diff", "-S/api/", `${baseSha}..HEAD`] },
+          { id: "pickaxe-g-att", kind: "command", mode: "strict", argv: ["git", "diff", "-G/api/", `${baseSha}..HEAD`] },
+          { id: "pickaxe-us-att", kind: "command", mode: "strict", argv: ["git", "diff", "-uS/api/", `${baseSha}..HEAD`] },
+          { id: "pickaxe-s-sep", kind: "command", mode: "strict", argv: ["git", "diff", "-S", "/api/", `${baseSha}..HEAD`, "--"] },
+          { id: "pickaxe-log-sep", kind: "command", mode: "strict", argv: ["git", "log", "-G", "/api/", "-n", "1"] },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const r2Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r2Lock.lock.files, "ClusterPat.txt"), "git grep -nfClusterPat.txt must hash ClusterPat.txt");
+  assert.ok(Object.hasOwn(r2Lock.lock.files, " spaced/target.txt"), "leading-space operand must hash exact ' spaced/target.txt'");
+  assert.ok(!Object.hasOwn(r2Lock.lock.files, "spaced/target.txt"), "leading-space operand must not hash trimmed 'spaced/target.txt'");
+  assert.ok(Object.hasOwn(r2Lock.lock.files, "revisiononly/check.mjs"), "-Xrevisiononly/check.mjs must hash revisiononly/check.mjs");
+  const r2Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r2Run.blockingCount, 0, JSON.stringify(r2Run.results));
+
+  git(realRepoDir, ["add", "-A"]);
+  git(realRepoDir, ["commit", "-q", "-m", "commit r2 pack with revisiononly dir"]);
+  const r2Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  rmSync(join(realRepoDir, "revisiononly"), { recursive: true, force: true });
+  mkdirSync(join(realRepoDir, "worktreeonly"), { recursive: true });
+  writeFileSync(join(realRepoDir, "worktreeonly/evil.mjs"), "export const wt = 1;\n", "utf8");
+
+  const r2LoadedRev = loadProjectPack({
+    repoRoot: realRepoDir,
+    requireLock: true,
+    readFileAtRev: (rel, opts) => {
+      const c = rel.replace(/\/+$/, "");
+      const tree = git(realRepoDir, ["ls-tree", r2Sha, "--", c]);
+      if (!tree) return null;
+      if (tree.startsWith("040000 ")) {
+        if (!opts?.allowDir) throw new Error(`Expected regular file, got directory: ${c}`);
+        return null;
+      }
+      return Buffer.from(execFileSync("git", ["show", `${r2Sha}:${c}`], { cwd: realRepoDir }));
+    },
+  });
+  assert.equal(r2LoadedRev.lockVerified, true);
+  assert.throws(
+    () =>
+      loadProjectPack({
+        repoRoot: realRepoDir,
+        readFileAtRev: (rel) => {
+          if (rel === ".dev-loop/pack.json") {
+            return JSON.stringify({
+              schemaVersion: 1,
+              packId: "wt-leak",
+              version: "1.0.0",
+              validators: [{ id: "wt-only", kind: "command", mode: "strict", argv: [process.execPath, "driver.mjs", "-Xworktreeonly/evil.mjs"] }],
+            });
+          }
+          if (rel === "driver.mjs") return "process.exit(0);\n";
+          return null;
+        },
+      }),
+    /escapes repository root/i,
+    "revision mode must not trust directories that exist only in the live worktree",
+  );
 });
 
 
