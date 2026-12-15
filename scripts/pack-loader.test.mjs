@@ -1301,6 +1301,23 @@ test("M3-CCR5-PACK: recognizes arrow-function regex literals before hex tokens a
   assert.equal(cliCode, 2);
   assert.ok(!cliErr.join("").includes("syntheticCredential123456"), `leaked credential on stderr: ${cliErr.join("")}`);
   assert.match(cliErr.join(""), /\[REDACTED\]/);
+
+  writeFileSync(
+    join(repoDir, ".dev-loop", "pack.json"),
+    '{"schemaVersion":1,"bindings":{"password":                    AbCd1234}}',
+    "utf8",
+  );
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir, skipLockVerify: true }),
+    (err) => {
+      assert.ok(!err.message.includes("AbCd1234"), `leaked JSON excerpt secret in error: ${err.message}`);
+      assert.match(err.message, /Invalid JSON in \.dev-loop\/pack\.json/);
+      return true;
+    },
+  );
+  const badJsonErr = [];
+  assert.equal(runPackCli(["verify", "--repo-root", repoDir], { stdout: () => {}, stderr: (s) => badJsonErr.push(s) }), 2);
+  assert.ok(!badJsonErr.join("").includes("AbCd1234"), `leaked JSON excerpt secret on CLI stderr: ${badJsonErr.join("")}`);
 });
 
 

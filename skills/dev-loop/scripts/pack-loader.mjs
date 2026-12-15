@@ -111,7 +111,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   const readFile = readFileAtRev ? (rel, lbl, opt = false, allowDir = false) => { const c = readFileAtRev(rel, { allowDir }); if (c == null) { if (opt) return null; throw packError(`Missing ${lbl}: ${rel}`); } const bytes = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8"); return { bytes, content: bytes.toString("utf8"), realAbs: null }; } : (rel, lbl, opt = false) => readContainedWorktreeFile(realRepoRoot, rel, lbl, opt, resolvedRefs);
   const manifestEntry = readFile(manifestRel, "pack manifest", !explicit), lockEntry = skipLockVerify ? null : readFile(lockRel, "pack lockfile", true);
   if (!manifestEntry) { if (requireLock || lockEntry) throw packError(`Missing pack manifest (${manifestRel}) while lock verification is active.`); return null; }
-  let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${sanitizeSecretText(e.message, 200)}`); }
+  let raw; try { raw = JSON.parse(manifestEntry.content); } catch (e) { throw packError(`Invalid JSON in ${manifestRel}: ${e?.message?.match(/\bat position \d+(?: \(line \d+ column \d+\))?/)?.[0] ?? "syntax error"}`); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw packError(`Invalid ${manifestRel}: expected JSON object.`);
   for (const k of Object.keys(raw)) if (!ALLOWED_PACK_KEYS.has(k)) throw packError(`Unknown key '${k}' in ${manifestRel}.`);
   if (raw.schemaVersion !== 1 || typeof raw.packId !== "string" || !PACK_ID_RE.test(raw.packId) || typeof raw.version !== "string" || !raw.version.trim() || (raw.description !== undefined && typeof raw.description !== "string")) throw packError(`Invalid schemaVersion, packId, version, or description in ${manifestRel}.`);
@@ -150,7 +150,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   const expectedLock = { schemaVersion: 1, packId: raw.packId, files: Object.fromEntries([...fileHashes.entries()].sort(([a], [b]) => cmpStr(a, b))) };
   if (!skipLockVerify && requireLock && !lockEntry) throw packError(`Missing required pack lockfile: ${lockRel}`);
   if (!skipLockVerify && lockEntry) {
-    let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e.message}`); }
+    let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e?.message?.match(/\bat position \d+(?: \(line \d+ column \d+\))?/)?.[0] ?? "syntax error"}`); }
     const expKeys = Object.keys(expectedLock.files).sort(cmpStr), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort(cmpStr) : null;
     if (!pl || pl.schemaVersion !== 1 || pl.packId !== expectedLock.packId || !actKeys || actKeys.length !== expKeys.length || actKeys.some((k, i) => k !== expKeys[i] || pl.files[k] !== expectedLock.files[k])) throw packError(`Pack lock digest mismatch in ${lockRel}: run "dev-loop pack lock" after reviewing changes.`);
   }

@@ -578,6 +578,19 @@ process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
   const seenEnv = JSON.parse(readFileSync(envOutPath, "utf8"));
   assert.equal(seenEnv.ca, "/etc/ssl/certs/corp-root-ca.pem");
   assert.equal(seenEnv.opts, null);
+
+  writeFileSync(
+    join(root, ".dev-loop", "pack.json"),
+    '{"schemaVersion":1,"bindings":{"password":                    AbCd1234}}',
+    "utf8",
+  );
+  const badManifestErr = [];
+  const badExit = runDevLoopCli(
+    ["metrics", "--checkout", root, "--repo", "corp/app", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+    { stdout: () => {}, stderr: (s) => badManifestErr.push(s) },
+  );
+  assert.equal(badExit, 2);
+  assert.ok(!badManifestErr.join("").includes("AbCd1234"), `leaked JSON excerpt secret in metrics stderr: ${badManifestErr.join("")}`);
 });
 
 
