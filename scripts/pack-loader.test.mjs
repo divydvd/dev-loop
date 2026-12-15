@@ -1489,6 +1489,17 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", `--opt=dir=${realOutsideDir}`, "status"],
     ["node", `--watch-path=${realOutsideDir}`, "driver.mjs"],
     ["python3", "-X", `pycache_prefix=${realOutsideDir}`, "driver.mjs"],
+    ["grep", "-C", "3", "needle", "link"],
+    ["rg", "-C", "3", "needle", "link"],
+    ["grep", "-C3", "needle", "link"],
+    ["diff", "-C", "3", "Makefile", "link"],
+    ["git", "diff", "-C", "HEAD", "link"],
+    ["grep", `-qf${join(realOutsideDir, "secret.txt")}`, "Makefile"],
+    ["grep", "-qf/etc/passwd", "Makefile"],
+    ["grep", "-qflink", "Makefile"],
+    ["grep", "-qfbrokenlink", "Makefile"],
+    ["grep", "-qflink/secret.txt", "Makefile"],
+    ["grep", "-qf../outside", "Makefile"],
   ]) {
     writeFileSync(
       join(realRepoDir, ".dev-loop/bad-bare.json"),
@@ -1522,6 +1533,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "-C", "sub", "diff", "--", ":(top)link/secret.txt"],
     ["git", "-C", "sub", "diff", "--", ":/link/secret.txt"],
     ["git", "-C", "sub", "ls-files", "--", ":(attr:!top)sublink/secret.txt"],
+    ["grep", "-C", "3", "needle", "link"],
+    ["rg", "-C", "3", "needle", "link"],
+    ["git", "diff", "-C", "HEAD", "link"],
+    ["grep", "-qflink", "Makefile"],
+    ["grep", "-qflink/secret.txt", "Makefile"],
   ]) {
     assert.throws(
       () =>
@@ -1546,6 +1562,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   }
 
   writeFileSync(join(realRepoDir, "ExcludeRules.txt"), "ignore\n", "utf8");
+  writeFileSync(join(realRepoDir, "GrepRules.txt"), "check\n", "utf8");
+  writeFileSync(join(realRepoDir, "ClusterPat.txt"), "check\n", "utf8");
   writeFileSync(join(realRepoDir, "sub/AttrFile.txt"), "attr ok\n", "utf8");
   writeFileSync(
     join(realRepoDir, ".dev-loop/make-pack.json"),
@@ -1557,12 +1575,13 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         { id: "make-def", kind: "command", mode: "strict", argv: ["make", "-f", "Makefile", "-C", "sub", "check"] },
         { id: "make-att", kind: "command", mode: "strict", argv: ["make", "-fRules.mk", "check"] },
         { id: "diff-x-att", kind: "command", mode: "strict", argv: ["diff", "-XExcludeRules.txt", "Makefile", "Rules.mk"] },
+        { id: "grep-ctx", kind: "command", mode: "strict", argv: ["grep", "-C", "2", "check", "GrepRules.txt"] },
+        { id: "grep-qf-rel", kind: "command", mode: "strict", argv: ["grep", "-qfClusterPat.txt", "Makefile"] },
+        { id: "grep-qf-abs", kind: "command", mode: "strict", argv: ["grep", `-qf${join(realRepoDir, "ExcludeRules.txt")}`, "Makefile"] },
         { id: "make-dot", kind: "command", mode: "strict", argv: ["make", "-f", "./sub//DotRules.mk", "check"] },
         { id: "wt-def-hash", kind: "command", mode: "strict", argv: ["git", "--work-tree=wt", "hash-object", "wtfile.txt", "-C", "other"] },
         { id: "git-top-hash", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "diff", "--check", "--", ":(top)Makefile"] },
         { id: "git-attr-hash", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "ls-files", "--", ":(attr:!top)AttrFile.txt"] },
-        { id: "sh-noclobber", kind: "command", mode: "strict", argv: ["sh", "-C", "driver.sh"] },
-        { id: "bash-noclobber", kind: "command", mode: "strict", argv: ["bash", "-C", "driver.sh"] },
       ],
     }),
     "utf8",
@@ -1571,16 +1590,32 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/Makefile"), "deferred -C sub must hash sub/Makefile");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "Rules.mk"), "attached -fRules.mk must hash Rules.mk");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "ExcludeRules.txt"), "attached -XExcludeRules.txt must hash ExcludeRules.txt");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "GrepRules.txt"), "grep -C 2 must not chdir and must hash GrepRules.txt");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "ClusterPat.txt"), "clustered -qfClusterPat.txt must hash ClusterPat.txt");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/DotRules.mk"), "internal ./ and // must normalize and hash sub/DotRules.mk");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "other/wt/wtfile.txt"), "--work-tree=wt before -C other must hash other/wt/wtfile.txt");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "Makefile"), "-C sub with :(top)Makefile must hash root Makefile");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/AttrFile.txt"), "-C sub with :(attr:!top)AttrFile.txt must hash sub/AttrFile.txt");
-  assert.ok(Object.hasOwn(makeLocked.lock.files, "driver.sh"), "sh/bash -C driver.sh must load and hash driver.sh");
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@false\n", "utf8");
   assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@true\n", "utf8");
   writeFileSync(join(realRepoDir, "Rules.mk"), "check:\n\t@false\n", "utf8");
   assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/make-pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "sh-lock",
+      version: "1.0.0",
+      validators: [
+        { id: "sh-noclobber", kind: "command", mode: "strict", argv: ["sh", "-C", "driver.sh"] },
+        { id: "bash-noclobber", kind: "command", mode: "strict", argv: ["bash", "-C", "driver.sh"] },
+      ],
+    }),
+    "utf8",
+  );
+  const shLocked = writePackLock({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json" });
+  assert.ok(Object.hasOwn(shLocked.lock.files, "driver.sh"), "sh/bash -C driver.sh must load and hash driver.sh");
   rmSync(join(realRepoDir, ".dev-loop/make-pack.json"));
   rmSync(join(realRepoDir, ".dev-loop/pack.lock.json"));
 
