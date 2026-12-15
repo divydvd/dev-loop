@@ -864,6 +864,13 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
       "export const mlBlock = (100",
       "  / 2); /* multiline comment with #fedcba",
       "  and 30px inside block comment */",
+      "if (rawAfterRegex)",
+      "  /[/*]/.test(rawAfterRegex);",
+      "export const afterIfRegex = '#123456';",
+      "else /[/*]/.test(gapAfterRegex); export const afterElseRegex = '#654321';",
+      "export const fnDiv = Math.max(10, 4)",
+      "  / 2; // https://figma.com/file/902",
+      "export const waivedAfterFnDiv = '32px';",
       "",
     ].join("\n"),
     "utf8",
@@ -886,6 +893,7 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
   const f24 = findings.find((f) => f.literal === "24px");
   const f26 = findings.find((f) => f.literal === "26px");
   const f28 = findings.find((f) => f.literal === "28px");
+  const f32 = findings.find((f) => f.literal === "32px");
   assert.ok(fHex && fHex.severity === "blocking", "#abcdef after /[/*]/ regex literal must be caught as blocking");
   assert.ok(f16 && f16.severity === "blocking", "16px after /[/*]/ regex literal must be caught as blocking");
   assert.ok(f22 && f22.citedExternalRef === true && f22.severity === "advisory", "division followed by /* https://... */ comment still waives 22px");
@@ -893,6 +901,9 @@ test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named r
   assert.ok(f26 && f26.citedExternalRef === true && f26.severity === "advisory", "JSX </Box> followed by // https://... still waives 26px");
   assert.ok(f28 && f28.citedExternalRef === true && f28.severity === "advisory", "multiline 10 \\n / 2 followed by // https://... waives 28px");
   assert.equal(findings.find((f) => f.literal === "#fedcba" || f.literal === "30px"), undefined, "multiline (100 \\n / 2); /* ... */ keeps #fedcba and 30px inside block comment");
+  assert.ok(findings.find((f) => f.literal === "#123456" && f.severity === "blocking"), "#123456 after multiline if (...) \\n /[/*]/ must stay blocking");
+  assert.ok(findings.find((f) => f.literal === "#654321" && f.severity === "blocking"), "#654321 after else /[/*]/ must stay blocking");
+  assert.ok(f32 && f32.citedExternalRef === true && f32.severity === "advisory", "Math.max(10, 4) \\n / 2 followed by // https://... waives 32px");
 });
 
 
