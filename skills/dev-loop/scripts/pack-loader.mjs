@@ -94,10 +94,7 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile) {
     if (!entrySeen) {
       const isShell = /^(?:sh|bash|zsh|dash|ksh)(?:\.exe)?$/i.test(cmdBase), isPhp = /^php(?:\.exe)?$/i.test(cmdBase);
       if (isShell ? /^-[A-Za-z]*c|^--command(?:=|$)/.test(item) : isPhp ? /^-[A-Za-z]*r|^--run(?:=|$)/.test(item) : /^-[A-Za-z]*[epcmE]|^--(?:eval|print)(?:=|$)/.test(item)) throw packError(`Validator ${id}: inline eval flags are forbidden in argv[${i}].`);
-      if (/^(?:deno|bun)(?:\.exe)?$/i.test(cmdBase) && !subcmdSeen && !item.startsWith("-")) {
-        if (item === "run") { subcmdSeen = true; resolvedArgs.push(item); continue; }
-        if (/^deno/i.test(cmdBase) || /^(?:eval|exec|x)$/i.test(item)) throw packError(`Validator ${id}: forbidden ${cmdBase} subcommand '${item}'.`);
-      }
+      if (/^(?:deno|bun)(?:\.exe)?$/i.test(cmdBase) && !subcmdSeen && !item.startsWith("-")) { if (item === "run") { subcmdSeen = true; resolvedArgs.push(item); continue; } if (/^deno/i.test(cmdBase) || /^(?:eval|exec|x)$/i.test(item)) throw packError(`Validator ${id}: forbidden ${cmdBase} subcommand '${item}'.`); }
       if (item === "--") { resolvedArgs.push("--"); if (isInterp) { if (i + 1 >= argv.length) throw packError(`Validator ${id}: missing script after '--'.`); resolvedArgs.push(loadScript(String(argv[++i]), i)); entrySeen = true; } continue; }
       const preloadEq = item.match(/^(-r|--require|--import|--(?:experimental-)?loader|--env-file(?:-if-exists)?|--rcfile|--init-file|--import-map|--config)=(.+)$/);
       if (preloadEq) { const p = loadScript(preloadEq[2], i); resolvedArgs.push(`${preloadEq[1]}=${/^--(?:import|(?:experimental-)?loader)$/.test(preloadEq[1]) ? pathToFileURL(p).href : p}`); continue; }
@@ -161,21 +158,20 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
     }
   }
   const expectedLock = { schemaVersion: 1, packId: raw.packId, files: Object.fromEntries([...fileHashes.entries()].sort(([a], [b]) => cmpStr(a, b))) };
-  if (!skipLockVerify) {
-    if (requireLock && !lockEntry) throw packError(`Missing required pack lockfile: ${lockRel}`);
-    if (lockEntry) {
-      let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e.message}`); }
-      const expKeys = Object.keys(expectedLock.files), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort(cmpStr) : null;
-      if (!pl || pl.schemaVersion !== 1 || pl.packId !== expectedLock.packId || !actKeys || actKeys.length !== expKeys.length || actKeys.some((k, i) => k !== expKeys[i] || pl.files[k] !== expectedLock.files[k])) throw packError(`Pack lock digest mismatch in ${lockRel}: run "dev-loop pack lock" after reviewing changes.`);
-    }
+  if (!skipLockVerify && requireLock && !lockEntry) throw packError(`Missing required pack lockfile: ${lockRel}`);
+  if (!skipLockVerify && lockEntry) {
+    let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e.message}`); }
+    const expKeys = Object.keys(expectedLock.files), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort(cmpStr) : null;
+    if (!pl || pl.schemaVersion !== 1 || pl.packId !== expectedLock.packId || !actKeys || actKeys.length !== expKeys.length || actKeys.some((k, i) => k !== expKeys[i] || pl.files[k] !== expectedLock.files[k])) throw packError(`Pack lock digest mismatch in ${lockRel}: run "dev-loop pack lock" after reviewing changes.`);
   }
   const referencedFiles = [...new Set([...fileHashes.keys(), ...(lockEntry ? [lockRel] : []), ...resolvedRefs])].sort(cmpStr);
   return { schemaVersion: 1, packId: raw.packId, version: raw.version.trim(), description: raw.description ?? "", packRelPath: manifestRel, lockRelPath: lockRel, lockVerified: Boolean(lockEntry), expectedLock, referencedFiles, bindings, forgeProvider, resolvedForgeProvider, specialistRoles, validators };
 }
-export const loadProjectPack = ({ repoRoot, packPath, requireLock = false, readFileAtRev = null } = {}) => { if (!repoRoot) throw packError("Missing repoRoot."); const p = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, requireLock, readFileAtRev }); if (!p) return null; const { expectedLock: _u, ...pub } = p; return pub; };
-export const computePackLock = ({ repoRoot, packPath } = {}) => { if (!repoRoot) throw packError("Missing repoRoot."); const p = parseAndValidatePack({ realRepoRoot: realpathSync(resolve(repoRoot)), packPath, skipLockVerify: true }); if (!p) throw packError("Cannot lock pack: .dev-loop/pack.json was not found."); return p.expectedLock; };
+const mustRepo = (r) => { if (!r) throw packError("Missing repoRoot."); return realpathSync(resolve(r)); };
+export const loadProjectPack = ({ repoRoot, packPath, requireLock = false, readFileAtRev = null } = {}) => { const p = parseAndValidatePack({ realRepoRoot: mustRepo(repoRoot), packPath, requireLock, readFileAtRev }); if (!p) return null; const { expectedLock: _u, ...pub } = p; return pub; };
+export const computePackLock = ({ repoRoot, packPath } = {}) => { const p = parseAndValidatePack({ realRepoRoot: mustRepo(repoRoot), packPath, skipLockVerify: true }); if (!p) throw packError("Cannot lock pack: .dev-loop/pack.json was not found."); return p.expectedLock; };
 export const writePackLock = ({ repoRoot, packPath } = {}) => {
-  if (!repoRoot) throw packError("Missing repoRoot."); const realRepoRoot = realpathSync(resolve(repoRoot)), p = parseAndValidatePack({ realRepoRoot, packPath, skipLockVerify: true });
+  const realRepoRoot = mustRepo(repoRoot), p = parseAndValidatePack({ realRepoRoot, packPath, skipLockVerify: true });
   if (!p) throw packError("Cannot lock pack: .dev-loop/pack.json was not found."); ensureAncestorsContained(realRepoRoot, p.lockRelPath, "pack lockfile");
   const lockAbs = join(realRepoRoot, p.lockRelPath), st = lstatOrNull(lockAbs); if (st && (st.isSymbolicLink() || !st.isFile())) throw packError(`Refusing to write lockfile to non-regular path: ${p.lockRelPath}`);
   mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(p.expectedLock, null, 2)}\n`, "utf8"); return { lockPath: lockAbs, lock: p.expectedLock };
