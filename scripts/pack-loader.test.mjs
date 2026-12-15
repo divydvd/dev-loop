@@ -1436,11 +1436,16 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   mkdirSync(join(realRepoDir, "other/nested"), { recursive: true });
   mkdirSync(join(realRepoDir, "other/wt"), { recursive: true });
   mkdirSync(join(realRepoDir, "cache=dir"), { recursive: true });
+  mkdirSync(join(realRepoDir, "app/[id]"), { recursive: true });
   writeFileSync(join(realRepoDir, "other/wt/wtfile.txt"), "wt ok\n", "utf8");
   writeFileSync(join(realRepoDir, "cache=dir/eqfile.txt"), "eq ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "cache=dir/EqRules.mk"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "app/[id]/route.ts"), "export const ok = 1;\n", "utf8");
   writeFileSync(join(realRepoDir, "sub/DotRules.mk"), "check:\n\t@true\n", "utf8");
   symlinkSync(realOutsideDir, join(realRepoDir, "link"));
-  symlinkSync(realOutsideDir, join(realRepoDir, "cache=link"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "cache=onlylink"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "cache[1]"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "-dashlink"));
   symlinkSync(join(realRepoDir, "nonexistent-target"), join(realRepoDir, "brokenlink"));
   symlinkSync(realOutsideDir, join(realRepoDir, "sub/sublink"));
   symlinkSync(realOutsideDir, join(realRepoDir, "other/nested/sublink2"));
@@ -1511,8 +1516,13 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "--namespace", "ns", "-C", "link", "status"],
     ["git", "-C", "sub", "--namespace", "ns", "-C", "sublink", "status"],
     ["rg", "--regexp", `--output=${join(realOutsideDir, "review-log.txt")}`, "Makefile"],
-    ["git", "--git-dir=cache=link/repo.git", "status"],
-    ["cat", "cache=link/secret.txt"],
+    ["git", "--git-dir=cache=onlylink/repo.git", "status"],
+    ["cat", "cache=onlylink/secret.txt"],
+    ["make", "-fcache=onlylink/Makefile", "check"],
+    ["grep", "-qfcache=onlylink/secret.txt", "Makefile"],
+    ["cat", "cache[1]/secret.txt"],
+    ["cat", "cache[1]"],
+    ["cat", "--", "-dashlink"],
   ]) {
     writeFileSync(
       join(realRepoDir, ".dev-loop/bad-bare.json"),
@@ -1532,7 +1542,9 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   }
 
   rmSync(join(realRepoDir, "link"));
-  rmSync(join(realRepoDir, "cache=link"));
+  rmSync(join(realRepoDir, "cache=onlylink"));
+  rmSync(join(realRepoDir, "cache[1]"));
+  rmSync(join(realRepoDir, "-dashlink"));
   rmSync(join(realRepoDir, "brokenlink"));
   rmSync(join(realRepoDir, "sub/sublink"));
   rmSync(join(realRepoDir, "other/nested/sublink2"));
@@ -1552,8 +1564,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "diff", "-C", "HEAD", "link"],
     ["grep", "-qflink", "Makefile"],
     ["grep", "-qflink/secret.txt", "Makefile"],
-    ["git", "--git-dir=cache=link/repo.git", "status"],
-    ["cat", "cache=link/secret.txt"],
+    ["git", "--git-dir=cache=onlylink/repo.git", "status"],
+    ["cat", "cache=onlylink/secret.txt"],
+    ["make", "-fcache=onlylink/Makefile", "check"],
+    ["cat", "cache[1]/secret.txt"],
+    ["cat", "cache[1]"],
   ]) {
     assert.throws(
       () =>
@@ -1568,7 +1583,15 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
                 validators: [{ id: "wt-link", kind: "command", mode: "strict", argv: revArgv }],
               });
             }
-            if (rel.startsWith("link/") || rel === "link" || rel.startsWith("cache=link/") || rel === "cache=link" || rel.startsWith("sub/sublink")) {
+            if (
+              rel.startsWith("link/") ||
+              rel === "link" ||
+              rel.startsWith("cache=onlylink/") ||
+              rel === "cache=onlylink" ||
+              rel.startsWith("cache[1]/") ||
+              rel === "cache[1]" ||
+              rel.startsWith("sub/sublink")
+            ) {
               throw new Error(`Symlinked config escapes --repo-root: ${rel}`);
             }
             return null;
@@ -1629,6 +1652,10 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         { id: "sh-noclobber", kind: "command", mode: "strict", argv: ["sh", "-C", "driver.sh"] },
         { id: "bash-noclobber", kind: "command", mode: "strict", argv: ["bash", "-C", "driver.sh"] },
         { id: "eq-operand-hash", kind: "command", mode: "strict", argv: ["cat", "cache=dir/eqfile.txt"] },
+        { id: "eq-short-hash", kind: "command", mode: "strict", argv: ["make", "-fcache=dir/EqRules.mk", "check"] },
+        { id: "bracket-hash", kind: "command", mode: "strict", argv: ["cat", "app/[id]/route.ts"] },
+        { id: "nested-qf-hash", kind: "command", mode: "strict", argv: ["grep", "-qfsub/AttrFile.txt", "Makefile"] },
+        { id: "nested-diffx-hash", kind: "command", mode: "strict", argv: ["diff", "-Xsub/DotRules.mk", "Makefile", "Rules.mk"] },
         { id: "git-diff-copy", kind: "command", mode: "strict", argv: ["git", "diff", "-C", "--name-only", "HEAD"] },
         { id: "git-pretty-bare", kind: "command", mode: "strict", argv: ["git", "log", "--pretty", "-n", "1", "--", "Makefile"] },
       ],
@@ -1638,6 +1665,10 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   const shLocked = writePackLock({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json" });
   assert.ok(Object.hasOwn(shLocked.lock.files, "driver.sh"), "sh/bash -C driver.sh must load and hash driver.sh");
   assert.ok(Object.hasOwn(shLocked.lock.files, "cache=dir/eqfile.txt"), "operand containing '=' must hash cache=dir/eqfile.txt");
+  assert.ok(Object.hasOwn(shLocked.lock.files, "cache=dir/EqRules.mk"), "attached -fcache=dir/EqRules.mk must hash cache=dir/EqRules.mk");
+  assert.ok(Object.hasOwn(shLocked.lock.files, "app/[id]/route.ts"), "literal bracket path app/[id]/route.ts must hash into lock");
+  assert.ok(Object.hasOwn(shLocked.lock.files, "sub/AttrFile.txt"), "nested attached -qfsub/AttrFile.txt must pass and hash sub/AttrFile.txt");
+  assert.ok(Object.hasOwn(shLocked.lock.files, "sub/DotRules.mk"), "nested attached -Xsub/DotRules.mk must pass and hash sub/DotRules.mk");
   rmSync(join(realRepoDir, ".dev-loop/make-pack.json"));
   rmSync(join(realRepoDir, ".dev-loop/pack.lock.json"));
 
