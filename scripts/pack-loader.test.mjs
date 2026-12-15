@@ -1429,6 +1429,9 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   writeFileSync(join(realRepoDir, "src/index.ts"), "export const ok = 1;\n", "utf8");
   writeFileSync(join(realRepoDir, "driver.mjs"), "process.exit(0);\n", "utf8");
   writeFileSync(join(realRepoDir, "preload.mjs"), "export const p = 1;\n", "utf8");
+  writeFileSync(join(realRepoDir, "Makefile"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "Rules.mk"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@true\n", "utf8");
   symlinkSync(realOutsideDir, join(realRepoDir, "link"));
   symlinkSync(realOutsideDir, join(realRepoDir, "sub/sublink"));
 
@@ -1444,10 +1447,14 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "-Clink/repo.git", "status"],
     ["git", "-C", "sub", "diff", "sublink/secret.txt"],
     ["git", "-Csub", "diff", "sublink/secret.txt"],
+    ["git", "--work-tree=sub", "hash-object", "link/secret.txt"],
+    ["git", "--work-tree=sub", "diff", "sublink/secret.txt"],
     ["git", "--git-dir=sublink/repo.git", "-C", "sub", "diff", "--check"],
     ["git", "--git-dir=~/outside/repo.git", "status"],
     ["git", "--git-dir=\\\\evil.host\\share\\repo.git", "status"],
     ["deno", "run", `--allow-read=src,${realOutsideDir}`, "src/index.ts"],
+    ["git", "grep", "--regexp=/api/", "--", join(realOutsideDir, "secret.txt")],
+    ["git", "grep", "--regexp=/api/", "link/secret.txt"],
     ["git", "-C../outside", "status"],
     ["git", "../outside"],
     ["git", "--git-dir=../outside", "status"],
@@ -1483,6 +1490,50 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   rmSync(join(realRepoDir, "sub/sublink"));
   rmSync(join(realRepoDir, ".dev-loop/bad-bare.json"));
 
+  assert.throws(
+    () =>
+      loadProjectPack({
+        repoRoot: realRepoDir,
+        readFileAtRev: (rel) => {
+          if (rel === ".dev-loop/pack.json") {
+            return JSON.stringify({
+              schemaVersion: 1,
+              packId: "rev-wt-escape",
+              version: "1.0.0",
+              validators: [{ id: "wt-link", kind: "command", mode: "strict", argv: ["git", "--work-tree=sub", "hash-object", "link/secret.txt"] }],
+            });
+          }
+          if (rel.startsWith("link/") || rel === "link") throw new Error("Symlinked config escapes --repo-root: link");
+          return null;
+        },
+      }),
+    (err) => err?.exitCode === 2 && /escapes --repo-root/i.test(err.message),
+  );
+
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/make-pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "make-lock",
+      version: "1.0.0",
+      validators: [
+        { id: "make-def", kind: "command", mode: "strict", argv: ["make", "-f", "Makefile", "-C", "sub", "check"] },
+        { id: "make-att", kind: "command", mode: "strict", argv: ["make", "-fRules.mk", "check"] },
+      ],
+    }),
+    "utf8",
+  );
+  const makeLocked = writePackLock({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json" });
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/Makefile"), "deferred -C sub must hash sub/Makefile");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "Rules.mk"), "attached -fRules.mk must hash Rules.mk");
+  writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@false\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
+  writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "Rules.mk"), "check:\n\t@false\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
+  rmSync(join(realRepoDir, ".dev-loop/make-pack.json"));
+  rmSync(join(realRepoDir, ".dev-loop/pack.lock.json"));
+
   writeFileSync(
     join(realRepoDir, ".dev-loop/pack.json"),
     JSON.stringify(
@@ -1491,12 +1542,15 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         packId: "bare-ok",
         version: "1.0.0",
         validators: [
-          { id: "git-check", kind: "command", mode: "strict", argv: ["git", "diff", "--check"] },
           { id: "git-subdir", kind: "command", mode: "strict", argv: ["git", "-C", "sub", "diff", "--check", `${baseSha}..HEAD`] },
           { id: "git-attached-sub", kind: "command", mode: "strict", argv: ["git", "--git-dir=.git", "--work-tree=sub", "diff", "--check", "--", "attached-only.txt"] },
           { id: "git-file-arg", kind: "command", mode: "strict", argv: ["git", "diff", "--check", "--", "sub/sample.txt"] },
           { id: "git-glob-arg", kind: "command", mode: "strict", argv: ["git", "ls-files", "--", "src/**/*.ts"] },
           { id: "git-short-r", kind: "command", mode: "strict", argv: ["git", "ls-tree", "-r", "HEAD"] },
+          { id: "git-regexp-eq", kind: "command", mode: "strict", argv: ["grep", "-E", "--regexp=/export/|export", "src/index.ts"] },
+          { id: "git-regexp-sep", kind: "command", mode: "strict", argv: ["grep", "-E", "--regexp", "/export/|export", "src/index.ts"] },
+          { id: "git-word-regex", kind: "command", mode: "strict", argv: ["git", "diff", "--word-diff-regex=/[a-z]+", `${baseSha}..HEAD`] },
+          { id: "git-regexp-dots", kind: "command", mode: "strict", argv: ["git", "log", "--grep=export/../ok|commit", "-n", "1"] },
           { id: "node-preload", kind: "command", mode: "strict", argv: [process.execPath, "--import=./preload.mjs", "--inspect-port", "0", "driver.mjs"] },
         ],
       },
