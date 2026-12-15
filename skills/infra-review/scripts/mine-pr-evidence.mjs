@@ -286,8 +286,10 @@ function matchRebuttalRuleIds(activeRules, filePath, text) {
   if (!activeRules || activeRules.length === 0) return [];
   const probe = String(text || "");
   const activeIds = new Set(activeRules.map((r) => r.id));
-  const rawExplicit = [...new Set(probe.match(/\bR-\d+\b/g) || [])];
-  if (rawExplicit.length > 0) return rawExplicit.filter((id) => activeIds.has(id));
+  const rawExplicit = [...new Set(probe.match(/\b(?:R|C)-\d+\b/g) || [])];
+  if (rawExplicit.length > 0 || /\.dev-loop\/checklists\//.test(probe)) {
+    return rawExplicit.filter((id) => activeIds.has(id));
+  }
   if (!filePath) return [];
   const matched = [];
   for (const rule of activeRules) {
@@ -307,40 +309,48 @@ function matchRebuttalRuleIds(activeRules, filePath, text) {
   return matched;
 }
 
-function isTechnicalRebuttalText(sanitized) {
-  return (
-    sanitized.length >= MIN_REBUTTAL_CHARS &&
-    !DEFERRED_REBUTTAL_RE.test(sanitized) &&
-    !NEGATED_FIX_REPLY_RE.test(sanitized) &&
-    !UNRESOLVED_REPLY_RE.test(sanitized) &&
-    TECHNICAL_REBUTTAL_RE.test(sanitized)
-  );
+const isTechnicalRebuttalText = (s) =>
+  s.length >= MIN_REBUTTAL_CHARS && !DEFERRED_REBUTTAL_RE.test(s) && !NEGATED_FIX_REPLY_RE.test(s) && !UNRESOLVED_REPLY_RE.test(s) && TECHNICAL_REBUTTAL_RE.test(s);
+const extractPrFileSet = (pr) => new Set(
+  (Array.isArray(pr?.files) ? pr.files : []).map((f) => (typeof f === "string" ? f : f?.path || f?.filename || "").replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean),
+);
+const indentWidth = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "  ").length;
+const isAtxHeading = (line) => /^\s*#{1,6}(?:\s|$)/.test(line);
+
+function precleanPrBody(rawText) {
+  let cleaned = String(rawText || "").replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ""), prev;
+  do {
+    prev = cleaned;
+    cleaned = cleaned.replace(/^[ \t]*<!--[\s\S]*?-->[ \t]*\n?/gm, "").replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "").replace(DIRECTIVE_TAG_RE, "");
+  } while (cleaned !== prev);
+  return cleaned;
 }
 
-const indentWidth = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "  ").length;
-
 function stripPrBodyMetaBlocks(rawText) {
-  const lines = String(rawText || "").replace(/\r\n?/g, "\n").split("\n"), kept = [];
+  const lines = precleanPrBody(rawText).split("\n"), kept = [];
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(/^([ \t]*)[-*]\s*(?:Regression selection|Fixed findings|Findings that are not fixed)\s*:/i);
     if (!m) { kept.push(lines[i]); continue; }
     const baseIndent = indentWidth(m[1]);
-    while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*#/.test(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) i += 1;
+    while (i + 1 < lines.length && lines[i + 1].trim() && !isAtxHeading(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) i += 1;
   }
   return kept.join("\n").replace(PR_TEMPLATE_META_LINE_RE, "");
 }
 
 function extractPrBodyRebuttals(pr, activeRules) {
-  const rebuttals = [], deferredPaths = [];
+  const rebuttals = [], deferredPaths = [], prFilesSet = extractPrFileSet(pr);
   let deferredCount = 0;
-  const lines = String(pr.body || "").replace(/\r\n?/g, "\n").split("\n");
+  const stripRange = (s) => s.replace(/(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)$/i, "").replace(/^\.\//, "").trim();
+  const isLikelyRepoPath = (p) =>
+    p.includes("/") && !/\s/.test(p) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p) && (prFilesSet.has(p) || /\.[a-z0-9]{1,10}$/i.test(p));
+  const lines = precleanPrBody(pr.body || "").split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(/^([ \t]*)[-*]\s*Findings that are not fixed\s*:\s*(.*)$/i);
     if (!m) continue;
     const baseIndent = indentWidth(m[1]), items = [];
     if (m[2].trim()) items.push(m[2].trim());
-    while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*#/.test(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) {
-      const next = lines[++i], sub = next.match(/^[ \t]+[-*]\s+(.*)$/);
+    while (i + 1 < lines.length && lines[i + 1].trim() && !isAtxHeading(lines[i + 1]) && indentWidth(lines[i + 1]) > baseIndent) {
+      const next = lines[++i], sub = next.match(/^[ \t]+(?:[-*+]|\d+[.)])\s+(.*)$/);
       if (sub) items.push(sub[1].trim());
       else if (items.length > 0) items[items.length - 1] = `${items[items.length - 1]} ${next.trim()}`;
       else items.push(next.trim());
@@ -350,9 +360,9 @@ function extractPrBodyRebuttals(pr, activeRules) {
       if (!sanitized || /^(?:none\.?|n\/a|<each\b.*>|-)$/i.test(sanitized)) continue;
       const candidates = [
         ...[...sanitized.matchAll(/`([^`\n]+)`/g)].map((x) => x[1]),
-        ...[...sanitized.matchAll(/\b([\w./-]+\.[a-z0-9]{1,6})(?::\d+)?\b/gi)].map((x) => x[1]),
-      ].map((p) => p.replace(/:\d+(?::\d+)?$/, "").trim());
-      const detectedPath = candidates.find((p) => p.includes("/") && isProductionPath(p)) || null;
+        ...[...sanitized.matchAll(/\b([\w./-]+\.[a-z0-9]{1,10})(?:(?::\d+(?:-\d+)?(?::\d+)?)|#L\d+(?:-L?\d+)?)?/gi)].map((x) => x[1]),
+      ].map(stripRange);
+      const detectedPath = candidates.find((p) => isLikelyRepoPath(p) && isProductionPath(p)) || null;
       if (!isTechnicalRebuttalText(sanitized)) { deferredCount += 1; deferredPaths.push(detectedPath); continue; }
       rebuttals.push({
         untrusted: true, prNumber: pr.number, source: "pr_body", commentId: null, path: detectedPath,
@@ -371,8 +381,8 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
   for (const pr of prsInWindow) {
     const prComments = commentsMap[String(pr.number)] || commentsMap[pr.number] || [];
     const mergedMs = Date.parse(pr.mergedAt || "");
-    const prInlineRebuttals = [], prInlineDeferredPaths = new Set();
-    let prInlineDeferredCount = 0;
+    const prInlineRebuttals = [], prInlineDeferredByPath = new Map();
+    let remainingInlineDeferrals = 0;
     if (Array.isArray(prComments) && prComments.length > 0) {
       const repliesByRoot = new Map(), roots = [];
       for (const c of prComments) {
@@ -429,8 +439,8 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
           prInlineRebuttals.push(entry);
           allRebuttedThreads.push(entry);
         } else {
-          prInlineDeferredCount += 1;
-          prInlineDeferredPaths.add(root.path);
+          remainingInlineDeferrals += 1;
+          if (root.path) prInlineDeferredByPath.set(root.path, (prInlineDeferredByPath.get(root.path) || 0) + 1);
           deferredThreadCount += 1;
         }
       }
@@ -449,7 +459,15 @@ function extractThreadOutcomes({ prsInWindow, commentsMap, checkoutDir, activeRu
       }
     }
     for (const p of bodyOutcomes.deferredPaths) {
-      if ((p && prInlineDeferredPaths.has(p)) || (!p && prInlineDeferredCount > 0)) continue;
+      if (p && (prInlineDeferredByPath.get(p) || 0) > 0) {
+        prInlineDeferredByPath.set(p, prInlineDeferredByPath.get(p) - 1);
+        remainingInlineDeferrals = Math.max(0, remainingInlineDeferrals - 1);
+        continue;
+      }
+      if (!p && remainingInlineDeferrals > 0) {
+        remainingInlineDeferrals -= 1;
+        continue;
+      }
       deferredThreadCount += 1;
     }
   }
@@ -564,12 +582,16 @@ function groundFixupSignal({ targetPrNumbers, prodFiles, allPrsByNum, checkoutDi
     if (!gitCommitExists(checkoutDir, candidateHead, execGit) || !gitCommitExists(checkoutDir, targetMergeSha, execGit)) continue;
     try { execGit(checkoutDir, ["merge-base", "--is-ancestor", candidateHead, targetMergeSha]); }
     catch { continue; }
+    const targetFiles = extractPrFileSet(targetPr);
     let headFiles, postReviewFiles;
     try {
       headFiles = new Set(splitGitPaths(execGit(checkoutDir, ["ls-tree", "-r", "-z", "--name-only", candidateHead, "--", ...prodFiles])));
-      postReviewFiles = new Set(splitGitPaths(execGit(checkoutDir, ["diff", "-z", "--name-only", candidateHead, targetMergeSha, "--", ...prodFiles])));
+      if (gitCommitExists(checkoutDir, `${targetMergeSha}^1`, execGit)) {
+        for (const p of splitGitPaths(execGit(checkoutDir, ["ls-tree", "-r", "-z", "--name-only", `${targetMergeSha}^1`, "--", ...prodFiles]))) headFiles.add(p);
+      }
+      postReviewFiles = new Set(splitGitPaths(execGit(checkoutDir, ["diff", "--no-renames", "-z", "--name-only", candidateHead, targetMergeSha, "--", ...prodFiles])));
     } catch { continue; }
-    const hasEscape = prodFiles.some((f) => headFiles.has(f) && !postReviewFiles.has(f));
+    const hasEscape = prodFiles.some((f) => (headFiles.has(f) || targetFiles.has(f)) && !postReviewFiles.has(f));
     const hasPostReviewEdit = prodFiles.some((f) => postReviewFiles.has(f));
     if (!hasEscape && !hasPostReviewEdit) continue;
     const conf = hasEscape ? "HIGH" : "LOW";
