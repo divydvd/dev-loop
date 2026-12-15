@@ -1575,27 +1575,40 @@ test("M1-T2b: non-shallow blobless partial clone marks diff/rename/blame failure
     assert.equal(fullDeletedSurvival.survivingLines, 0);
     assert.equal(fullDeletedSurvival.rate, 0);
 
-    // Non-shallow blobless clone: pre-populate shaDel2:src/live.js so numstat succeeds while shaDel3 blob stays missing, then delete origin!
+    // Non-shallow blobless clone: add a pure-addition commit shaAddOnly so its --numstat diff succeeds with only shaAddOnly:src/extra.js fetched,
+    // while targetRef shaDel3 blobs stay missing so downstream rename/blame guards are directly exercised!
+    writeFileSync(join(delOrigin, "src/extra.js"), "export const extra = 1;\nexport const extra2 = 2;\n");
+    git(delOrigin, ["add", "src/extra.js"]);
+    git(delOrigin, ["commit", "-m", "feat: add extra (#14)"]);
+    const shaAddOnly = git(delOrigin, ["rev-parse", "HEAD"]);
+    writeFileSync(join(delOrigin, "src/extra.js"), "export const extra = 10;\nexport const extra2 = 2;\n");
+    git(delOrigin, ["add", "src/extra.js"]);
+    git(delOrigin, ["commit", "-m", "fix: patch extra (#15)"]);
+    const shaTarget = git(delOrigin, ["rev-parse", "HEAD"]);
+
     git(delOrigin, ["config", "uploadpack.allowFilter", "true"]);
     execFileSync("git", ["clone", "--no-checkout", "--filter=blob:none", `file://${delOrigin}`, bloblessDir], { env: cleanChildEnv(), stdio: "ignore" });
-    git(bloblessDir, ["cat-file", "-p", `${shaDel2}:src/live.js`]);
+    git(bloblessDir, ["cat-file", "-p", `${shaAddOnly}:src/extra.js`]);
     rmSync(delOrigin, { recursive: true, force: true });
     assert.equal(isShallowCheckout(bloblessDir), false);
+    // Confirm --numstat diff on shaAddOnly^1..shaAddOnly succeeds in bloblessDir so downstream rename/blame guards are reached:
+    const numstatCheck = git(bloblessDir, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", `${shaAddOnly}^1`, shaAddOnly]);
+    assert.match(numstatCheck, /2\t0\tsrc\/extra\.js/);
 
-    // 1) Blame/rename fails at targetRef shaDel3 because shaDel3:src/live.js blob is missing -> must NOT report complete 0% survival!
+    // 1) Downstream rename/blame fails at targetRef shaTarget because shaTarget:src/extra.js blob is missing -> must NOT report complete 0% survival!
     const bloblessBlameSurvival = computeCodeSurvival(
-      [{ number: 11, mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaDel2, mergeCommit: { oid: shaDel2 }, files: [{ path: "src/live.js", additions: 2, deletions: 0 }] }],
-      { checkoutDir: bloblessDir, targetRef: shaDel3 },
+      [{ number: 14, mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaAddOnly, mergeCommit: { oid: shaAddOnly }, files: [{ path: "src/extra.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: bloblessDir, targetRef: shaTarget },
     );
     assert.equal(bloblessBlameSurvival.status, "commit_missing");
     assert.equal(bloblessBlameSurvival.coverage, "unavailable");
     assert.deepEqual(bloblessBlameSurvival.unknownBecause, ["commits_missing"]);
     assert.equal(bloblessBlameSurvival.rate, null);
 
-    // 2) Diff fails when mergeSha blobs (shaDel1) were never fetched -> also commit_missing
+    // 2) Initial --numstat diff fails when mergeSha blobs (shaDel1) were never fetched -> also commit_missing
     const bloblessDiffSurvival = computeCodeSurvival(
       [{ number: 10, mergedAt: "2026-10-20T10:00:00Z", headRefOid: shaDel1, mergeCommit: { oid: shaDel1 }, files: [{ path: "src/gone.js", additions: 2, deletions: 0 }] }],
-      { checkoutDir: bloblessDir, targetRef: shaDel3 },
+      { checkoutDir: bloblessDir, targetRef: shaTarget },
     );
     assert.equal(bloblessDiffSurvival.status, "commit_missing");
     assert.deepEqual(bloblessDiffSurvival.unknownBecause, ["commits_missing"]);

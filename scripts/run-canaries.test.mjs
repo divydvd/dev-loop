@@ -38,6 +38,7 @@ test("M1-T5: runCanaries passes all 4 planted-fault safety canaries in <3s, clea
     );
     for (const canary of result.canaries) {
       assert.equal(canary.ok, true, `canary ${canary.id} failed: ${canary.detail}`);
+      assert.ok(canary.durationMs >= 1, `expected canary ${canary.id} durationMs >= 1ms to include execution time, got ${canary.durationMs}`);
     }
 
     // CLI --json returns 0 and valid JSON
