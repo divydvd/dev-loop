@@ -1198,6 +1198,21 @@ test("M3-MERGE-R1: writePackLock replaces pack.lock.json atomically and sanitize
   assert.ok(!sanitizedUrl.includes("Bounda"), `leaked boundary URL password: ${sanitizedUrl}`);
   const hugeUrl = `${"x".repeat(366)} https://svc:${"BoundaryLeakSecret99".repeat(300)}@gitlab.corp.internal/api`;
   assert.ok(!sanitizeSecretText(hugeUrl, 400).includes("Bounda"), "must redact >4KB URL password before input slice");
+  const jsonPrefix = '{"conn":"https://svc:';
+  const padTo262143 = `${"BoundaryLeakSecret99".repeat(13106)}${"a".repeat(262_143 - jsonPrefix.length - 20 * 13106)}`;
+  const splitEscJson = `${jsonPrefix}${padTo262143}\\u0027@gitlab.corp.internal/api"}`;
+  assert.equal(splitEscJson[262_143], "\\");
+  assert.doesNotThrow(() => JSON.parse(splitEscJson));
+  assert.ok(!sanitizeSecretText(splitEscJson, 400).includes("Bounda"), "must redact URL password when 256KB cap splits JSON escape");
+  const unicodeSchemePrefix = '{"conn":"https:\\u002f\\u002fsvc:';
+  const padUnicode = `${"BoundaryLeakSecret99".repeat(13105)}${"a".repeat(262_141 - unicodeSchemePrefix.length - 20 * 13105)}`;
+  const splitUnicodeJson = `${unicodeSchemePrefix}${padUnicode}\\u0027@gitlab.corp.internal/api"}`;
+  assert.equal(splitUnicodeJson.slice(262_141, 262_144), "\\u0");
+  assert.doesNotThrow(() => JSON.parse(splitUnicodeJson));
+  assert.ok(!sanitizeSecretText(splitUnicodeJson, 400).includes("Bounda"), "must redact unicode-escaped JSON URL split mid-escape at 256KB cap");
+  const splitUserUrl = `https://${"BoundaryLeakSecret99".repeat(13106)}${"a".repeat(15)}\\x:pass@gitlab.corp.internal/api`;
+  assert.equal(splitUserUrl[262_143], "\\");
+  assert.ok(!sanitizeSecretText(splitUserUrl, 400).includes("Bounda"), "must redact >256KB URL username split at escape");
   assert.equal(
     sanitizeSecretText("https://svc:p'assSecret99@gitlab.corp.internal/api"),
     "https://[REDACTED]@gitlab.corp.internal/api",
