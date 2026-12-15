@@ -2485,3 +2485,85 @@ test("35. M3-T6: .dev-loop/** edits are never exempt and commit --head loads pac
   assert.notEqual(wtMode.status, 0);
 });
 
+test("36. M3-SJ: committed raw-byte pack lock check, ? pack glob matching, and total 2-specialist Budget panel cap with domain folding", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir, outRoot } = makeFixtureRepo(t, {
+    "AGENTS.md": "# Project\n\n### Risky areas\n- `src/billing/**`: billing.\n\n### Review checklist\n- **Checklist path:** `docs/testing/review-checklist.md`\n",
+    "docs/testing/review-checklist.md": [
+      "# Project review checklist",
+      "",
+      "| Rule ID | Domain | Trigger paths or tokens | Check (observable defect to verify) | Source PRs |",
+      "| --- | --- | --- | --- | --- |",
+      "| R-CONC | concurrency-state | `Mutex` | Verify lock release on error. | #10 |",
+      "| R-SEC | security-privacy | `authToken` | Verify token redaction. | #11 |",
+      "| R-UI | ui-a11y | `src/ui/**` | Verify accessible label. | #12 |",
+      "",
+    ].join("\n"),
+  });
+
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+  const binRel = "scripts/bin-validator.sh";
+  writeFileSync(join(repoDir, binRel), Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x80, 0x0a]), { mode: 0o755 });
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "sj-router-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "qmark-role",
+            focus: "Check single-character wildcard route.",
+            triggerPaths: ["src/file?.ts"],
+          },
+        ],
+        validators: [{ id: "bin-val", kind: "command", argv: [binRel] }],
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add locked pack with binary script and ? glob"]);
+  const baseWithPack = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // SJ-04: ? wildcard in specialistRoles[].triggerPaths matches src/file1.ts in prepare-review-panel.mjs
+  const qmarkSha = writeAndCommit(repoDir, { "src/file1.ts": "export const x = 1;\n" });
+  const qmarkRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", qmarkSha, "--json"]).stdout);
+  assert.deepEqual(qmarkRes.matchedPackRoles, ["qmark-role"]);
+  assert.equal(qmarkRes.mode, "panel");
+  assert.ok(qmarkRes.roles.includes("qmark-role"));
+
+  // SJ-03: Budget risky panel and >120-line Budget follow-up panel triggering all 3 built-in domains + custom role cap total roles at <= 2 and fold omitted domains into arch-correctness-packet.md
+  const allDomainsSha = writeAndCommit(repoDir, {
+    "src/billing/charge.ts": "export const run = (authToken: string) => { const m = 'Mutex'; return m + authToken; };\n",
+    "src/ui/PayButton.tsx": `${Array.from({ length: 130 }, (_, i) => `export const line${i} = ${i};`).join("\n")}\n`,
+    "src/file2.ts": "export const y = 2;\n",
+  });
+  for (const extraFlags of [[], ["--follow-up"]]) {
+    const subOut = join(outRoot, extraFlags.length ? "sj-budget-fu" : "sj-budget-risky");
+    const res = JSON.parse(
+      runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", allDomainsSha, "--budget-mode", "on", ...extraFlags, "--out-dir", subOut, "--json"]).stdout
+    );
+    assert.equal(res.mode, "panel");
+    assert.equal(res.roles.length, 2, `Budget panel must run at most 2 specialists, got ${JSON.stringify(res.roles)}`);
+    const archPacket = readFileSync(join(subOut, "arch-correctness-packet.md"), "utf8");
+    assert.match(archPacket, /R-SEC/, "omitted security-privacy rule must fold into arch-correctness-packet.md");
+    assert.match(archPacket, /R-UI/, "omitted ui-a11y rule must fold into arch-correctness-packet.md");
+    assert.match(archPacket, /qmark-role/, "custom pack role must fold into arch-correctness-packet.md");
+  }
+
+  // SJ-02: committed 0x80 -> 0x81 byte mutation without relocking fails committed --head <sha> review
+  writeFileSync(join(repoDir, binRel), Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x81, 0x0a]), { mode: 0o755 });
+  git(repoDir, ["add", binRel]);
+  git(repoDir, ["commit", "-m", "tamper binary byte 0x80 -> 0x81"]);
+  const tamperedSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const tamperedRes = runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", tamperedSha, "--json"]);
+  assert.notEqual(tamperedRes.status, 0, "committed binary byte mutation must fail pack lock check");
+  assert.match(tamperedRes.stderr, /digest|lock/i);
+});
+

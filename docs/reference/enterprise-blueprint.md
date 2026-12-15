@@ -98,35 +98,58 @@ import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 
 const { values } = parseArgs({
-  options: { op: { type: "string" }, repo: { type: "string" }, pr: { type: "string" }, limit: { type: "string" } },
+  options: {
+    op: { type: "string" },
+    repo: { type: "string" },
+    pr: { type: "string" },
+    limit: { type: "string" },
+    from: { type: "string" },
+    to: { type: "string" },
+    cutoff: { type: "string" },
+  },
+  strict: false,
 });
 const run = (bin, args, env = process.env) =>
-  JSON.parse(execFileSync(bin, args, { env, shell: false, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
+  JSON.parse(execFileSync(bin, args, { env, shell: false, timeout: 30_000, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
 
 if (values.op === "merged-prs") {
-  // Option A — GitLab CLI (`glab`):
-  const mrs = run("glab", ["api", `projects/${encodeURIComponent(values.repo)}/merge_requests?state=merged&per_page=${values.limit ?? "100"}`]);
-  const prs = mrs.map((mr) => ({
-    number: mr.iid,
-    title: mr.title,
-    url: mr.web_url,
-    createdAt: mr.created_at,
-    mergedAt: mr.merged_at,
-    mergeCommit: { oid: mr.merge_commit_sha },
-    headRefOid: mr.sha,
-    body: mr.description ?? "", // Include Jira keys (e.g. ACME-142) if needed downstream.
-    additions: 0,
-    deletions: 0,
-    changedFiles: Number(mr.changes_count) || 0,
-    commits: { totalCount: 1 },
-    reviews: [],
-  }));
+  // Option A — GitLab CLI (`glab`) with multi-page lookback and explicit truncation flag:
+  const maxPages = Math.max(1, Number(values.limit ?? "5") || 5);
+  const perPage = 100;
+  const cutoffMs = Date.parse(values.cutoff || values.from || "");
+  const prs = [];
+  let truncated = false;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const mrs = run("glab", [
+      "api",
+      `projects/${encodeURIComponent(values.repo)}/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=${perPage}&page=${page}`,
+    ]);
+    for (const mr of mrs) {
+      prs.push({
+        number: mr.iid,
+        title: mr.title,
+        url: mr.web_url,
+        createdAt: mr.created_at,
+        mergedAt: mr.merged_at,
+        updatedAt: mr.updated_at ?? mr.merged_at,
+        mergeCommit: { oid: mr.merge_commit_sha },
+        headRefOid: mr.sha,
+        body: mr.description ?? "", // Include Jira keys (e.g. ACME-142) if needed downstream.
+        filesTruncated: false,
+        files: [],
+        commits: [],
+      });
+    }
+    const oldestMs = mrs.length ? Date.parse(mrs.at(-1).updated_at || mrs.at(-1).merged_at || "") : NaN;
+    if (mrs.length < perPage || (Number.isFinite(cutoffMs) && Number.isFinite(oldestMs) && oldestMs < cutoffMs)) break;
+    if (page === maxPages) truncated = true;
+  }
   // Option B — Azure DevOps (`az repos pr list --status completed --output json`)
   // Option C — GitHub Enterprise (`run("gh", [...], { ...process.env, GH_HOST: "ghe.corp.example" })`)
-  process.stdout.write(`${JSON.stringify({ prs })}\n`);
+  process.stdout.write(`${JSON.stringify({ prs, truncated })}\n`);
 } else if (values.op === "pr-evidence") {
-  // Return commit parents and normalized check-runs for PR `values.pr`.
-  process.stdout.write(`${JSON.stringify({ commits: [], checkRuns: [] })}\n`);
+  // Return normalized PRs and inline review comments for `mine-pr-evidence.mjs --forge-provider`.
+  process.stdout.write(`${JSON.stringify({ prs: [], prsTruncated: false, commentsByPr: {} })}\n`);
 } else {
   process.stderr.write(`Unsupported --op: ${values.op}\n`);
   process.exit(2);
@@ -139,7 +162,7 @@ When `.dev-loop/pack.json` sets `"forgeProvider": ".dev-loop/forge.mjs"`, `dev-l
 
 ## 3. Static HTML executive dashboard consumer
 
-Generate a JSON metrics snapshot in CI and render it with a static HTML file. Do not convert `null` metrics into `0`; render `coverage` and `unknownBecause` directly so leadership sees honest data boundaries.
+Generate a JSON metrics snapshot in CI and render it with a static HTML file. Do not convert `null` metrics into `0`; render `coverage` and `unknownBecause` as plain text so leadership sees honest data boundaries without DOM injection risks.
 
 1. Run `npx github:divydvd/dev-loop metrics --checkout . --repo <owner/repo> --days 30 --format json > metrics.json` in your scheduled CI job.
 2. Serve `metrics.html` beside `metrics.json` on GitHub Pages, GitLab Pages, or an internal static bucket:
@@ -166,17 +189,39 @@ Generate a JSON metrics snapshot in CI and render it with a static HTML file. Do
   <script type="module">
     const res = await fetch("./metrics.json");
     const m = await res.json();
-    const cov = m.dataQuality?.coverage ?? (m.survival14d?.eligiblePrs ? "complete" : "partial");
-    const reasons = (m.dataQuality?.unknownBecause ?? []).map((r) => `<li>${r}</li>`).join("");
-    const fmt = (v, unit = "%") => (typeof v === "number" ? `${v.toFixed(1)}${unit}` : "unknown");
-    document.getElementById("app").innerHTML = `
-      <p>Coverage: <span class="badge ${cov}">${cov}</span> | Window: ${m.windowDays ?? 30} days | Merged PRs: ${m.mergedPrCount ?? 0}</p>
-      ${reasons ? `<p><strong>Data limits:</strong></p><ul>${reasons}</ul>` : ""}
-      <table>
-        <tr><th>Metric</th><th>Value</th></tr>
-        <tr><td>Durable first-pass yield (floor 90.0%)</td><td>${fmt(m.durableFirstPassYieldPct ?? m.firstPassYieldPct)}</td></tr>
-        <tr><td>14-day post-merge line survival</td><td>${fmt(m.survival14d?.survivalPct)}</td></tr>
-      </table>`;
+    const rawCov = m.coverageSummary?.coverage ?? (m.prsTruncated ? "partial" : m.durability?.codeSurvival?.rate != null ? "complete" : "partial");
+    const cov = ["complete", "partial", "unavailable"].includes(rawCov) ? rawCov : "partial";
+    const reasons = m.coverageSummary?.unknownBecause ?? [
+      m.prsTruncated ? "prs_truncated" : null,
+      m.durability?.codeSurvival?.status && m.durability.codeSurvival.status !== "ok" ? m.durability.codeSurvival.status : null,
+      m.durableFirstPassYield?.status && m.durableFirstPassYield.status !== "ok" ? m.durableFirstPassYield.status : null,
+    ].filter(Boolean);
+    const windowDays = m.window?.from && m.window?.to ? Math.round((Date.parse(m.window.to) - Date.parse(m.window.from)) / 86_400_000) : null;
+    const fmtRate = (r) => (typeof r === "number" ? `${(r * 100).toFixed(1)}%` : "unknown");
+    const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = String(text); if (cls) n.className = cls; return n; };
+
+    const app = document.getElementById("app");
+    app.replaceChildren();
+    const summary = el("p");
+    summary.append("Coverage: ", el("span", cov, `badge ${cov}`), ` | Window: ${windowDays != null ? `${windowDays} days` : "full cohort"} | Merged PRs: ${m.mergedPrCount ?? 0}`);
+    app.appendChild(summary);
+    if (reasons.length > 0) {
+      app.appendChild(el("p", "Data limits:"));
+      const ul = el("ul");
+      for (const reason of reasons) ul.appendChild(el("li", reason));
+      app.appendChild(ul);
+    }
+    const table = el("table");
+    for (const [a, b, isHead] of [
+      ["Metric", "Value", true],
+      ["Durable first-pass yield (floor 90.0%)", fmtRate(m.durableFirstPassYield?.rate), false],
+      [`${m.window?.maturityDays ?? 14}-day post-merge line survival`, fmtRate(m.durability?.codeSurvival?.rate), false],
+    ]) {
+      const tr = el("tr");
+      tr.append(el(isHead ? "th" : "td", a), el(isHead ? "th" : "td", b));
+      table.appendChild(tr);
+    }
+    app.appendChild(table);
   </script>
 </body>
 </html>
@@ -194,26 +239,31 @@ Do not use GitHub REST `PATCH /repos/{owner}/{repo}/issues/{number}` or issue co
 
 ### Atomic Git reference `CAS` protocol
 
-Git receive-pack enforces atomic compare-and-swap (`CAS`) on reference updates when you pass `--force-with-lease=<refname>:<expected-oid>`. Exactly one worker wins each transition; every other worker receives a non-zero exit code.
+Git receive-pack enforces atomic compare-and-swap (`CAS`) on reference updates when you pass `--force-with-lease=<refname>:<expected-oid>`. Exactly one worker wins each ref transition; every other worker receives a non-zero exit code.
+
+**Caution:** Git `CAS` protects only the lease reference itself, not external APIs. A paused worker must verify both its local `expiresAt` deadline and that `git ls-remote origin "refs/dev-loop-leases/${ITEM_ID}"` still matches `LEASE_COMMIT` immediately before side-effectful steps (pushing a task branch, opening a PR, or posting ticket comments), and downstream writes must be idempotent or branch-scoped as a fencing guard.
 
 1. **Acquire a fresh lease (`expected-oid = 0000...0000`):**
-   Write a JSON lease commit on a detached tree (`workerId`, `itemId`, `acquiredAt`, `expiresAt`, `attempt`) and push it to `refs/dev-loop-leases/<item-id>` expecting the zero OID:
+   Write a JSON lease commit (`state: "active"`, `worker`, `item`, `attempt`, `expiresAt`) on an empty tree and push it to `refs/dev-loop-leases/<item-id>` expecting the zero OID:
 
    ```bash
    ZERO_OID=0000000000000000000000000000000000000000
    LEASE_TREE=$(git mktree </dev/null)
-   LEASE_COMMIT=$(printf '{"worker":"%s","item":"%s","attempt":1,"ttlSec":900}\n' "$WORKER_ID" "$ITEM_ID" | git commit-tree "$LEASE_TREE")
+   EXPIRES_AT=$(( $(date +%s) + 900 ))
+   LEASE_COMMIT=$(printf '{"state":"active","worker":"%s","item":"%s","attempt":1,"expiresAt":%d}\n' "$WORKER_ID" "$ITEM_ID" "$EXPIRES_AT" | git commit-tree "$LEASE_TREE")
    git push --force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${ZERO_OID}" origin "${LEASE_COMMIT}:refs/dev-loop-leases/${ITEM_ID}"
    ```
 
 2. **Execute inside an isolated worktree:**
    If `git push` exits `0`, create a dedicated worktree (`git worktree add ../wt-${ITEM_ID} -b task/${ITEM_ID} origin/main`) so workers never share a working tree or index.
-3. **Renew the heartbeat with `CAS`:**
-   Every `300` seconds, create a child commit `NEW_COMMIT` from `LEASE_COMMIT` and renew with `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${LEASE_COMMIT}"`. Update `LEASE_COMMIT=$NEW_COMMIT` only when the push succeeds; abort local work immediately if renewal fails.
-4. **Reclaim expired leases safely:**
-   A scavenger worker fetches `refs/dev-loop-leases/*`, reads the commit timestamp and `ttlSec`, and claims an expired ref only by passing `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${STALE_OID}"`. If two scavengers race, Git rejects the loser atomically.
-5. **Circuit-breaker handoff after `3` failed attempts:**
-   Increment `attempt` in the lease JSON on each retry. When `attempt > 3` (`Core Rule 14`), push a terminal `"state":"blocked"` commit to `refs/dev-loop-leases/${ITEM_ID}`, post the diagnostic evidence on the ticket, and require human triage before deleting the lease ref.
+3. **Renew the heartbeat and verify ownership before side effects:**
+   Every `300` seconds, create a child commit `NEW_COMMIT` with an updated `expiresAt` and renew with `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${LEASE_COMMIT}"`. Update `LEASE_COMMIT=$NEW_COMMIT` only when the push succeeds; abort local work immediately if renewal fails or `$(date +%s) >= EXPIRES_AT`.
+4. **Mark completed work with a terminal `CAS` transition:**
+   After opening the PR or finishing the item, push a child commit with `{"state":"completed",...}` using `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${LEASE_COMMIT}"`. Do not delete active refs blindly; if you prune aged `"completed"` refs later, verify the ticket or PR is closed first and delete with `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${COMPLETED_OID}" origin ":refs/dev-loop-leases/${ITEM_ID}"`.
+5. **Reclaim only expired `"active"` leases:**
+   A scavenger worker fetches `refs/dev-loop-leases/*`, parses the commit JSON, ignores `"state":"completed"` and `"state":"blocked"` terminal refs, and claims an expired `"state":"active"` ref only by passing `--force-with-lease="refs/dev-loop-leases/${ITEM_ID}:${STALE_OID}"`. If two scavengers race, Git rejects the loser atomically.
+6. **Circuit-breaker handoff after `3` failed attempts:**
+   Increment `attempt` in the lease JSON on each retry. When `attempt > 3` (`Core Rule 14`), push a terminal `{"state":"blocked",...}` commit to `refs/dev-loop-leases/${ITEM_ID}`, post the diagnostic evidence on the ticket, and require human triage before resetting the lease ref.
 
 ## Conclusion
 

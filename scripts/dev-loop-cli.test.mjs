@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { runDevLoopCli } from "./dev-loop-cli.mjs";
 
@@ -183,4 +183,137 @@ process.stdout.write(JSON.stringify(payload));
   const report = JSON.parse(metricsOut.join("\n"));
   assert.equal(report.mergedPrCount, 1);
   assert.equal(report.repo, "corp/service");
+});
+
+test("M3-SJ: standalone forgeProvider window args/truncation/error guards and enterprise-blueprint.md executable contracts", (t) => {
+  const { root } = makePackRepo(t);
+  const emptyDir = join(root, ".empty-copilot");
+  mkdirSync(emptyDir, { recursive: true });
+
+  // SJ-05, SJ-06, SJ-08: capture standalone provider args (--from, --to, --cutoff) and fail closed on truncated/invalid/exit-nonzero
+  writeFile(
+    root,
+    ".dev-loop/pack.json",
+    JSON.stringify({ schemaVersion: 1, packId: "sj-cli", version: "1.0.0", forgeProvider: ".dev-loop/forge.mjs" }, null, 2)
+  );
+  const argsCapturePath = join(root, "captured-forge-args.json");
+  writeFile(
+    root,
+    ".dev-loop/forge.mjs",
+    `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify(process.argv.slice(2)));
+const mode = process.env.SJ_FORGE_MODE || "ok";
+if (mode === "truncated") process.stdout.write(JSON.stringify({ prs: [], truncated: true }));
+else if (mode === "bad-shape") process.stdout.write(JSON.stringify({ ok: true }));
+else if (mode === "bad-json") process.stdout.write("{not-json");
+else if (mode === "exit-fail") { process.stderr.write("forge boom\\n"); process.exit(2); }
+else process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
+`,
+    true
+  );
+
+  // Window args forwarded cleanly in standalone fallback
+  const okOut = [], okErr = [];
+  assert.equal(
+    runDevLoopCli(
+      ["metrics", "--checkout", root, "--repo", "corp/svc", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+      { stdout: (s) => okOut.push(s), stderr: (s) => okErr.push(s) }
+    ),
+    0,
+    okErr.join("\n")
+  );
+  const seenForgeArgs = JSON.parse(readFileSync(argsCapturePath, "utf8"));
+  assert.ok(seenForgeArgs.includes("--from"), `expected --from in ${JSON.stringify(seenForgeArgs)}`);
+  assert.ok(seenForgeArgs.includes("--to"), `expected --to in ${JSON.stringify(seenForgeArgs)}`);
+  assert.ok(seenForgeArgs.includes("--cutoff"), `expected --cutoff in ${JSON.stringify(seenForgeArgs)}`);
+
+  // Truncated / invalid shape / bad JSON / non-zero exit all return controlled exit 1 via stderr without throwing
+  const origMode = process.env.SJ_FORGE_MODE;
+  t.after(() => {
+    if (origMode === undefined) delete process.env.SJ_FORGE_MODE;
+    else process.env.SJ_FORGE_MODE = origMode;
+  });
+  for (const mode of ["truncated", "bad-shape", "bad-json", "exit-fail"]) {
+    process.env.SJ_FORGE_MODE = mode;
+    const errs = [];
+    const code = runDevLoopCli(
+      ["metrics", "--checkout", root, "--repo", "corp/svc", "--days", "7", "--ledger-dir", emptyDir, "--sessions-dir", emptyDir, "--format", "json"],
+      { stdout: () => {}, stderr: (s) => errs.push(s) }
+    );
+    assert.equal(code, 1, `expected exit 1 for mode=${mode}`);
+    assert.match(errs.join("\n"), /dev-loop metrics error:/);
+  }
+  delete process.env.SJ_FORGE_MODE;
+
+  // SJ-06 & SJ-14: extract the actual .dev-loop/forge.mjs code fence from docs/reference/enterprise-blueprint.md and run it with --from/--to/--cutoff + multi-page glab mock
+  const bpPath = resolve(dirname(new URL(import.meta.url).pathname), "../docs/reference/enterprise-blueprint.md");
+  const bpText = readFileSync(bpPath, "utf8");
+  const jsFence = bpText.match(/```js\n(#!\/usr\/bin\/env node[\s\S]*?)```/)?.[1];
+  assert.ok(jsFence, "expected .dev-loop/forge.mjs js fence in enterprise-blueprint.md");
+  const bpForge = writeFile(root, "bp-forge.mjs", jsFence, true);
+  const mockBinDir = join(root, "mock-bin");
+  mkdirSync(mockBinDir, { recursive: true });
+  writeFile(
+    mockBinDir,
+    "glab",
+    `#!/usr/bin/env node
+const endpoint = process.argv[3] || "";
+const pageMatch = endpoint.match(/[?&]page=(\\d+)/);
+const page = pageMatch ? Number(pageMatch[1]) : 1;
+const perPage = Number(endpoint.match(/[?&]per_page=(\\d+)/)?.[1] || 100);
+const mode = process.env.MOCK_GLAB_MODE || "two-pages";
+if (mode === "capped") {
+  const items = Array.from({ length: perPage }, (_, i) => ({
+    iid: (page - 1) * perPage + i + 1, title: "MR", web_url: "https://gitlab.example/mr/1",
+    created_at: "2026-12-10T00:00:00Z", merged_at: "2026-12-10T01:00:00Z", updated_at: "2026-12-10T01:00:00Z",
+    merge_commit_sha: "abc", sha: "def", description: "", changes_count: "1"
+  }));
+  process.stdout.write(JSON.stringify(items));
+} else if (page === 1) {
+  const items = Array.from({ length: perPage }, (_, i) => ({
+    iid: i + 1, title: "MR", web_url: "https://gitlab.example/mr/1",
+    created_at: "2026-12-10T00:00:00Z", merged_at: "2026-12-10T01:00:00Z", updated_at: "2026-12-10T01:00:00Z",
+    merge_commit_sha: "abc", sha: "def", description: "", changes_count: "1"
+  }));
+  process.stdout.write(JSON.stringify(items));
+} else {
+  process.stdout.write(JSON.stringify([{
+    iid: 101, title: "MR 101", web_url: "https://gitlab.example/mr/101",
+    created_at: "2026-10-01T00:00:00Z", merged_at: "2026-10-01T01:00:00Z", updated_at: "2026-10-01T01:00:00Z",
+    merge_commit_sha: "abc", sha: "def", description: "", changes_count: "1"
+  }]));
+}
+`,
+    true
+  );
+  const envWithGlab = { ...cleanEnv(), PATH: `${mockBinDir}:${process.env.PATH}` };
+  const twoPageJson = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [bpForge, "--op", "merged-prs", "--repo", "group/svc", "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-15T00:00:00Z", "--cutoff", "2026-11-01T00:00:00Z"],
+      { env: envWithGlab, encoding: "utf8" }
+    )
+  );
+  assert.equal(twoPageJson.prs.length, 101);
+  assert.equal(twoPageJson.truncated, false);
+
+  const cappedJson = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [bpForge, "--op", "merged-prs", "--repo", "group/svc", "--limit", "5", "--cutoff", "2026-11-01T00:00:00Z"],
+      { env: { ...envWithGlab, MOCK_GLAB_MODE: "capped" }, encoding: "utf8" }
+    )
+  );
+  assert.equal(cappedJson.truncated, true);
+
+  // SJ-07, SJ-09, SJ-10: verify dashboard script uses DOM textContent (no innerHTML XSS) + real collect-metrics.mjs fields, and Git CAS documents completed + fencing
+  const htmlFence = bpText.match(/```html\n(<!doctype html>[\s\S]*?)```/i)?.[1];
+  assert.ok(htmlFence, "expected static HTML dashboard fence in enterprise-blueprint.md");
+  assert.equal(htmlFence.includes("innerHTML"), false, "dashboard must not render dynamic metrics via innerHTML");
+  assert.match(htmlFence, /textContent/);
+  assert.match(htmlFence, /durableFirstPassYield/);
+  assert.match(htmlFence, /codeSurvival/);
+  assert.match(bpText, /"state"\s*:\s*"completed"/);
+  assert.match(bpText, /fencing|idempotent|before side[- ]effect/i);
 });

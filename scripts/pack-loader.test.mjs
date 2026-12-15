@@ -449,3 +449,121 @@ test("M3-T3: design-token-literals and command validators handle token files, ex
   assert.equal(runPackCli(["init", "--checkout", freshRepo], { stdout: () => {}, stderr: () => {} }), 0);
   assert.equal(runPackCli(["check", "--checkout", freshRepo, "--require-lock"], { stdout: () => {}, stderr: () => {} }), 0);
 });
+
+test("M3-SJ: deterministic lock key order, raw byte hashing, spaced/preload argv checks, comment-only waivers, and multiline templates", (t) => {
+  const { repoDir, baseSha } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+  mkdirSync(join(repoDir, "src/ui"), { recursive: true });
+
+  // SJ-01 & SJ-02 & SJ-11: .dev-loop/Z.md (uppercase), binary bytes (0x80 vs 0x81), spaced script path, and --import= preload
+  writeFileSync(join(repoDir, ".dev-loop/Z.md"), "- Uppercase Z checklist.\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/company check.mjs"), "process.exit(0);\n", "utf8");
+  writeFileSync(join(repoDir, "scripts/preload.mjs"), "globalThis.__preloaded = true;\n", "utf8");
+  const binScriptPath = join(repoDir, "scripts/bin-check.sh");
+  writeFileSync(binScriptPath, Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x80, 0x0a]), { mode: 0o755 });
+
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "sj-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "z-role",
+            focus: "Check Z.",
+            triggerPaths: ["src/**"],
+            checklistPath: ".dev-loop/Z.md",
+          },
+        ],
+        validators: [
+          {
+            id: "spaced-and-preload",
+            kind: "command",
+            mode: "strict",
+            argv: [process.execPath, "--import=./scripts/preload.mjs", "scripts/company check.mjs"],
+          },
+          {
+            id: "raw-bytes",
+            kind: "command",
+            mode: "shadow",
+            argv: ["scripts/bin-check.sh"],
+          },
+          {
+            id: "ui-tokens",
+            kind: "design-token-literals",
+            mode: "strict",
+            includePaths: ["src/ui/**"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  // SJ-01: writePackLock + loadProjectPack must immediately agree on key sort order even with uppercase .dev-loop/Z.md
+  const { lock } = writePackLock({ repoRoot: repoDir });
+  assert.ok(lock.files["scripts/company check.mjs"], "spaced script path must be hashed in pack.lock.json");
+  assert.ok(lock.files["scripts/preload.mjs"], "--import= preload script must be hashed in pack.lock.json");
+  const loaded = loadProjectPack({ repoRoot: repoDir, requireLock: true });
+  assert.equal(loaded.lockVerified, true);
+
+  // SJ-02: mutating invalid UTF-8 byte 0x80 -> 0x81 must fail SHA-256 lock verification
+  writeFileSync(binScriptPath, Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x81, 0x0a]), { mode: 0o755 });
+  assert.throws(() => loadProjectPack({ repoRoot: repoDir, requireLock: true }), /digest|hash|tamper|lock/i);
+  // Restore 0x80
+  writeFileSync(binScriptPath, Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x80, 0x0a]), { mode: 0o755 });
+  assert.equal(loadProjectPack({ repoRoot: repoDir, requireLock: true }).lockVerified, true);
+
+  // SJ-11: escaping spaced script path, escaping --import=, and inline -e/--eval must fail validation
+  for (const badArgv of [
+    [process.execPath, "/outside/company check.mjs"],
+    [process.execPath, "--import=../outside.mjs", "scripts/company check.mjs"],
+    [process.execPath, "-e", "process.exit(0)"],
+    [process.execPath, "--eval=process.exit(0)"],
+  ]) {
+    writeFileSync(
+      join(repoDir, ".dev-loop/bad-pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "bad-pack",
+        version: "1.0.0",
+        validators: [{ id: "bad-cmd", kind: "command", argv: badArgv }],
+      }),
+      "utf8",
+    );
+    assert.throws(() => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/bad-pack.json" }), /escape|absolute|forbidden|eval|invalid/i);
+  }
+
+  // SJ-12 & SJ-13: executable asset URL must NOT waive strict literal; multiline template containing /* must NOT hide later literal
+  writeFileSync(
+    join(repoDir, "src/ui/AssetCard.tsx"),
+    [
+      "export const iconUrl = 'https://cdn.example.com/logo.svg';",
+      "export const badAfterAsset = '12px';",
+      "export const inlineAssetAndRaw = { src: 'https://cdn.example.com/bg.png', pad: '14px' };",
+      "export const tpl = `first line /* not a block comment",
+      "second line still in template`;",
+      "export const afterMultilineTpl = '#abcdef';",
+      "// See https://figma.com/file/999 for intentional exception",
+      "export const citedByComment = '20px';",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const vRes = runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  const uiFindings = vRes.results.find((r) => r.id === "ui-tokens").findings;
+  const f12 = uiFindings.find((f) => f.literal === "12px");
+  const f14 = uiFindings.find((f) => f.literal === "14px");
+  const fHex = uiFindings.find((f) => f.literal === "#abcdef");
+  const f20 = uiFindings.find((f) => f.literal === "20px");
+  assert.ok(f12 && f12.citedExternalRef === false && f12.severity === "blocking");
+  assert.ok(f14 && f14.citedExternalRef === false && f14.severity === "blocking");
+  assert.ok(fHex && fHex.citedExternalRef === false && fHex.severity === "blocking");
+  assert.ok(f20 && f20.citedExternalRef === true && f20.severity === "advisory");
+});

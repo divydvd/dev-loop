@@ -19,21 +19,30 @@ const USAGE = [
   "  -v, --version   Show version",
 ].join("\n");
 
+const DAY_MS = 86_400_000;
 const optVal = (args, f) => { const i = args.indexOf(f); return i >= 0 && i + 1 < args.length ? args[i + 1] : null; };
 const hasFlag = (args, f) => args.some((a) => a === f || a.startsWith(`${f}=`));
 function runMetricsWithOptionalPack(mArgs, io) {
-  const runner = io.metricsRunner ?? runMetricsCli;
+  const runner = io.metricsRunner ?? runMetricsCli, errOut = io.stderr ?? ((s) => console.error(s));
   if (["-h", "--help", "--prs-file", "--forge-provider"].some((f) => hasFlag(mArgs, f))) return runner(mArgs, io);
   const repoRoot = resolve(io.cwd ?? process.cwd(), optVal(mArgs, "--checkout") ?? ".");
-  let pack = null; try { pack = loadProjectPack({ repoRoot }); } catch (e) { (io.stderr ?? console.error)(`dev-loop metrics error: ${e.message}`); return e.exitCode ?? 2; }
+  let pack = null; try { pack = loadProjectPack({ repoRoot }); } catch (e) { errOut(`dev-loop metrics error: ${e.message}`); return e.exitCode ?? 2; }
   if (!pack?.resolvedForgeProvider) return runner(mArgs, io);
   let h = ""; if (!io.metricsRunner) runMetricsCli(["--help"], { stdout: (s) => { h += s; } });
   if (io.metricsRunner || h.includes("--forge-provider")) return runner([...mArgs, "--forge-provider", pack.resolvedForgeProvider], io);
-  const fpArgs = ["--op", "merged-prs", "--repo", optVal(mArgs, "--repo") ?? ""], isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
-  const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
-  const tmp = mkdtempSync(join(tmpdir(), "dev-loop-forge-")), prsPath = join(tmp, "prs.json");
-  try { writeFileSync(prsPath, JSON.stringify(Array.isArray(raw) ? raw : (raw?.prs ?? [])), "utf8"); return runner([...mArgs, "--prs-file", prsPath], io); } finally { rmSync(tmp, { recursive: true, force: true }); }
+  try {
+    const daysRaw = optVal(mArgs, "--days"), matDays = Number(optVal(mArgs, "--maturity-days") ?? "14"), nowMs = io.nowMs ?? Date.now();
+    let fromIso = optVal(mArgs, "--from"), toIso = optVal(mArgs, "--to");
+    if (daysRaw !== null && fromIso === null) { const anchor = toIso ? Date.parse(toIso) : nowMs; if (Number.isFinite(Number(daysRaw)) && Number(daysRaw) > 0 && Number.isFinite(anchor)) { fromIso = new Date(anchor - Number(daysRaw) * DAY_MS).toISOString(); toIso ??= new Date(anchor).toISOString(); } }
+    const cutoffMs = fromIso && Number.isFinite(matDays) ? Date.parse(fromIso) - matDays * DAY_MS * 2 : NaN;
+    const fpArgs = ["--op", "merged-prs", "--repo", optVal(mArgs, "--repo") ?? "", ...(fromIso ? ["--from", fromIso] : []), ...(toIso ? ["--to", toIso] : []), ...(Number.isFinite(cutoffMs) ? ["--cutoff", new Date(cutoffMs).toISOString()] : [])];
+    const isJs = /\.(?:mjs|cjs|js)$/i.test(pack.resolvedForgeProvider), env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
+    const raw = JSON.parse(execFileSync(isJs ? process.execPath : pack.resolvedForgeProvider, isJs ? [pack.resolvedForgeProvider, ...fpArgs] : fpArgs, { cwd: repoRoot, env, shell: false, timeout: 30_000, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
+    const prs = Array.isArray(raw) ? raw : Array.isArray(raw?.prs) ? raw.prs : null;
+    if (!prs || raw?.truncated) throw new Error(!prs ? "forgeProvider must emit { prs: [...] } or [...]" : "forgeProvider returned truncated=true; narrow --days/--from");
+    const tmp = mkdtempSync(join(tmpdir(), "dev-loop-forge-")), prsPath = join(tmp, "prs.json");
+    try { writeFileSync(prsPath, JSON.stringify(prs), "utf8"); return runner([...mArgs, "--prs-file", prsPath], io); } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } catch (e) { errOut(`dev-loop metrics error: ${e.stderr ? String(e.stderr).trim() || e.message : e.message}`); return 1; }
 }
 
 export function runDevLoopCli(argv = process.argv.slice(2), io = {}) {
