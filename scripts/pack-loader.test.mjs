@@ -1965,6 +1965,122 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   const r3Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
   const r3Panel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r3Sha });
   assert.equal(r3Panel.packId, "r3-valid");
+
+  // R4: attached/clustered make -Cfrontend Makefile hashing/containment & POSIX literal-backslash paths
+  unlinkSync(join(realRepoDir, ".dev-loop/pack.lock.json"));
+  mkdirSync(join(realRepoDir, "frontend"), { recursive: true });
+  symlinkSync(join(realOutsideDir, "secret.txt"), join(realRepoDir, "frontend/Makefile"));
+  for (const badMake of [
+    ["make", "-Cfrontend", "check"],
+    ["make", "-sCfrontend", "check"],
+    ["make", "-Ifake", "-Cfrontend", "check"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r4-bad-make", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: badMake }] }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      (err) => err?.exitCode === 2 && /escapes repository root/i.test(err.message),
+      `expected worktree rejection for ${JSON.stringify(badMake)}`,
+    );
+    const revMap = new Map([[".dev-loop/pack.json", readFileSync(join(realRepoDir, ".dev-loop/pack.json"))]]);
+    assert.throws(
+      () =>
+        loadProjectPack({
+          repoRoot: realRepoDir,
+          readFileAtRev: (rel) => {
+            if (rel === "frontend/Makefile") throw Object.assign(new Error("Symlinked config escapes --repo-root: frontend/Makefile"), { exitCode: 2 });
+            return revMap.get(rel) ?? null;
+          },
+        }),
+      (err) => err?.exitCode === 2 && /escapes/i.test(err.message),
+      `expected revision rejection for ${JSON.stringify(badMake)}`,
+    );
+  }
+  unlinkSync(join(realRepoDir, "frontend/Makefile"));
+  writeFileSync(join(realRepoDir, "frontend/Makefile"), "check:\n\t@true\n", "utf8");
+
+  if (process.platform !== "win32") {
+    symlinkSync(outsideDir, join(realRepoDir, "escape\\dir"));
+    symlinkSync(outsideDir, join(realRepoDir, "escapelink"));
+    for (const badBs of [
+      ["cat", "escape\\dir/secret.txt"],
+      ["git", "grep", "secret", "--", "escape\\link/secret.txt"],
+    ]) {
+      writeFileSync(
+        join(realRepoDir, ".dev-loop/pack.json"),
+        JSON.stringify({ schemaVersion: 1, packId: "r4-bad-bs", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: badBs }] }, null, 2),
+        "utf8",
+      );
+      assert.throws(
+        () => loadProjectPack({ repoRoot: realRepoDir }),
+        (err) => err?.exitCode === 2 && /escapes repository root/i.test(err.message),
+        `expected POSIX backslash symlink rejection for ${JSON.stringify(badBs)}`,
+      );
+    }
+    git(realRepoDir, ["add", "-A"]);
+    git(realRepoDir, ["commit", "-q", "-m", "commit escaping backslash symlink"]);
+    const badBsSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r4-bad-bs", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: ["cat", "escape\\dir/secret.txt"] }] }, null, 2),
+      "utf8",
+    );
+    git(realRepoDir, ["add", ".dev-loop/pack.json"]);
+    git(realRepoDir, ["commit", "-q", "-m", "commit pack referencing escaping backslash symlink"]);
+    const badBsPackSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: badBsPackSha }), /escapes/i);
+    void badBsSha;
+    unlinkSync(join(realRepoDir, "escape\\dir"));
+    unlinkSync(join(realRepoDir, "escapelink"));
+
+    mkdirSync(join(realRepoDir, "dir\\sub"), { recursive: true });
+    writeFileSync(join(realRepoDir, "dir\\sub/policy.txt"), "backslash literal policy\n", "utf8");
+  }
+
+  const r4Validators = [
+    { id: "make-attached", kind: "command", mode: "strict", argv: ["make", "-Cfrontend", "check"] },
+    { id: "make-clustered", kind: "command", mode: "strict", argv: ["make", "-sCfrontend", "check"] },
+    { id: "make-dir-eq", kind: "command", mode: "strict", argv: ["make", "--directory=frontend", "check"] },
+    ...(process.platform !== "win32" ? [{ id: "cat-bs-file", kind: "command", mode: "strict", argv: ["cat", "dir\\sub/policy.txt"] }] : []),
+  ];
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "r4-valid", version: "1.0.0", validators: r4Validators }, null, 2),
+    "utf8",
+  );
+  const r4Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r4Lock.lock.files, "frontend/Makefile"), "make -Cfrontend must hash 'frontend/Makefile'");
+  if (process.platform !== "win32") {
+    assert.ok(Object.hasOwn(r4Lock.lock.files, "dir\\sub/policy.txt"), "cat dir\\sub/policy.txt must hash exact 'dir\\sub/policy.txt'");
+  }
+  const r4Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r4Run.blockingCount, 0, JSON.stringify(r4Run.results));
+
+  writeFileSync(join(realRepoDir, "frontend/Makefile"), "check:\n\t@echo tampered\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i);
+  writeFileSync(join(realRepoDir, "frontend/Makefile"), "check:\n\t@true\n", "utf8");
+
+  if (process.platform !== "win32") {
+    writeFileSync(join(realRepoDir, "dir\\sub/policy.txt"), "tampered backslash policy\n", "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i);
+    writeFileSync(join(realRepoDir, "dir\\sub/policy.txt"), "backslash literal policy\n", "utf8");
+  }
+
+  git(realRepoDir, ["add", "-A"]);
+  git(realRepoDir, ["commit", "-q", "-m", "commit r4 valid pack"]);
+  const r4Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  const r4Panel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r4Sha });
+  assert.equal(r4Panel.packId, "r4-valid");
+
+  // Tampered committed Makefile without updating pack.lock.json must fail prepareReviewPanel --head
+  writeFileSync(join(realRepoDir, "frontend/Makefile"), "check:\n\t@echo tampered-at-rev\n", "utf8");
+  git(realRepoDir, ["add", "frontend/Makefile"]);
+  git(realRepoDir, ["commit", "-q", "-m", "tamper frontend/Makefile without updating lock"]);
+  const r4TamperedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r4TamperedSha }), /digest mismatch/i);
 });
 
 
