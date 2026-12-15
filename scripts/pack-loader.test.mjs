@@ -1316,7 +1316,8 @@ test("M3-CCR5-PACK: recognizes arrow-function regex literals before hex tokens a
     },
   );
   const badJsonErr = [];
-  assert.equal(runPackCli(["verify", "--repo-root", repoDir], { stdout: () => {}, stderr: (s) => badJsonErr.push(s) }), 2);
+  assert.equal(runPackCli(["validate", "--repo-root", repoDir], { stdout: () => {}, stderr: (s) => badJsonErr.push(s) }), 2);
+  assert.match(badJsonErr.join(""), /Invalid JSON in \.dev-loop\/pack\.json/);
   assert.ok(!badJsonErr.join("").includes("AbCd1234"), `leaked JSON excerpt secret on CLI stderr: ${badJsonErr.join("")}`);
 });
 
