@@ -2618,4 +2618,75 @@ test("M3-CCR1: .dev-loop/tests and .dev-loop/generated stay non-exempt, and WORK
   assert.equal(wtRes.mode, "single");
 });
 
+test("M3-CCR2: committed symlinked .dev-loop directory resolution/containment and path-like triggerTokens matching", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir } = makeFixtureRepo(t, {
+    "config/company-pack/hipaa.md": "# HIPAA\n\nAlways recieve explicit patient consent.\n",
+    "config/company-pack/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "symlinked-dir-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "patient-endpoint",
+            focus: "Check patient API consent and SQL projections.",
+            triggerTokens: ["api/v1/patients", "@company/hipaa-sdk", "SELECT * FROM"],
+            checklistPath: ".dev-loop/hipaa.md",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  });
+
+  // Link .dev-loop -> config/company-pack, generate lockfile, and commit
+  symlinkSync("config/company-pack", join(repoDir, ".dev-loop"));
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add symlinked .dev-loop -> config/company-pack with lock"]);
+  const baseWithSymDir = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // 1 & 2. Committed --head <sha> resolves .dev-loop -> config/company-pack AND matches path-like triggerToken "api/v1/patients"
+  const endpointHead = writeAndCommit(repoDir, {
+    "src/client.ts": "export const url = '/api/v1/patients';\n",
+  });
+  const endpointRes = runRouterCli(["--repo-root", repoDir, "--base", baseWithSymDir, "--head", endpointHead, "--json"]);
+  assert.equal(endpointRes.status, 0, endpointRes.stderr);
+  const endpointJson = JSON.parse(endpointRes.stdout);
+  assert.equal(endpointJson.packId, "symlinked-dir-pack");
+  assert.deepEqual(endpointJson.matchedPackRoles, ["patient-endpoint"]);
+  assert.equal(endpointJson.mode, "panel");
+  assert.ok(endpointJson.roles.includes("patient-endpoint"));
+
+  // Wildcard/scoped triggerTokens ("@company/hipaa-sdk" and "SELECT * FROM") also match in diff hunks
+  const sdkHead = writeAndCommit(repoDir, {
+    "src/query.ts": "import '@company/hipaa-sdk';\nexport const sql = 'SELECT * FROM records';\n",
+  });
+  const sdkJson = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", endpointHead, "--head", sdkHead, "--json"]).stdout);
+  assert.deepEqual(sdkJson.matchedPackRoles, ["patient-endpoint"]);
+
+  // Typo-only edit in config/company-pack/hipaa.md (with updated lock) behind .dev-loop symlink is operational -> never exempt
+  writeFileSync(join(repoDir, "config/company-pack/hipaa.md"), "# HIPAA\n\nAlways receive explicit patient consent.\n", "utf8");
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "update hipaa checklist behind symlinked .dev-loop"]);
+  const checklistEditSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const nonExemptJson = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", sdkHead, "--head", checklistEditSha, "--json"]).stdout);
+  assert.notEqual(nonExemptJson.mode, "exempt");
+
+  // Escaping committed .dev-loop -> ../outside symlink must fail closed rather than silently pretending no pack exists
+  unlinkSync(join(repoDir, ".dev-loop"));
+  symlinkSync("../outside-pack", join(repoDir, ".dev-loop"));
+  writeFileSync(join(repoDir, "src/other.ts"), "export const z = 1;\n", "utf8");
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "commit escaping .dev-loop symlink"]);
+  const escapeSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const escapeRes = runRouterCli(["--repo-root", repoDir, "--base", checklistEditSha, "--head", escapeSha, "--json"]);
+  assert.notEqual(escapeRes.status, 0, "committed escaping .dev-loop symlink must fail closed");
+  assert.match(escapeRes.stderr, /escape|repo-root/i);
+});
+
+
 

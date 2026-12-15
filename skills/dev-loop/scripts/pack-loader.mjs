@@ -18,30 +18,25 @@ const EXTERNAL_REF_RE = /(?:https?:\/\/\S+|\bb\/\d{4,}\b|\bFB\d{4,}\b|\brdar:\/\
 const TOKEN_FILE_RE = /(?:^|\/|[-_.])(?:tokens?|themes?|palettes?)(?:[-_.]|\.[A-Za-z0-9]+$|$)/i;
 const HASH_COMMENT_EXT_RE = /\.(?:py|pyi|sh|bash|zsh|rb|ya?ml|toml|conf|ini)$/i, INTERP_RE = /^(?:node|nodejs|deno|bun|tsx|ts-node|sh|bash|zsh|dash|ksh|python(?:\d+(?:\.\d+)?)?|py|ruby|perl|php)(?:\.exe)?$/i;
 const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g, PX_LITERAL_RE = /\b\d+px\b/g;
-const packError = (msg, exitCode = 2) => Object.assign(new Error(msg), { exitCode });
-const sha256Hex = (b) => createHash("sha256").update(b).digest("hex");
+const packError = (msg, exitCode = 2) => Object.assign(new Error(msg), { exitCode }), sha256Hex = (b) => createHash("sha256").update(b).digest("hex"), cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
 const sanitizedSubprocessEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), ...extra });
 const runGit = (cwd, args) => execFileSync("git", ["-c", "core.quotepath=false", ...args], { cwd, env: sanitizedSubprocessEnv(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-
-const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 export function sanitizeSecretText(raw, maxChars = 240) {
   const out = String(raw ?? "").slice(0, maxChars + 512).replace(/[\x00-\x1F\x7F]+/g, " ").trim().replace(RAW_SECRET_RE, "[REDACTED]").replace(/\b(Bearer|Basic)\s+[^\s"'`,;()]{8,}/gi, "$1 [REDACTED]").replace(LABELED_SECRET_RE, (_m, lhs, q) => `${lhs}${q}[REDACTED]${q}`);
   return out.length > maxChars ? `${out.slice(0, maxChars - 1)}…` : out;
 }
 function normalizeRepoRelPath(raw, field, allowGlob = false) {
   if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) throw packError(`Invalid ${field}: expected repo-relative path.`);
-  const norm = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  const norm = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, ""), parts = norm.split("/");
   if (!norm || norm.startsWith("/") || /^[A-Za-z]:/.test(norm)) throw packError(`Invalid ${field} (${raw}): absolute paths are forbidden.`);
-  const parts = norm.split("/");
   for (const part of parts) if (!part || part === "." || part === ".." || (!allowGlob && /[*?[\]]/.test(part))) throw packError(`Invalid ${field} (${raw}): forbidden path segment.`);
   return parts.join("/");
 }
 function ensureAncestorsContained(realRepoRoot, relPath, label, resolvedRefs = null) {
   const prefix = `${realRepoRoot}${sep}`; let cur = realRepoRoot;
   for (const part of relPath.split("/")) {
-    cur = join(cur, part); const st = lstatOrNull(cur); if (!st) break;
-    if (!st.isSymbolicLink()) continue;
+    cur = join(cur, part); const st = lstatOrNull(cur); if (!st) break; if (!st.isSymbolicLink()) continue;
     let real; try { real = realpathSync(cur); } catch { throw packError(`Pack path ${label} (${relPath}) has a broken symlink.`); }
     if (real !== realRepoRoot && !real.startsWith(prefix)) throw packError(`Pack path ${label} (${relPath}) escapes repository root via symlink.`);
     if (resolvedRefs && real !== realRepoRoot) resolvedRefs.add(relative(realRepoRoot, real).replaceAll("\\", "/"));
@@ -103,7 +98,7 @@ function validateCommandArgv(argv, id, realRepoRoot, readFile, isRev = false) {
       if (isAbsolute(cand) || /^[A-Za-z]:/.test(cand)) {
         const r = relative(realRepoRoot, resolve(cand)).replaceAll("\\", "/"); if (!r || r.startsWith("..") || isAbsolute(r)) throw packError(`Validator ${id}: argv[${i}] escapes repository root.`);
         if (isRev || !lstatOrNull(join(realRepoRoot, r))?.isDirectory()) { const f = readFile(r, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: r, bytes: f.bytes }); }
-      } else if (!item.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) {
+      } else if (!cand.startsWith("-") && !cand.includes("://") && !/[*?[\]]/.test(cand)) {
         const norm = cand.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
         if (norm && !norm.split("/").some((p) => !p || p === "." || p === "..")) {
           if (isRev) { const f = readFile(norm, `validator arg (${id})`, true); if (f) localScripts.push({ relPath: norm, bytes: f.bytes }); }
@@ -161,7 +156,7 @@ function parseAndValidatePack({ realRepoRoot, packPath, requireLock = false, ski
   if (!skipLockVerify && requireLock && !lockEntry) throw packError(`Missing required pack lockfile: ${lockRel}`);
   if (!skipLockVerify && lockEntry) {
     let pl; try { pl = JSON.parse(lockEntry.content); } catch (e) { throw packError(`Invalid JSON in ${lockRel}: ${e.message}`); }
-    const expKeys = Object.keys(expectedLock.files), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort(cmpStr) : null;
+    const expKeys = Object.keys(expectedLock.files).sort(cmpStr), actKeys = pl?.files && typeof pl.files === "object" && !Array.isArray(pl.files) ? Object.keys(pl.files).sort(cmpStr) : null;
     if (!pl || pl.schemaVersion !== 1 || pl.packId !== expectedLock.packId || !actKeys || actKeys.length !== expKeys.length || actKeys.some((k, i) => k !== expKeys[i] || pl.files[k] !== expectedLock.files[k])) throw packError(`Pack lock digest mismatch in ${lockRel}: run "dev-loop pack lock" after reviewing changes.`);
   }
   const referencedFiles = [...new Set([...fileHashes.keys(), ...(lockEntry ? [lockRel] : []), ...resolvedRefs])].sort(cmpStr);
@@ -177,7 +172,7 @@ export const writePackLock = ({ repoRoot, packPath } = {}) => {
   mkdirSync(dirname(lockAbs), { recursive: true }); writeFileSync(lockAbs, `${JSON.stringify(p.expectedLock, null, 2)}\n`, "utf8"); return { lockPath: lockAbs, lock: p.expectedLock };
 };
 function stripCommentsForTokens(rawLine, relPath, state) {
-  const allowHash = HASH_COMMENT_EXT_RE.test(relPath), allowSlashLine = !allowHash && !/\.css$/i.test(relPath);
+  const allowHash = HASH_COMMENT_EXT_RE.test(relPath), allowSlashLine = !allowHash && !/\.css$/i.test(relPath), allowRx = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i.test(relPath);
   let out = "", cmt = "", q = state.inTpl ? "`" : "", inBlock = Boolean(state.inBlock), inHtml = Boolean(state.inHtml);
   for (let i = 0; i < rawLine.length; i += 1) {
     if (inBlock) { const e = rawLine.indexOf("*/", i); if (e < 0) return { code: out, comment: `${cmt} ${rawLine.slice(i)}`, state: { inBlock: true, inHtml: false, inTpl: false } }; cmt += ` ${rawLine.slice(i, e)}`; i = e + 1; inBlock = false; continue; }
@@ -187,6 +182,13 @@ function stripCommentsForTokens(rawLine, relPath, state) {
     if (ch === '"' || ch === "'" || ch === "`") { q = ch; out += ch; continue; }
     if (allowSlashLine && ch === "/" && rawLine[i + 1] === "/") { cmt += ` ${rawLine.slice(i + 2)}`; break; }
     if (!allowHash && ch === "/" && rawLine[i + 1] === "*") { const e = rawLine.indexOf("*/", i + 2); if (e < 0) { cmt += ` ${rawLine.slice(i + 2)}`; inBlock = true; break; } cmt += ` ${rawLine.slice(i + 2, e)}`; i = e + 1; continue; }
+    if (allowRx && ch === "/") {
+      const prev = out.trimEnd();
+      if (!prev || (!/(?:\+\+|--)$/.test(prev) && /[({[;:?,=!?&|+\-*%^~]$/.test(prev)) || /(?:^|[^A-Za-z0-9_$.])(?:return|throw|case|typeof|void|delete|in|instanceof|of|await|yield)$/.test(prev)) {
+        let j = i + 1, inCls = false; for (; j < rawLine.length; j += 1) { if (rawLine[j] === "\\") j += 1; else if (rawLine[j] === "[") inCls = true; else if (rawLine[j] === "]") inCls = false; else if (rawLine[j] === "/" && !inCls) break; }
+        if (j < rawLine.length) { while (/[A-Za-z]/.test(rawLine[j + 1] ?? "")) j += 1; out += rawLine.slice(i, j + 1); i = j; continue; }
+      }
+    }
     if (rawLine.startsWith("<!--", i)) { const e = rawLine.indexOf("-->", i + 4); if (e < 0) { cmt += ` ${rawLine.slice(i + 4)}`; inHtml = true; break; } cmt += ` ${rawLine.slice(i + 4, e)}`; i = e + 2; continue; }
     if (allowHash && ch === "#" && (i === 0 || /\s/.test(rawLine[i - 1]))) { cmt += ` ${rawLine.slice(i + 1)}`; break; }
     out += ch;
@@ -206,12 +208,12 @@ function collectAddedLinesByFile(realRepoRoot, base, head) {
       if (line.startsWith("+") && newRem > 0) { if (curFile) { if (!addedByFile.has(curFile)) addedByFile.set(curFile, new Map()); addedByFile.get(curFile).set(curLine, line.slice(1)); } curLine += 1; newRem -= 1; continue; }
       if (line.startsWith("\\")) continue; oldRem = newRem = 0;
     }
-    if (line.startsWith("diff --git ")) { curFile = null; curLine = 0; }
+    if (line.startsWith("diff --git ")) curFile = null, curLine = 0;
     else if (line.startsWith("+++ ")) { const t = line.slice(4).trim(); curFile = t === "/dev/null" ? null : t.replace(/^b\//, ""); curLine = 0; }
-    else if (line.startsWith("@@ ")) { const m = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/); if (m) { oldRem = m[1] === undefined ? 1 : +m[1]; curLine = +m[2]; newRem = m[3] === undefined ? 1 : +m[3]; } }
+    else if (line.startsWith("@@ ")) { const m = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/); if (m) oldRem = m[1] === undefined ? 1 : +m[1], curLine = +m[2], newRem = m[3] === undefined ? 1 : +m[3]; }
   }
   if (validHead === "WORKTREE") for (const relPath of runGit(realRepoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean)) {
-    try { const e = readContainedWorktreeFile(realRepoRoot, relPath, "untracked file", true); if (!e || e.bytes.includes(0)) continue; const lines = e.content.split(/\r?\n/); if (lines.at(-1) === "") lines.pop(); if (lines.length > 0) addedByFile.set(relPath, new Map(lines.map((txt, idx) => [idx + 1, txt]))); } catch { /* untracked symlinks handled by router */ }
+    try { const e = readContainedWorktreeFile(realRepoRoot, relPath, "untracked file", true); if (!e || e.bytes.includes(0)) continue; const lines = e.content.split(/\r?\n/); if (lines.at(-1) === "") lines.pop(); if (lines.length > 0) addedByFile.set(relPath, new Map(lines.map((txt, idx) => [idx + 1, txt]))); } catch {}
   }
   return { addedByFile, validHead };
 }
@@ -247,24 +249,18 @@ export function runPackValidators({ repoRoot, packPath, base, head = "WORKTREE",
 }
 const PACK_USAGE = "Usage: dev-loop pack <init|check|validate|lock|run-validators> [--checkout <dir>] [--pack <path>] [--base <ref>] [--head <ref>] [--strict] [--require-lock] [--json]";
 export function runPackCli(argv = process.argv.slice(2), io = {}) {
-  const stdout = io.stdout ?? ((s) => process.stdout.write(s)), stderr = io.stderr ?? ((s) => process.stderr.write(s)), baseCwd = io.cwd ?? process.cwd();
-  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") { stdout(`${PACK_USAGE}\n`); return 0; }
-  const sub = argv[0];
+  const stdout = io.stdout ?? ((s) => process.stdout.write(s)), stderr = io.stderr ?? ((s) => process.stderr.write(s)), baseCwd = io.cwd ?? process.cwd(), sub = argv[0];
+  if (argv.length === 0 || sub === "-h" || sub === "--help") { stdout(`${PACK_USAGE}\n`); return 0; }
   try {
     const { values, positionals } = parseArgs({ args: argv.slice(1), options: { dir: { type: "string" }, checkout: { type: "string" }, "repo-root": { type: "string" }, pack: { type: "string" }, base: { type: "string" }, head: { type: "string" }, strict: { type: "boolean" }, "require-lock": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
     if (values.help || positionals.length > 0) { stdout(`${PACK_USAGE}\n`); return 0; }
     const repoRoot = resolve(baseCwd, values.dir ?? values.checkout ?? values["repo-root"] ?? "."), packPath = values.pack, requireLock = Boolean(values["require-lock"]), jsonOut = Boolean(values.json);
-    if (sub === "init") {
-      const realRepoRoot = mustRepo(repoRoot), { manifestRel } = resolvePackLocations(realRepoRoot, packPath); ensureAncestorsContained(realRepoRoot, manifestRel, "pack manifest");
-      const manifestAbs = join(realRepoRoot, manifestRel); if (lstatOrNull(manifestAbs)) throw packError(`Refusing to overwrite existing ${manifestRel}.`);
-      mkdirSync(dirname(manifestAbs), { recursive: true }); writeFileSync(manifestAbs, `${JSON.stringify({ schemaVersion: 1, packId: "project-work-pack", version: "0.1.0", bindings: {}, specialistRoles: [], validators: [] }, null, 2)}\n`, "utf8"); const { lock } = writePackLock({ repoRoot: realRepoRoot, packPath });
-      stdout(jsonOut ? `${JSON.stringify({ status: "initialized", manifestRel, lock }, null, 2)}\n` : `Initialized ${manifestRel} and pack.lock.json\n`); return 0;
-    }
+    if (sub === "init") { const realRepoRoot = mustRepo(repoRoot), { manifestRel } = resolvePackLocations(realRepoRoot, packPath), manifestAbs = join(realRepoRoot, manifestRel); ensureAncestorsContained(realRepoRoot, manifestRel, "pack manifest"); if (lstatOrNull(manifestAbs)) throw packError(`Refusing to overwrite existing ${manifestRel}.`); mkdirSync(dirname(manifestAbs), { recursive: true }); writeFileSync(manifestAbs, `${JSON.stringify({ schemaVersion: 1, packId: "project-work-pack", version: "0.1.0", bindings: {}, specialistRoles: [], validators: [] }, null, 2)}\n`, "utf8"); const { lock } = writePackLock({ repoRoot: realRepoRoot, packPath }); stdout(jsonOut ? `${JSON.stringify({ status: "initialized", manifestRel, lock }, null, 2)}\n` : `Initialized ${manifestRel} and pack.lock.json\n`); return 0; }
     if (sub === "lock") { const { lockPath, lock } = writePackLock({ repoRoot, packPath }); stdout(jsonOut ? `${JSON.stringify(lock, null, 2)}\n` : `Wrote ${lockPath} (${Object.keys(lock.files).length} file(s))\n`); return 0; }
     if (sub === "check" || sub === "validate") { const pack = loadProjectPack({ repoRoot, packPath, requireLock }); stdout(jsonOut ? `${JSON.stringify(pack ? { present: true, packId: pack.packId, version: pack.version, lockVerified: pack.lockVerified } : { present: false }, null, 2)}\n` : pack ? `Pack ${pack.packId}@${pack.version}: valid (lockVerified=${pack.lockVerified})\n` : "No .dev-loop/pack.json present (optional).\n"); return 0; }
     if (sub === "run-validators") { const res = runPackValidators({ repoRoot, packPath, base: values.base, head: values.head ?? "WORKTREE", strict: Boolean(values.strict), requireLock }); stdout(jsonOut ? `${JSON.stringify(res, null, 2)}\n` : `Pack validators (${res.mode}): ${res.findingsCount} finding(s), ${res.blockingCount} blocking\n`); return res.blockingCount > 0 ? 1 : 0; }
     throw packError(`Unknown pack subcommand: ${sub}.`);
   } catch (err) { stderr(`Error: ${err.message}\n`); return err.exitCode ?? 2; }
 }
-export function isDirectCli(metaUrl, argv1 = process.argv[1]) { if (!argv1) return false; try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return resolve(argv1) === fileURLToPath(metaUrl); } }
+export const isDirectCli = (metaUrl, argv1 = process.argv[1]) => { if (!argv1) return false; try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return resolve(argv1) === fileURLToPath(metaUrl); } };
 if (isDirectCli(import.meta.url)) process.exit(runPackCli());

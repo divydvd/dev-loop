@@ -789,3 +789,101 @@ test("M3-CCR1: extensionless interpreter entry points, non-string secret binding
   void baseSha;
 });
 
+test("M3-CCR2: post-entry relative --flag=file lock/containment, integer-named root file lock roundtrip, and JS/TS regex literals before raw tokens", (t) => {
+  const { repoDir, outsideDir, baseSha } = makeTempRepo(t);
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(repoDir, "src/ui"), { recursive: true });
+
+  // 1. Escaping symlink in post-entry --policy=escape-policy.mjs must fail containment
+  writeFileSync(join(repoDir, "driver.mjs"), "process.exit(0);\n", "utf8");
+  writeFileSync(join(outsideDir, "outside-policy.mjs"), "export default {};\n", "utf8");
+  symlinkSync(join(outsideDir, "outside-policy.mjs"), join(repoDir, "escape-policy.mjs"));
+  writeFileSync(
+    join(repoDir, ".dev-loop/escape-flag.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "escape-flag",
+      version: "1.0.0",
+      validators: [{ id: "flag-escape", kind: "command", argv: ["node", "driver.mjs", "--policy=escape-policy.mjs"] }],
+    }),
+    "utf8",
+  );
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/escape-flag.json" }),
+    /escape|symlink|regular file/i,
+  );
+
+  // 1b + 2. Relative --policy=policy.mjs is hashed in pack.lock.json AND integer-named root file "123" roundtrips cleanly
+  writeFileSync(join(repoDir, "policy.mjs"), "export const v = 1;\n", "utf8");
+  writeFileSync(join(repoDir, "123"), "process.exit(0);\n", "utf8");
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "ccr2-pack",
+        version: "1.0.0",
+        validators: [
+          { id: "flag-file", kind: "command", argv: ["node", "driver.mjs", "--policy=policy.mjs"] },
+          { id: "int-root", kind: "command", argv: ["node", "123"] },
+          { id: "ui-tokens", kind: "design-token-literals", mode: "strict", includePaths: ["src/ui/**"] },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const { lock } = writePackLock({ repoRoot: repoDir });
+  assert.ok(Object.hasOwn(lock.files, "policy.mjs"), "relative --policy=policy.mjs operand must be hashed in pack.lock.json");
+  assert.ok(Object.hasOwn(lock.files, "123"), "integer-named root file '123' must be hashed in pack.lock.json");
+  assert.equal(loadProjectPack({ repoRoot: repoDir, requireLock: true }).lockVerified, true);
+
+  // Mutating policy.mjs must fail --require-lock
+  writeFileSync(join(repoDir, "policy.mjs"), "export const v = 2;\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: repoDir, requireLock: true }), /digest|lock/i);
+  writeFileSync(join(repoDir, "policy.mjs"), "export const v = 1;\n", "utf8");
+  assert.equal(loadProjectPack({ repoRoot: repoDir, requireLock: true }).lockVerified, true);
+
+  // 3. JS/TS regex literals containing /* and // must not swallow subsequent raw token literals
+  writeFileSync(
+    join(repoDir, "src/ui/RegexCheck.ts"),
+    [
+      "export const hasCommentChar = /[/*]/.test('x');",
+      "export const hasSlashSlash = /\\/\\//.test('x');",
+      "export function checkRx(v: string) { return /a\\*b/.test(v); }",
+      "export const rawAfterRegex = '#abcdef';",
+      "export const gapAfterRegex = '16px';",
+      "export const ratio = 10 / /* https://figma.com/file/123 */ 2; export const waivedPx = '22px';",
+      "export const postInc = count++ / 2; // https://figma.com/file/456",
+      "export const waivedAfterInc = '24px';",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, "src/ui/JsxCheck.tsx"),
+    [
+      "export const View = () => <Box>text</Box>; // https://figma.com/file/789",
+      "export const waivedAfterJsx = '26px';",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const vRes = runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  const findings = vRes.results.find((r) => r.id === "ui-tokens").findings;
+  const fHex = findings.find((f) => f.literal === "#abcdef");
+  const f16 = findings.find((f) => f.literal === "16px");
+  const f22 = findings.find((f) => f.literal === "22px");
+  const f24 = findings.find((f) => f.literal === "24px");
+  const f26 = findings.find((f) => f.literal === "26px");
+  assert.ok(fHex && fHex.severity === "blocking", "#abcdef after /[/*]/ regex literal must be caught as blocking");
+  assert.ok(f16 && f16.severity === "blocking", "16px after /[/*]/ regex literal must be caught as blocking");
+  assert.ok(f22 && f22.citedExternalRef === true && f22.severity === "advisory", "division followed by /* https://... */ comment still waives 22px");
+  assert.ok(f24 && f24.citedExternalRef === true && f24.severity === "advisory", "count++ / 2 followed by // https://... still waives 24px");
+  assert.ok(f26 && f26.citedExternalRef === true && f26.severity === "advisory", "JSX </Box> followed by // https://... still waives 26px");
+});
+
+

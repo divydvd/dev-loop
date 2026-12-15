@@ -27,19 +27,22 @@ const ROLE_FOCUS = {
 const sanitizedGitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_")));
 const runGit = (cwd, args, encoding = "utf8") => execFileSync("git", args, { cwd, env: sanitizedGitEnv(), encoding, maxBuffer: 32 * 1024 * 1024 });
 const gitBlobOrNull = (cwd, rev, rel) => { try { const c = String(rel || "").replace(/\/+$/, ""); if (!c) return null; const t = runGit(cwd, ["ls-tree", rev, "--", c]).trim(); return !/^(?:100644|100755) /.test(t) ? null : runGit(cwd, ["show", `${rev}:${c}`]); } catch { return null; } };
-const gitConfigOrNull = (cwd, rev, rel, seen = null, depth = 0, asBuffer = false) => {
+const gitConfigOrNull = (cwd, rev, rel, seen = null, depth = 0, asBuffer = false, wantTree = false) => {
   const c = String(rel || "").replace(/\/+$/, "");
   if (!c) return null;
   if (depth > 8) throw new Error(`Symlink loop reading ${c} at ${rev}`);
   seen?.add(c);
   let treeLine = "";
   try { treeLine = runGit(cwd, ["ls-tree", rev, "--", c]).trim(); } catch { return null; }
+  if (!treeLine && c.includes("/")) { const parts = c.split("/"), symAnc = runGit(cwd, ["ls-tree", rev, "--", ...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"))]).split(/\r?\n/).find((l) => l.startsWith("120000 "))?.split("\t")[1]; if (symAnc) return gitConfigOrNull(cwd, rev, posix.join(gitConfigOrNull(cwd, rev, symAnc, seen, depth + 1, false, true), c.slice(symAnc.length + 1)), seen, depth + 1, asBuffer, wantTree); }
+  if (wantTree && treeLine.startsWith("040000 ")) return c;
   if (!/^(?:100644|100755|120000) /.test(treeLine)) return null;
-  if (!treeLine.startsWith("120000 ")) return runGit(cwd, ["show", `${rev}:${c}`], asBuffer ? "buffer" : "utf8");
-  const rawTarget = runGit(cwd, ["show", `${rev}:${c}`]).trim().replaceAll("\\", "/");
+  const body = runGit(cwd, ["show", `${rev}:${c}`], asBuffer && !treeLine.startsWith("120000 ") ? "buffer" : "utf8");
+  if (!treeLine.startsWith("120000 ")) return wantTree ? null : body;
+  const rawTarget = body.trim().replaceAll("\\", "/");
   const next = (posix.isAbsolute(rawTarget) ? "" : posix.normalize(posix.join(posix.dirname(c), rawTarget))).replace(/\/+$/, "");
   if (!next || next === "." || next.startsWith("..") || posix.isAbsolute(next)) throw new Error(`Symlinked config escapes --repo-root: ${c}`);
-  const resolved = gitConfigOrNull(cwd, rev, next, seen, depth + 1, asBuffer);
+  const resolved = gitConfigOrNull(cwd, rev, next, seen, depth + 1, asBuffer, wantTree);
   if (resolved === null) throw new Error(`Broken symlinked config: ${c} -> ${next}`);
   return resolved;
 };
@@ -375,6 +378,10 @@ function extractProdDiffSections(diff, readBaseHead) {
   }
   return chunks.filter(Boolean).join("\n");
 }
+function matchesDiffToken(tok, diffHunkText) {
+  const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), re = new RegExp(`${/^[A-Za-z0-9_]/.test(tok) ? "(?:^|[^A-Za-z0-9_])" : ""}${esc}${/[A-Za-z0-9_]$/.test(tok) ? "(?:$|[^A-Za-z0-9_])" : ""}`);
+  return re.test(diffHunkText) || re.test(splitSubwords(diffHunkText));
+}
 function matchesChecklistTrigger(trig, changedFiles, diffHunkText) {
   if (changedFiles.some((f) => globToRegExp(trig).test(f.replaceAll("\\", "/")))) return true;
   if (trig.includes("/") || trig.includes("*")) return false;
@@ -564,7 +571,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
     return isHarmlessMarkdownChange(rel, baseText, headText);
   }));
   const triggeredDomains = harmless ? [] : detectDomains(changedFiles, diffHunkText);
-  const matchedPackObjects = (!harmless && pack) ? pack.specialistRoles.filter((r) => r.triggerPaths.some((p) => changedFiles.some((f) => packGlobToRegExp(p).test(f.replaceAll("\\", "/")))) || r.triggerTokens.some((t) => matchesChecklistTrigger(t, [], diffHunkText))) : [];
+  const matchedPackObjects = (!harmless && pack) ? pack.specialistRoles.filter((r) => r.triggerPaths.some((p) => changedFiles.some((f) => packGlobToRegExp(p).test(f.replaceAll("\\", "/")))) || r.triggerTokens.some((t) => matchesDiffToken(t, diffHunkText))) : [];
   const baseShouldEscalate = followUp ? (touchesRiskyArea || prodLinesChanged > MAX_FOLLOW_UP_SINGLE_PROD_LINES) : effectiveBudget ? (touchesRiskyArea || prodLinesChanged > MAX_BUDGET_SINGLE_PROD_LINES) : (prodLinesChanged > 120 || touchesRiskyArea || triggeredDomains.length >= 2);
   const shouldEscalatePanel = baseShouldEscalate || (!followUp && !effectiveBudget && matchedPackObjects.length > 0);
   const rawBuiltIn = ["arch-correctness", ...(triggeredDomains.length > 0 ? triggeredDomains : baseShouldEscalate ? ["security-privacy"] : [])];
