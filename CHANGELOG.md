@@ -2,6 +2,15 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.33 (2026-12-15)
+- **Add shallow-clone protection, additive coverage gates, `--forge-provider` seam, and planted-fault safety canaries (Milestone `M1`).**
+  - **What:** Update `scripts/collect-metrics.mjs` to check `git rev-parse --is-shallow-repository` before running `git diff`, `git blame`, and `git rev-list` ancestry checks and return `status: "shallow_clone"` with `rate: null` on shallow checkouts.
+    Add additive `coverage` (`"complete" | "partial" | "unavailable"`), `unknownBecause` reason arrays, and top-level `coverageSummary` to all five metric sections, plus an executable `--forge-provider <script>` JSON hook (`{ prs, truncated }`) with `realpathSync` + regular-file validation, secret-redacted error diagnostics, and a 30-second timeout.
+    Add `scripts/run-canaries.mjs` (`npm run canaries`) to run four fast planted-fault safety canaries in `os.tmpdir()` (`canary-shallow-clone-metrics`, `canary-untrusted-secret-redaction`, `canary-symlink-and-outdir-containment`, and `canary-startup-budget-ceiling`), wire `checkRepo(..., { runSafetyCanaries })` in `scripts/check.mjs`, add `scripts/run-canaries.test.mjs` to `.github/workflows/check.yml`, update `docs/reference/application-checks.md`, and bump all `6` manifests to `0.5.33` while keeping `com.github.copilot/rules/core.mdc` and `dev-loop-context.md` untouched (`0` diff lines, `+0` startup bytes).
+  - **Why:** Shallow CI checkouts (`fetch-depth: 1`) caused `computeCodeSurvival`, `detectFixups`, and `verifyPrEvidence` to misclassify missing history, metric sections lacked machine-readable completeness markers, work forks on non-GitHub forges had no clean CLI adapter seam in `collect-metrics.mjs`, and `scripts/check.mjs` validated file syntax without running planted-fault guard checks.
+  - **Check:** Run `node scripts/check.mjs`, `npm run canaries`, and `npm test` (`scripts/collect-metrics.test.mjs`, `scripts/run-canaries.test.mjs`, `scripts/portability-contract.test.mjs`, and `tools/work-ledger/*.test.mjs`).
+    During the next weekly `infra-review`, verify that `dev-loop metrics --format json` reports `coverageSummary` cleanly and never inflates `durability.codeSurvival.rate` on shallow clones.
+
 ## 0.5.32 (2026-12-11)
 - **Add the deterministic slop-escape diff scanner (`scan-slop-escapes.mjs`), embed shadow-mode findings in Step-5 review packets, and upgrade `infra-review` Gate 5 to `GRADUATE_TO_CHECK` (Milestone `M1`).**
   - **What:** Add `skills/dev-loop/scripts/scan-slop-escapes.mjs` and repo-root wrapper `scripts/scan-slop-escapes.mjs` to scan added production code lines for `suppression-added`, `symptom-delay-hack`, `excuse-comment`, and `comment-bloat-block`, distinguish concrete external tracker or standard citations (`citedExternalRef: true`) from vague excuses, redact secrets, exit `0` in shadow mode, and exit `1` on uncited findings under `--strict`.
