@@ -1321,6 +1321,100 @@ test("M3-CCR5-PACK: recognizes arrow-function regex literals before hex tokens a
   assert.ok(!badJsonErr.join("").includes("AbCd1234"), `leaked JSON excerpt secret on CLI stderr: ${badJsonErr.join("")}`);
 });
 
+test("M3-CCR6-PACK: short unquoted credential redaction and validator BASH_ENV / preload sanitization", async (t) => {
+  await t.test("1. redacts short unquoted labeled credentials while preserving Bearer/Basic schemes", (st) => {
+    const { repoDir } = makeTempRepo(st);
+    mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+    writeFileSync(
+      join(repoDir, ".dev-loop", "pack.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          packId: "ccr6-short-sec",
+          version: "1.0.0",
+          bindings: {
+            connection: "host=db password=hunter2 mode=ro",
+            shortAuth: "Authorization: Bearer tok123",
+            shortBasic: "Authorization: Basic YWRtaW4=",
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const pack = loadProjectPack({ repoRoot: repoDir, skipLockVerify: true });
+    assert.equal(pack.bindings.connection, "host=db password=[REDACTED] mode=ro");
+    assert.equal(pack.bindings.shortAuth, "Authorization: Bearer [REDACTED]");
+    assert.equal(pack.bindings.shortBasic, "Authorization: Basic [REDACTED]");
+    assert.equal(sanitizeSecretText('{"conn":"host=db passwd=p@ss mode=ro"}'), '{"conn":"host=db passwd=[REDACTED] mode=ro"}');
+  });
+
+  await t.test("2. strips BASH_ENV and preload variables from command validators while preserving NODE_EXTRA_CA_CERTS", (st) => {
+    const { repoDir, outsideDir, baseSha } = makeTempRepo(st);
+    mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+    const markerPath = join(outsideDir, "bash-env-pwned.txt");
+    const envReportPath = join(outsideDir, "node-env-report.json");
+    const injectedSh = join(outsideDir, "injected-bash-env.sh");
+    writeFileSync(injectedSh, `printf 'injected' > "${markerPath}"\n`, "utf8");
+    writeFileSync(join(repoDir, ".dev-loop", "check.sh"), "#!/usr/bin/env bash\nexit 0\n", "utf8");
+    writeFileSync(
+      join(repoDir, ".dev-loop", "check-env.mjs"),
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(envReportPath)}, JSON.stringify({
+  ca: process.env.NODE_EXTRA_CA_CERTS ?? null,
+  nodeOpts: process.env.NODE_OPTIONS ?? null,
+  bashEnv: process.env.BASH_ENV ?? null,
+}));
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, ".dev-loop", "pack.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          packId: "ccr6-env",
+          version: "1.0.0",
+          validators: [
+            { id: "bash-val", kind: "command", mode: "strict", argv: ["bash", ".dev-loop/check.sh"] },
+            { id: "node-val", kind: "command", mode: "strict", argv: [process.execPath, ".dev-loop/check-env.mjs"] },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writePackLock({ repoRoot: repoDir });
+
+    const prevBashEnv = process.env.BASH_ENV;
+    const prevCa = process.env.NODE_EXTRA_CA_CERTS;
+    const prevOpts = process.env.NODE_OPTIONS;
+    process.env.BASH_ENV = injectedSh;
+    process.env.NODE_EXTRA_CA_CERTS = "/etc/ssl/certs/corp-ca.pem";
+    process.env.NODE_OPTIONS = "--title=stripped-in-validator";
+    st.after(() => {
+      if (prevBashEnv === undefined) delete process.env.BASH_ENV;
+      else process.env.BASH_ENV = prevBashEnv;
+      if (prevCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+      else process.env.NODE_EXTRA_CA_CERTS = prevCa;
+      if (prevOpts === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = prevOpts;
+    });
+
+    const res = runPackValidators({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+    assert.equal(res.blockingCount, 0);
+    let markerExists = false;
+    try { statSync(markerPath); markerExists = true; } catch {}
+    assert.equal(markerExists, false, "BASH_ENV executed an unhashed external script before validated bash script");
+    const envReport = JSON.parse(readFileSync(envReportPath, "utf8"));
+    assert.equal(envReport.ca, "/etc/ssl/certs/corp-ca.pem");
+    assert.equal(envReport.nodeOpts, null);
+    assert.equal(envReport.bashEnv, null);
+  });
+});
+
 
 
 
