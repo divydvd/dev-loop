@@ -1432,14 +1432,21 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   writeFileSync(join(realRepoDir, "Makefile"), "check:\n\t@true\n", "utf8");
   writeFileSync(join(realRepoDir, "Rules.mk"), "check:\n\t@true\n", "utf8");
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@true\n", "utf8");
+  mkdirSync(join(realRepoDir, "other/nested"), { recursive: true });
+  mkdirSync(join(realRepoDir, "other/wt"), { recursive: true });
+  writeFileSync(join(realRepoDir, "other/wt/wtfile.txt"), "wt ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/DotRules.mk"), "check:\n\t@true\n", "utf8");
   symlinkSync(realOutsideDir, join(realRepoDir, "link"));
   symlinkSync(realOutsideDir, join(realRepoDir, "sub/sublink"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "other/nested/sublink2"));
 
   for (const badArgv of [
     ["git", `--git-dir=${join(realOutsideDir, "repo.git")}`, "diff", "--check"],
     ["git", "--git-dir", join(realOutsideDir, "repo.git"), "diff", "--check"],
     ["git", `--git-dir=${join(realRepoDir, "link/repo.git")}`, "diff", "--check"],
     ["git", "--git-dir=link/repo.git", "diff", "--check"],
+    ["git", "--git-dir=link//repo.git", "status"],
+    ["git", "--git-dir=link/./repo.git", "status"],
     ["git", "-C", realOutsideDir, "status"],
     ["git", `-C${realOutsideDir}`, "status"],
     ["git", "-Clink", "status"],
@@ -1449,6 +1456,9 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "-Csub", "diff", "sublink/secret.txt"],
     ["git", "--work-tree=sub", "hash-object", "link/secret.txt"],
     ["git", "--work-tree=sub", "diff", "sublink/secret.txt"],
+    ["git", "--work-tree=sublink", "-C", "sub", "status"],
+    ["git", "-C", "other", "--work-tree=sublink2", "-C", "nested", "status"],
+    ["git", "--work-tree=sublink", "hash-object", "secret.txt", "-C", "sub"],
     ["git", "--git-dir=sublink/repo.git", "-C", "sub", "diff", "--check"],
     ["git", "--git-dir=~/outside/repo.git", "status"],
     ["git", "--git-dir=\\\\evil.host\\share\\repo.git", "status"],
@@ -1458,9 +1468,12 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["git", "-C../outside", "status"],
     ["git", "../outside"],
     ["git", "--git-dir=../outside", "status"],
+    ["git", "diff", ":(exclude)../outside"],
     ["git", "diff", join(realOutsideDir, "secret.txt")],
     ["git", "diff", "--", join(realOutsideDir, "secret.txt")],
     ["git", "diff", "link/secret.txt"],
+    ["git", "diff", "link/./secret.txt"],
+    ["git", "diff", "link//secret.txt"],
     ["git", "diff", "link/*.txt"],
     ["git", "--config-env=core.hooksPath=EVIL_HOOKS", "status"],
     ["git", "ls-remote", `file://${join(realOutsideDir, "repo.git")}`],
@@ -1488,27 +1501,36 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
 
   rmSync(join(realRepoDir, "link"));
   rmSync(join(realRepoDir, "sub/sublink"));
+  rmSync(join(realRepoDir, "other/nested/sublink2"));
   rmSync(join(realRepoDir, ".dev-loop/bad-bare.json"));
 
-  assert.throws(
-    () =>
-      loadProjectPack({
-        repoRoot: realRepoDir,
-        readFileAtRev: (rel) => {
-          if (rel === ".dev-loop/pack.json") {
-            return JSON.stringify({
-              schemaVersion: 1,
-              packId: "rev-wt-escape",
-              version: "1.0.0",
-              validators: [{ id: "wt-link", kind: "command", mode: "strict", argv: ["git", "--work-tree=sub", "hash-object", "link/secret.txt"] }],
-            });
-          }
-          if (rel.startsWith("link/") || rel === "link") throw new Error("Symlinked config escapes --repo-root: link");
-          return null;
-        },
-      }),
-    (err) => err?.exitCode === 2 && /escapes --repo-root/i.test(err.message),
-  );
+  for (const revArgv of [
+    ["git", "--work-tree=sub", "hash-object", "link/secret.txt"],
+    ["git", "diff", "link/./secret.txt"],
+    ["git", "--git-dir=link//repo.git", "status"],
+    ["git", "--work-tree=sublink", "-C", "sub", "status"],
+  ]) {
+    assert.throws(
+      () =>
+        loadProjectPack({
+          repoRoot: realRepoDir,
+          readFileAtRev: (rel) => {
+            if (rel === ".dev-loop/pack.json") {
+              return JSON.stringify({
+                schemaVersion: 1,
+                packId: "rev-wt-escape",
+                version: "1.0.0",
+                validators: [{ id: "wt-link", kind: "command", mode: "strict", argv: revArgv }],
+              });
+            }
+            if (rel.startsWith("link/") || rel === "link" || rel.startsWith("sub/sublink")) throw new Error(`Symlinked config escapes --repo-root: ${rel}`);
+            return null;
+          },
+        }),
+      (err) => err?.exitCode === 2 && /escapes --repo-root/i.test(err.message),
+      `expected rev containment rejection for ${JSON.stringify(revArgv)}`,
+    );
+  }
 
   writeFileSync(
     join(realRepoDir, ".dev-loop/make-pack.json"),
@@ -1519,6 +1541,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
       validators: [
         { id: "make-def", kind: "command", mode: "strict", argv: ["make", "-f", "Makefile", "-C", "sub", "check"] },
         { id: "make-att", kind: "command", mode: "strict", argv: ["make", "-fRules.mk", "check"] },
+        { id: "make-dot", kind: "command", mode: "strict", argv: ["make", "-f", "./sub//DotRules.mk", "check"] },
+        { id: "wt-def-hash", kind: "command", mode: "strict", argv: ["git", "--work-tree=wt", "hash-object", "wtfile.txt", "-C", "other"] },
       ],
     }),
     "utf8",
@@ -1526,6 +1550,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   const makeLocked = writePackLock({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json" });
   assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/Makefile"), "deferred -C sub must hash sub/Makefile");
   assert.ok(Object.hasOwn(makeLocked.lock.files, "Rules.mk"), "attached -fRules.mk must hash Rules.mk");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "sub/DotRules.mk"), "internal ./ and // must normalize and hash sub/DotRules.mk");
+  assert.ok(Object.hasOwn(makeLocked.lock.files, "other/wt/wtfile.txt"), "--work-tree=wt before -C other must hash other/wt/wtfile.txt");
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@false\n", "utf8");
   assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, packPath: ".dev-loop/make-pack.json", requireLock: true }), /mismatch/i);
   writeFileSync(join(realRepoDir, "sub/Makefile"), "check:\n\t@true\n", "utf8");
