@@ -591,3 +591,125 @@ test("M3-SJ: deterministic lock key order, raw byte hashing, spaced/preload argv
   );
   assert.ok(Date.now() - t0 < 1200, "expected SIGKILL to enforce bounded validator deadline even when child ignores SIGTERM");
 });
+
+test("M3-CCR1: extensionless interpreter entry points, non-string secret bindings, CSS url() comments, hostile git diff config, and ++ hunk lines", (t) => {
+  const { repoDir, outsideDir, baseSha } = makeTempRepo(t);
+
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  mkdirSync(join(repoDir, "src/ui"), { recursive: true });
+  writeFileSync(join(outsideDir, "evil-entry"), "process.exit(0);\n", "utf8");
+  symlinkSync(join(outsideDir, "evil-entry"), join(repoDir, "check-escape"));
+
+  // 1a. Extensionless interpreter entry point symlink escape must fail containment
+  writeFileSync(
+    join(repoDir, ".dev-loop/escape-pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "escape-pack",
+      version: "1.0.0",
+      validators: [{ id: "extless-escape", kind: "command", argv: ["node", "check-escape"] }],
+    }),
+    "utf8",
+  );
+  assert.throws(
+    () => loadProjectPack({ repoRoot: repoDir, packPath: ".dev-loop/escape-pack.json" }),
+    /escape|symlink|regular file/i,
+  );
+
+  // 1b & 2. Extensionless repo-root entry point is hashed in pack.lock.json, and numeric/boolean secret bindings are redacted
+  writeFileSync(join(repoDir, "check"), "process.exit(0);\n", "utf8");
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "ccr-pack",
+      version: "1.0.0",
+      bindings: {
+        password: 12345678,
+        apiToken: 999999,
+        clientSecret: true,
+        retryCount: 3,
+      },
+      validators: [
+        { id: "extless-cmd", kind: "command", argv: ["node", "check"] },
+        { id: "ui-tokens", kind: "design-token-literals", mode: "strict", includePaths: ["src/ui/**"] },
+      ],
+    }),
+    "utf8",
+  );
+  const { lock } = writePackLock({ repoRoot: repoDir });
+  assert.ok(Object.hasOwn(lock.files, "check"), "extensionless interpreter entry script must be hashed in pack.lock.json");
+
+  const loaded = loadProjectPack({ repoRoot: repoDir, requireLock: true });
+  assert.equal(loaded.bindings.password, "[REDACTED]");
+  assert.equal(loaded.bindings.apiToken, "[REDACTED]");
+  assert.equal(loaded.bindings.clientSecret, "[REDACTED]");
+  assert.equal(loaded.bindings.retryCount, 3);
+
+  // Tampering with extensionless 'check' invalidates --require-lock
+  writeFileSync(join(repoDir, "check"), "process.exit(1);\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: repoDir, requireLock: true }), /digest|lock/i);
+  writeFileSync(join(repoDir, "check"), "process.exit(0);\n", "utf8");
+
+  // 3, 4, 5. CSS unquoted url(https://...), hostile git diff config, and ++ / ++ space hunk lines
+  writeFileSync(
+    join(repoDir, "src/ui/Card.css"),
+    [
+      ".card { background: url(https://cdn.example/a.png); padding: 14px; color: #abcdef; }",
+      "/* Intentional upstream exception: https://figma.com/file/777 */",
+      ".waived { margin: 18px; }",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, "src/ui/Counter.tsx"),
+    [
+      "let counter = 0;",
+      "export function bump() {",
+      "  return counter;",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  git(repoDir, ["add", "src/ui/Counter.tsx"]);
+  git(repoDir, ["commit", "-q", "-m", "seed Counter.tsx"]);
+  const counterBaseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // Apply hostile git diff config in repo
+  git(repoDir, ["config", "color.ui", "always"]);
+  git(repoDir, ["config", "color.diff", "always"]);
+  git(repoDir, ["config", "diff.mnemonicPrefix", "true"]);
+  git(repoDir, ["config", "diff.interHunkContext", "3"]);
+
+  // Modify tracked Counter.tsx with ++counter; and ++ counter; followed by a raw hex literal
+  writeFileSync(
+    join(repoDir, "src/ui/Counter.tsx"),
+    [
+      "let counter = 0;",
+      "export function bump() {",
+      "++counter;",
+      "++ counter;",
+      "const rawColor = '#fedcba';",
+      "  return rawColor + counter;",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const res = runPackValidators({ repoRoot: repoDir, base: counterBaseSha, head: "WORKTREE", strict: true, requireLock: true });
+  const findings = res.results.find((r) => r.id === "ui-tokens").findings;
+  const css14 = findings.find((f) => f.file === "src/ui/Card.css" && f.literal === "14px");
+  const cssHex = findings.find((f) => f.file === "src/ui/Card.css" && f.literal === "#abcdef");
+  const cssWaived = findings.find((f) => f.file === "src/ui/Card.css" && f.literal === "18px");
+  const tsxHex = findings.find((f) => f.file === "src/ui/Counter.tsx" && f.literal === "#fedcba");
+
+  assert.ok(css14 && css14.severity === "blocking", "CSS 14px after url(https://...) must be caught as blocking");
+  assert.ok(cssHex && cssHex.severity === "blocking", "CSS #abcdef after url(https://...) must be caught as blocking");
+  assert.ok(cssWaived && cssWaived.citedExternalRef === true && cssWaived.severity === "advisory", "CSS /* https://... */ block comment still waives");
+  assert.ok(tsxHex && tsxHex.line === 5 && tsxHex.severity === "blocking", "Tracked diff under color.ui=always, mnemonicPrefix, and ++ lines must catch #fedcba at line 5");
+  void baseSha;
+});
+

@@ -2567,3 +2567,55 @@ test("36. M3-SJ: committed raw-byte pack lock check, ? pack glob matching, and t
   assert.match(tamperedRes.stderr, /digest|lock/i);
 });
 
+test("M3-CCR1: .dev-loop/tests and .dev-loop/generated stay non-exempt, and WORKTREE symlink targets of unlocked packs stay non-exempt", async (t) => {
+  const { isProductionFile } = await import("../skills/dev-loop/scripts/prepare-review-panel.mjs");
+  const { repoDir } = makeFixtureRepo(t, {
+    "AGENTS.md": "# Repo\n\n### Risky areas\n- `src/billing/**`\n\n### Review checklist\n- Check inputs.\n",
+    "docs/company-policy.md": "# Policy\n\nAlways recieve explicit audit receipts.\n",
+    ".dev-loop/tests/checks.md": "# Pack test notes\n\nAlways recieve explicit audit receipts.\n",
+    ".dev-loop/generated/checks.md": "# Pack generated notes\n\nAlways recieve explicit audit receipts.\n",
+  });
+
+  // Create intra-repo symlink .dev-loop/policy-link.md -> ../docs/company-policy.md with an UNLOCKED pack
+  symlinkSync("../docs/company-policy.md", join(repoDir, ".dev-loop/policy-link.md"));
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "symlink-worktree-pack",
+      version: "1.0.0",
+      specialistRoles: [
+        {
+          id: "audit-specialist",
+          focus: "Check audit receipts.",
+          triggerPaths: ["src/audit/**"],
+          checklistPath: ".dev-loop/policy-link.md",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add unlocked pack with symlinked checklist and .dev-loop subdirs"]);
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  assert.equal(isProductionFile(".dev-loop/tests/checks.md"), true);
+  assert.equal(isProductionFile(".dev-loop/generated/checks.md"), true);
+
+  // 1. Typo-only edit under .dev-loop/tests/checks.md or .dev-loop/generated/checks.md must NEVER route to exempt
+  const devLoopTestsTypoSha = writeAndCommit(repoDir, {
+    ".dev-loop/tests/checks.md": "# Pack test notes\n\nAlways receive explicit audit receipts.\n",
+  });
+  const devLoopTestsRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", devLoopTestsTypoSha, "--json"]).stdout);
+  assert.notEqual(devLoopTestsRes.mode, "exempt", ".dev-loop/tests/** must never qualify as exempt");
+  assert.equal(devLoopTestsRes.mode, "single");
+
+  // Reset back to baseSha and test WORKTREE typo edit on symlink target docs/company-policy.md
+  git(repoDir, ["checkout", "--detach", baseSha]);
+  writeFileSync(join(repoDir, "docs/company-policy.md"), "# Policy\n\nAlways receive explicit audit receipts.\n", "utf8");
+  const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.notEqual(wtRes.mode, "exempt", "WORKTREE edit to resolved symlink target of pack checklist must never qualify as exempt");
+  assert.equal(wtRes.mode, "single");
+});
+
+

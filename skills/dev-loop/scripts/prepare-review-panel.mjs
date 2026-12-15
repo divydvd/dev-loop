@@ -60,8 +60,9 @@ function isTestOrGeneratedFile(relPath) {
 }
 export function isProductionFile(relPath) {
   const p = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (/^\.dev-loop\//.test(p)) return true;
   if (isTestOrGeneratedFile(p)) return false;
-  if (/^(?:skills|com\.github\.copilot|hooks|\.claude-plugin|\.github|\.dev-loop)\//.test(p)) return true;
+  if (/^(?:skills|com\.github\.copilot|hooks|\.claude-plugin|\.github)\//.test(p)) return true;
   if (/^(?:plugin\.json|gemini-extension\.json|dev-loop-context\.md|GEMINI\.md|AGENTS\.md|CLAUDE\.md)$/.test(p) || /^scripts\/[^/]+\.(?:mjs|cjs|js|sh|py)$/.test(p)) return true;
   return !(/\.md$/i.test(p) || /^docs\//.test(p));
 }
@@ -554,7 +555,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const checklistLoaded = rawChecklistText !== null;
   const checklistRules = checklistLoaded ? parseReviewChecklist(rawChecklistText) : [];
   const pack = head === "WORKTREE" ? loadProjectPack({ repoRoot: realRepoRoot }) : loadProjectPack({ repoRoot: realRepoRoot, readFileAtRev: (rel) => gitConfigOrNull(realRepoRoot, resolvedHead, rel, opPaths, 0, true) });
-  if (pack) for (const rel of pack.referencedFiles) opPaths.add(rel);
+  if (pack) for (const rel of pack.referencedFiles) { opPaths.add(rel); if (head === "WORKTREE") { try { const r = realpathSync(join(realRepoRoot, rel)); if (isInsideOrEqual(realRepoRoot, r)) opPaths.add(relative(realRepoRoot, r).replaceAll("\\", "/")); } catch {} } }
   const packRoleById = new Map((pack?.specialistRoles ?? []).map((r) => [r.id, r]));
   const harmless = changedFiles.length === 0 || (!touchesRiskyArea && prodLinesChanged === 0 && changedFiles.every((rel) => {
     if (opPaths.has(rel)) return false;
