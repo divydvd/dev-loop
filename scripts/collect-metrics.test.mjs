@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -1316,7 +1316,7 @@ test("M1-T1: shallow clone refuses blame-backed survival and churn while preserv
       mergeCommit: { oid: shaHead },
       files: [{ path: "src/feature.js", additions: 2, deletions: 0 }, { path: "README.md", additions: 1, deletions: 0 }],
     };
-    const shallowEv = verifyPrEvidence(prAtShallowTip, { repo: "org/app", ledgerData: JSON.parse(execFileSync(process.execPath, ["-e", `import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(${JSON.stringify(join(ledgerDir, "ledger.json"))}, "utf8"));`], { encoding: "utf8" })), checkoutDir: shallowDir });
+    const shallowEv = verifyPrEvidence(prAtShallowTip, { repo: "org/app", ledgerData: JSON.parse(readFileSync(join(ledgerDir, "ledger.json"), "utf8")), checkoutDir: shallowDir });
     assert.equal(shallowEv.verified, null);
     assert.equal(shallowEv.status, "shallow_clone");
 
@@ -1513,9 +1513,110 @@ test("M1-T2: collectMetrics attaches additive coverage and unknownBecause across
     assert.ok(missingHeadRep.verification.unknownBecause.includes("commits_missing"));
     assert.equal(missingHeadRep.durableFirstPassYield.coverage, "partial");
     assert.ok(missingHeadRep.durableFirstPassYield.unknownBecause.includes("commits_missing"));
+
+    // CCR-R2-1: Empty commits[] or non-finite commit/createdAt dates stay out of commitInfoCount and mark autonomy commits_missing
+    const missingCommitMetaRep = collectMetrics({
+      repo: "org/app",
+      prs: [
+        basePrs[1],
+        { ...basePrs[1], number: 3, commits: [] },
+        { ...basePrs[1], number: 4, commits: [{ oid: sha2 }] },
+        { ...basePrs[1], number: 5, createdAt: "invalid-date", commits: [{ committedDate: "2026-11-10T08:55:00Z" }] },
+      ],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(missingCommitMetaRep.autonomy.commitInfoCount, 1);
+    assert.equal(missingCommitMetaRep.autonomy.firstPushGreenCount, 1);
+    assert.equal(missingCommitMetaRep.autonomy.firstPushGreenRate, 1);
+    assert.equal(missingCommitMetaRep.autonomy.coverage, "partial");
+    assert.ok(missingCommitMetaRep.autonomy.unknownBecause.includes("commits_missing"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(sessionsDir, { recursive: true, force: true });
+  }
+});
+
+test("M1-T2b: non-shallow blobless partial clone marks diff/rename/blame failures as commits_missing while full-clone deleted files stay complete and explicit-ref fix-ups survive", () => {
+  const delOrigin = initGitRepo();
+  const bloblessParent = makeTempDir("cov-blobless");
+  const bloblessDir = join(bloblessParent, "clone");
+  try {
+    mkdirSync(join(delOrigin, "src"), { recursive: true });
+    writeFileSync(join(delOrigin, "src/gone.js"), "export const a = 1;\nexport const b = 2;\n");
+    git(delOrigin, ["add", "src/gone.js"]);
+    git(delOrigin, ["commit", "-m", "feat: add gone (#10)"]);
+    const shaDel1 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    rmSync(join(delOrigin, "src/gone.js"));
+    writeFileSync(join(delOrigin, "src/live.js"), "export const live = 1;\nexport const live2 = 2;\n");
+    git(delOrigin, ["add", "-A"]);
+    git(delOrigin, ["commit", "-m", "feat: replace gone with live (#11)"]);
+    const shaDel2 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(delOrigin, "src/live.js"), "export const live = 99;\nexport const live2 = 2;\n");
+    git(delOrigin, ["add", "src/live.js"]);
+    git(delOrigin, ["commit", "-m", "fix: patch live (#12)"]);
+    const shaDel3 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    // Full clone: genuinely deleted src/gone.js must be status "ok", coverage "complete", 0/2 surviving
+    const fullDeletedSurvival = computeCodeSurvival(
+      [{ number: 10, mergedAt: "2026-10-20T10:00:00Z", headRefOid: shaDel1, mergeCommit: { oid: shaDel1 }, files: [{ path: "src/gone.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: delOrigin, targetRef: shaDel3 },
+    );
+    assert.equal(fullDeletedSurvival.status, "ok");
+    assert.equal(fullDeletedSurvival.coverage, "complete");
+    assert.deepEqual(fullDeletedSurvival.unknownBecause, []);
+    assert.equal(fullDeletedSurvival.addedLines, 2);
+    assert.equal(fullDeletedSurvival.survivingLines, 0);
+    assert.equal(fullDeletedSurvival.rate, 0);
+
+    // Non-shallow blobless clone: pre-populate shaDel2:src/live.js so numstat succeeds while shaDel3 blob stays missing, then delete origin!
+    git(delOrigin, ["config", "uploadpack.allowFilter", "true"]);
+    execFileSync("git", ["clone", "--no-checkout", "--filter=blob:none", `file://${delOrigin}`, bloblessDir], { env: cleanChildEnv(), stdio: "ignore" });
+    git(bloblessDir, ["cat-file", "-p", `${shaDel2}:src/live.js`]);
+    rmSync(delOrigin, { recursive: true, force: true });
+    assert.equal(isShallowCheckout(bloblessDir), false);
+
+    // 1) Blame/rename fails at targetRef shaDel3 because shaDel3:src/live.js blob is missing -> must NOT report complete 0% survival!
+    const bloblessBlameSurvival = computeCodeSurvival(
+      [{ number: 11, mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaDel2, mergeCommit: { oid: shaDel2 }, files: [{ path: "src/live.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: bloblessDir, targetRef: shaDel3 },
+    );
+    assert.equal(bloblessBlameSurvival.status, "commit_missing");
+    assert.equal(bloblessBlameSurvival.coverage, "unavailable");
+    assert.deepEqual(bloblessBlameSurvival.unknownBecause, ["commits_missing"]);
+    assert.equal(bloblessBlameSurvival.rate, null);
+
+    // 2) Diff fails when mergeSha blobs (shaDel1) were never fetched -> also commit_missing
+    const bloblessDiffSurvival = computeCodeSurvival(
+      [{ number: 10, mergedAt: "2026-10-20T10:00:00Z", headRefOid: shaDel1, mergeCommit: { oid: shaDel1 }, files: [{ path: "src/gone.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: bloblessDir, targetRef: shaDel3 },
+    );
+    assert.equal(bloblessDiffSurvival.status, "commit_missing");
+    assert.deepEqual(bloblessDiffSurvival.unknownBecause, ["commits_missing"]);
+
+    // 3) detectFixups retains explicit-reference fix-up (#13 -> #11) while flagging missing blobs on #12 (`diff -U0` / `blame -L` fails)
+    const bloblessFixups = detectFixups(
+      [
+        { number: 11, title: "feat: live", body: "", mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaDel2, mergeCommit: { oid: shaDel2 }, files: [{ path: "src/live.js", additions: 2, deletions: 0 }] },
+        { number: 12, title: "fix: patch live", body: "", mergedAt: "2026-10-22T10:00:00Z", headRefOid: shaDel3, mergeCommit: { oid: shaDel3 }, files: [{ path: "src/live.js", additions: 1, deletions: 1 }] },
+        { number: 13, title: "fix: explicit ref", body: "Fixes #11", mergedAt: "2026-10-23T10:00:00Z", headRefOid: shaDel3, mergeCommit: { oid: shaDel3 }, files: [{ path: "README.md", additions: 1, deletions: 0 }] },
+      ],
+      { repo: "org/app", checkoutDir: bloblessDir },
+    );
+    assert.equal(bloblessFixups.status, "commit_missing");
+    assert.equal(bloblessFixups.coverage, "partial");
+    assert.deepEqual(bloblessFixups.unknownBecause, ["commits_missing"]);
+    assert.deepEqual(bloblessFixups.fixupPrNumbers, [13]);
+    assert.deepEqual(bloblessFixups.details, [{ fixupPr: 13, targetPr: 11, method: "explicit_ref" }]);
+  } finally {
+    rmSync(delOrigin, { recursive: true, force: true });
+    rmSync(bloblessParent, { recursive: true, force: true });
   }
 });
 
@@ -1582,7 +1683,7 @@ test("M1-T3 & M1-T4: --forge-provider executes external provider script safely v
       { stdout: (l) => lines.push(l), stderr: (l) => errs.push(l) },
     );
     assert.equal(code, 0, `expected exit 0, got stderr: ${errs.join("\n")}`);
-    const receivedArgv = JSON.parse(execFileSync(process.execPath, ["-e", `import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(${JSON.stringify(argvLogPath)}, "utf8"));`], { encoding: "utf8" }));
+    const receivedArgv = JSON.parse(readFileSync(argvLogPath, "utf8"));
     assert.deepEqual(receivedArgv, [
       "--op",
       "merged-prs",

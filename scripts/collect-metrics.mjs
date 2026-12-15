@@ -89,16 +89,22 @@ function prCommitSet(checkoutDir, mergeSha) {
   return rev.ok ? new Set(rev.stdout.split(/\s+/).filter(Boolean)) : null;
 }
 function renameMapToTarget(checkoutDir, fromSha, targetRef) {
-  const map = new Map(), parts = runGit(checkoutDir, ["diff", "--no-ext-diff", "-M", "--diff-filter=R", "--name-status", "-z", fromSha, targetRef]).stdout.split("\0");
+  const res = runGit(checkoutDir, ["diff", "--no-ext-diff", "--no-textconv", "-M", "--diff-filter=R", "--name-status", "-z", fromSha, targetRef]);
+  if (!res.ok) return null;
+  const map = new Map(), parts = res.stdout.split("\0");
   for (let i = 0; i < parts.length - 2; i++) if (parts[i].startsWith("R")) { map.set(parts[i + 1], parts[i + 2]); i += 2; }
   return map;
 }
 function blameCountsAtRef(checkoutDir, ref, filePath, cache) {
   const key = `${ref}:${filePath}`;
   if (cache.has(key)) return cache.get(key);
+  const ls = runGit(checkoutDir, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", filePath]);
+  if (!ls.ok) { cache.set(key, null); return null; }
   const counts = new Map();
-  if (runGit(checkoutDir, ["cat-file", "-e", `${ref}:${filePath}`]).ok) {
-    for (const line of runGit(checkoutDir, ["blame", "--line-porcelain", ref, "--", filePath]).stdout.split(/\r?\n/)) {
+  if (/^\d+\s+blob\s/.test(ls.stdout)) {
+    const blame = runGit(checkoutDir, ["--literal-pathspecs", "blame", "--line-porcelain", ref, "--", filePath]);
+    if (!blame.ok) { cache.set(key, null); return null; }
+    for (const line of blame.stdout.split(/\r?\n/)) {
       const m = line.match(/^([0-9a-f]{40})\s+\d+\s+\d+/);
       if (m) counts.set(m[1], (counts.get(m[1]) || 0) + 1);
     }
@@ -115,21 +121,24 @@ export function computeCodeSurvival(prs, { checkoutDir, targetRef = "HEAD" } = {
   let totalAdded = 0, totalSurviving = 0;
   for (const pr of prs || []) {
     const mergeSha = pr?.mergeCommit?.oid || pr?.headRefOid, prShas = prCommitSet(checkoutDir, mergeSha);
-    if (!prShas) { perPr.push({ number: pr.number, status: "commit_missing", addedLines: 0, survivingLines: 0, rate: null }); continue; }
-    const renames = renameMapToTarget(checkoutDir, mergeSha, targetRef);
-    const tokens = runGit(checkoutDir, ["diff", "--no-ext-diff", "--numstat", "-z", `${mergeSha}^1`, mergeSha]).stdout.split("\0");
-    let prAdded = 0, prSurviving = 0;
+    const diff = prShas ? runGit(checkoutDir, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", `${mergeSha}^1`, mergeSha]) : { ok: false, stdout: "" };
+    if (!diff.ok) { perPr.push({ number: pr.number, status: "commit_missing", addedLines: 0, survivingLines: 0, rate: null }); continue; }
+    let prAdded = 0, prSurviving = 0, renames, failed = false;
+    const tokens = diff.stdout.split("\0");
     for (let ti = 0; ti < tokens.length - 1; ti++) {
       const [addStr, , inlinePath] = tokens[ti].split("\t");
       const path = inlinePath === "" ? ((ti += 2), tokens[ti]) : inlinePath;
       const added = Number(addStr);
       if (!Number.isFinite(added) || added <= 0 || !isProductionPath(path)) continue;
+      renames ??= renameMapToTarget(checkoutDir, mergeSha, targetRef);
+      const fileBlame = renames ? blameCountsAtRef(checkoutDir, targetRef, renames.get(path) || path, blameCache) : null;
+      if (!fileBlame) { failed = true; break; }
       prAdded += added;
-      const fileBlame = blameCountsAtRef(checkoutDir, targetRef, renames.get(path) || path, blameCache);
       let fileSurvived = 0;
       for (const sha of prShas) fileSurvived += fileBlame.get(sha) || 0;
       prSurviving += Math.min(added, fileSurvived);
     }
+    if (failed) { perPr.push({ number: pr.number, status: "commit_missing", addedLines: 0, survivingLines: 0, rate: null }); continue; }
     totalAdded += prAdded;
     totalSurviving += prSurviving;
     perPr.push({ number: pr.number, status: "ok", addedLines: prAdded, survivingLines: prSurviving, rate: prAdded > 0 ? prSurviving / prAdded : null });
@@ -178,15 +187,19 @@ export function detectFixups(prs, { repo = "", checkoutDir = null, windowDays = 
     const mergeSha = later?.mergeCommit?.oid || later?.headRefOid;
     if (!hasGit || shallow || !isBugfixPr || !mayTouchProd(later)) continue;
     if (!SHA_RE.test(String(mergeSha || "")) || !runGit(checkoutDir, ["rev-parse", "--verify", `${mergeSha}^1`]).ok) { missingCommit = true; continue; }
+    const diff = runGit(checkoutDir, ["diff", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U0", `${mergeSha}^1`, mergeSha]);
+    if (!diff.ok) { missingCommit = true; continue; }
     let currentFile = null;
-    for (const line of runGit(checkoutDir, ["diff", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "-U0", `${mergeSha}^1`, mergeSha]).stdout.split(/\r?\n/)) {
+    for (const line of diff.stdout.split(/\r?\n/)) {
       if (line.startsWith("--- a/")) currentFile = line.slice(6);
       else if (line.startsWith("--- /dev/null")) currentFile = null;
       else if (currentFile && isProductionPath(currentFile) && line.startsWith("@@ ")) {
         const hm = line.match(/^@@ -(\d+)(?:,(\d+))?\s+\+/);
         const start = Number(hm?.[1] || 0), count = hm?.[2] === undefined ? 1 : Number(hm[2]);
         if (start <= 0 || count <= 0) continue;
-        for (const bl of runGit(checkoutDir, ["blame", "-L", `${start},+${count}`, "--line-porcelain", `${mergeSha}^1`, "--", currentFile]).stdout.split(/\r?\n/)) {
+        const blame = runGit(checkoutDir, ["--literal-pathspecs", "blame", "-L", `${start},+${count}`, "--line-porcelain", `${mergeSha}^1`, "--", currentFile]);
+        if (!blame.ok) { missingCommit = true; continue; }
+        for (const bl of blame.stdout.split(/\r?\n/)) {
           const sm = bl.match(/^([0-9a-f]{40})\s+\d+\s+\d+/);
           const owner = sm ? shaOwner.get(sm[1]) : null;
           const ownerMs = owner ? Date.parse(owner.mergedAt || owner.createdAt || "") : NaN;
@@ -581,9 +594,10 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
     const route = classifyRoute(pr, { checkoutDir, unknownOut: routeNotes }), prodLines = productionLinesChanged(pr), ev = verifyPrEvidence(pr, { repo, ledgerData, checkoutDir });
     if (ev.verified !== null) { verifiableCount += 1; if (ev.verified) verifiedCount += 1; }
     let firstPushGreen = null;
-    if (Array.isArray(pr.commits) && pr.createdAt) {
+    const createdMs = Date.parse(pr?.createdAt || ""), commitMs = Array.isArray(pr?.commits) ? pr.commits.map((c) => Date.parse(c?.committedDate || c?.authoredDate || "")) : [];
+    if (Number.isFinite(createdMs) && commitMs.length > 0 && commitMs.every(Number.isFinite)) {
       commitInfoCount += 1;
-      firstPushGreen = pr.commits.filter((c) => Date.parse(c.committedDate || c.authoredDate || "") > Date.parse(pr.createdAt)).length === 0;
+      firstPushGreen = commitMs.every((ms) => ms <= createdMs);
       if (firstPushGreen) firstPushGreenCount += 1;
     }
     const sess = sessionAnalysis.perPr[pr.number] || { sessionId: null, sharedSession: false, attribution: sessionAnalysis.status === "ok" ? "unmatched_non_copilot_or_missing_session" : "unavailable", ...NULL_SESSION_METRICS };
@@ -642,21 +656,12 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
 
   const durabilityUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...(codeSurvival.unknownBecause || []), ...(fixupStatus === "shallow_clone" ? ["shallow_clone"] : fixupStatus === "blame_unavailable" ? ["checkout_unavailable"] : fixupStatus === "commit_missing" ? ["commits_missing"] : []), ...(fixupCohort.some((p) => Boolean(p?.filesTruncated)) ? ["files_truncated"] : [])]);
   const durabilityCoverage = truncated ? "unavailable" : durabilityUnknown.length === 0 ? "complete" : "partial";
-  const verificationUnknown = truncated ? ["prs_truncated"] : verificationStatus === "unavailable"
-    ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])])
-    : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(verifyShallow ? ["shallow_clone"] : []), ...(verifyNoCheckout ? ["checkout_unavailable"] : []), ...(!ledgerData && !allVerifiable ? ["ledger_unavailable"] : [])]);
+  const verificationUnknown = truncated ? ["prs_truncated"] : verificationStatus === "unavailable" ? uniqueSorted(["ledger_unavailable", ...(windowFilesTruncated ? ["files_truncated"] : [])]) : uniqueSorted([...(windowFilesTruncated ? ["files_truncated"] : []), ...(headMissingLocally ? ["commits_missing"] : []), ...(verifyShallow ? ["shallow_clone"] : []), ...(verifyNoCheckout ? ["checkout_unavailable"] : []), ...(!ledgerData && !allVerifiable ? ["ledger_unavailable"] : [])]);
   const verificationCoverage = truncated || verificationStatus === "unavailable" || ((verifyShallow || verifyNoCheckout) && verifiableCount === 0) ? "unavailable" : verificationUnknown.length === 0 ? "complete" : "partial";
-  const autonomyUnknown = truncated ? ["prs_truncated"] : uniqueSorted([
-    ...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []),
-    ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []),
-    ...(sessionAnalysis.status === "ok" && sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : []),
-    ...(commitInfoCount < windowPrs.length ? ["commits_missing"] : []),
-  ]);
+  const autonomyUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...(sessionAnalysis.status !== "ok" ? ["sessions_unavailable"] : []), ...(sessionAnalysis.status === "ok" && sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.status === "ok" && sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : []), ...(commitInfoCount < windowPrs.length ? ["commits_missing"] : [])]);
   const autonomyCoverage = truncated || (windowPrs.length > 0 && sessionAnalysis.status !== "ok" && commitInfoCount === 0) ? "unavailable" : autonomyUnknown.length === 0 ? "complete" : "partial";
   const yieldReasonMap = { prs_truncated: ["prs_truncated"], ledger_unavailable: ["ledger_unavailable"], shallow_clone: ["shallow_clone"], checkout_unavailable: ["checkout_unavailable"], blame_unavailable: ["checkout_unavailable"], commit_missing: ["commits_missing"], sessions_unavailable: ["sessions_unavailable"], unmatched_non_copilot_or_missing_session: ["sessions_unmatched"], no_attributed_sessions: ["sessions_shared"] };
-  const yieldUnknown = truncated ? ["prs_truncated"] : windowPrs.length === 0 ? [] : yieldStatus !== "ok"
-    ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...verificationUnknown])
-    : uniqueSorted([...verificationUnknown, ...(eligibleYieldCount < windowPrs.length ? [...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : [])] : [])]);
+  const yieldUnknown = truncated ? ["prs_truncated"] : windowPrs.length === 0 ? [] : yieldStatus !== "ok" ? uniqueSorted([...(yieldReasonMap[yieldStatus] || [yieldStatus]), ...verificationUnknown]) : uniqueSorted([...verificationUnknown, ...(eligibleYieldCount < windowPrs.length ? [...(sessionAnalysis.unmatchedPrNumbers.length > 0 ? ["sessions_unmatched"] : []), ...(sessionAnalysis.sharedPrNumbers.length > 0 ? ["sessions_shared"] : [])] : [])]);
   const yieldCoverage = truncated || (windowPrs.length > 0 && yieldStatus !== "ok") ? "unavailable" : yieldUnknown.length === 0 ? "complete" : "partial";
   const summaryUnknown = truncated ? ["prs_truncated"] : uniqueSorted([...durabilityUnknown, ...verificationUnknown, ...autonomyUnknown, ...yieldUnknown, ...Object.values(routeBuckets).flatMap((b) => b.unknownBecause || [])]);
   const summaryCoverage = truncated || [durabilityCoverage, verificationCoverage, autonomyCoverage, yieldCoverage].every((c) => c === "unavailable") ? "unavailable" : summaryUnknown.length === 0 ? "complete" : "partial";
