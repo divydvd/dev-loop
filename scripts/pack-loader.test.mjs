@@ -2664,12 +2664,28 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   writeFileSync(join(realRepoDir, "input.txt"), "curl-payload\n", "utf8");
   writeFileSync(join(realRepoDir, "hdr.txt"), "X-Test: 1\n", "utf8");
   writeFileSync(join(realRepoDir, "sub", "form.txt"), "form-payload\n", "utf8");
+  mkdirSync(join(realRepoDir, "upload1"), { recursive: true });
+  mkdirSync(join(realRepoDir, "uploada"), { recursive: true });
+  mkdirSync(join(realRepoDir, "upload01"), { recursive: true });
+  mkdirSync(join(realRepoDir, "up-a1"), { recursive: true });
+  mkdirSync(join(realRepoDir, "up-a2"), { recursive: true });
+  mkdirSync(join(realRepoDir, "up-b1"), { recursive: true });
+  writeFileSync(join(realRepoDir, "upload1/secret.txt"), "ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "uploada/secret.txt"), "ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "upload01/secret.txt"), "ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "up-a1/secret.txt"), "ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "up-a2/secret.txt"), "ok\n", "utf8");
+  writeFileSync(join(realRepoDir, "up-b1/secret.txt"), "ok\n", "utf8");
+  symlinkSync(realOutsideDir, join(realRepoDir, "upload2"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "uploadb"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "upload02"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "up-b2"));
   symlinkSync(realOutsideDir, join(realRepoDir, "at-escape"));
   symlinkSync(realOutsideDir, join(realRepoDir, "-at-escape"));
   symlinkSync(realOutsideDir, join(realRepoDir, "sub/at-cwd-escape"));
   writeFileSync(join(realRepoDir, "@at-escape"), "literal-at-file\n", "utf8");
   git(realRepoDir, ["rm", "-q", ".dev-loop/pack.lock.json"]);
-  git(realRepoDir, ["add", "--", "input.tar", "sub/inner.tar", "input.txt", "hdr.txt", "sub/form.txt", "at-escape", "-at-escape", "sub/at-cwd-escape", "@at-escape"]);
+  git(realRepoDir, ["add", "--", "input.tar", "sub/inner.tar", "input.txt", "hdr.txt", "sub/form.txt", "upload1/secret.txt", "uploada/secret.txt", "upload01/secret.txt", "up-a1/secret.txt", "up-a2/secret.txt", "up-b1/secret.txt", "upload2", "uploadb", "upload02", "up-b2", "at-escape", "-at-escape", "sub/at-cwd-escape", "@at-escape"]);
   git(realRepoDir, ["commit", "-q", "-m", "r11 fixtures"]);
 
   const r11EscapeArgvs = [
@@ -2695,6 +2711,18 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["curl", "--url-query=a[b]@/dev/null", "http://127.0.0.1:1"],
     ["curl", "--proxy-header", "@/dev/null", "http://127.0.0.1:1"],
     ["curl", "-T", "{input.txt,/dev/null}", "http://127.0.0.1:1"],
+    ["curl", "-T", "upload[1-2]/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-T", "upload[a-b]/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-sSTupload[01-02]/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "--upload-file={up-a,up-b}{1,2}/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-T", "upload[0-100]/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-T", "upload[bad]/secret.txt", "http://127.0.0.1:1"],
+    ["gh", "api", "gists", "-F", "files[note.txt][content]=@/dev/null"],
+    ["gh", "api", "gists", "-iF", "files[note.txt][content]=@at-escape/secret.txt"],
+    ["gh", "api", "gists", "--field=items[]=@/dev/null"],
+    ["gh", "api", "gists", "-Ffiles[x]=@-at-escape/secret.txt"],
+    ["gh", "secret", "set", "api", "-f", "/dev/null"],
+    ["gh", "-R", "api", "secret", "set", "FOO", "-f", "/dev/null"],
     ["curl", "--variable", "p=/dev/null", "http://127.0.0.1:1"],
     ["curl", "--expand-data", "ok", "http://127.0.0.1:1"],
     ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
@@ -2710,7 +2738,7 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     );
     assert.throws(
       () => loadProjectPack({ repoRoot: realRepoDir, requireLock: false }),
-      /escapes repository root|traversal|forbidden|symlink/i,
+      /escapes repository root|traversal|forbidden|symlink|curl glob/i,
       `expected R11 worktree rejection for ${JSON.stringify(badArgv)}`,
     );
   }
@@ -2721,6 +2749,10 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
     ["curl", "--data-urlencode", "a[b]@/dev/null", "http://127.0.0.1:1"],
     ["curl", "--data-urlencode=a[b]@at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["gh", "api", "gists", "-F", "files[note.txt][content]=@/dev/null"],
+    ["gh", "api", "gists", "--field=items[]=@at-escape/secret.txt"],
+    ["curl", "-T", "upload[1-2]/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "--upload-file={up-a,up-b}{1,2}/secret.txt", "http://127.0.0.1:1"],
   ]) {
     writeFileSync(
       join(realRepoDir, ".dev-loop", "pack.json"),
@@ -2737,15 +2769,25 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     );
     assert.throws(
       () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r11BadSha }),
-      /escapes repository root|traversal|forbidden|symlink/i,
+      /escapes repository root|traversal|forbidden|symlink|curl glob/i,
       `expected R11 revision rejection for ${JSON.stringify(revBadArgv)}`,
     );
   }
 
+  mkdirSync(join(realRepoDir, "up1"), { recursive: true });
+  mkdirSync(join(realRepoDir, "up2"), { recursive: true });
+  writeFileSync(join(realRepoDir, "up1/ok.txt"), "up1-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "up2/ok.txt"), "up2-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "ga1.txt"), "ga1-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "ga2.txt"), "ga2-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "gb1.txt"), "gb1-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "gb2.txt"), "gb2-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "gh-nested.txt"), "gh-nested-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/gh-arr.txt"), "gh-arr-v1\n", "utf8");
   writeFileSync(join(realRepoDir, "urlencode-sep.txt"), "ue-sep-v1\n", "utf8");
   writeFileSync(join(realRepoDir, "sub/urlencode-eq.txt"), "ue-eq-v1\n", "utf8");
   writeFileSync(join(realRepoDir, "urlquery.txt"), "uq-v1\n", "utf8");
-  git(realRepoDir, ["add", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt"]);
+  git(realRepoDir, ["add", "up1/ok.txt", "up2/ok.txt", "ga1.txt", "ga2.txt", "gb1.txt", "gb2.txt", "gh-nested.txt", "sub/gh-arr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt"]);
   git(realRepoDir, ["commit", "-q", "-m", "r12 urlencode fixtures"]);
 
   writeFileSync(
@@ -2759,6 +2801,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         { id: "tar-sub-at", kind: "command", argv: ["tar", "cCf", "sub", "-", "@inner.tar"], mode: "strict" },
         { id: "curl-at", kind: "command", argv: ["curl", "--data-binary=@input.txt", "-F", "f=@\"sub/form.txt\";headers=@hdr.txt;type=text/plain", "http://127.0.0.1:1"], mode: "strict" },
         { id: "curl-du", kind: "command", argv: ["curl", "--data-urlencode", "a[b]@urlencode-sep.txt", "--data-urlencode=c[d]@sub/urlencode-eq.txt", "--data-urlencode", "=lit@/dev/null", "--data-urlencode=email=u@/dev/null,x", "--url-query", "q[0]@urlquery.txt", "--url-query=+a[b]@/dev/null", "http://127.0.0.1:1"], mode: "strict" },
+        { id: "curl-up", kind: "command", argv: ["curl", "-T", "up[1-2]/ok.txt", "--upload-file={ga,gb}{1,2}.txt", "http://127.0.0.1:1"], mode: "strict" },
+        { id: "gh-fld", kind: "command", argv: ["gh", "api", "gists", "-F", "files[note.txt][content]=@gh-nested.txt", "--field=items[]=@sub/gh-arr.txt", "-f", "raw=@/dev/null"], mode: "strict" },
         { id: "cat-lit-at", kind: "command", argv: ["cat", "@at-escape"], mode: "strict" },
         { id: "git-rev-at", kind: "command", argv: ["git", "rev-parse", "@~1"], mode: "strict" },
       ],
@@ -2766,14 +2810,14 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     "utf8",
   );
   const r11Lock = writePackLock({ repoRoot: realRepoDir });
-  for (const r11Expected of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "@at-escape"]) {
+  for (const r11Expected of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "up1/ok.txt", "up2/ok.txt", "ga1.txt", "ga2.txt", "gb1.txt", "gb2.txt", "gh-nested.txt", "sub/gh-arr.txt", "@at-escape"]) {
     assert.ok(Object.hasOwn(r11Lock.lock.files, r11Expected), `R11 lock must hash ${r11Expected}`);
   }
   git(realRepoDir, ["add", ".dev-loop/pack.json", ".dev-loop/pack.lock.json"]);
   git(realRepoDir, ["commit", "-q", "-m", "r11 lock"]);
   const r11CleanSha = git(realRepoDir, ["rev-parse", "HEAD"]);
   assert.equal(prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r11CleanSha }).packId, "r11-valid");
-  for (const r11Key of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "@at-escape"]) {
+  for (const r11Key of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "up1/ok.txt", "up2/ok.txt", "ga1.txt", "ga2.txt", "gb1.txt", "gb2.txt", "gh-nested.txt", "sub/gh-arr.txt", "@at-escape"]) {
     const orig = readFileSync(join(realRepoDir, r11Key), "utf8");
     writeFileSync(join(realRepoDir, r11Key), `${orig}tampered\n`, "utf8");
     assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, `tampering ${r11Key} must fail R11 worktree lock check`);
