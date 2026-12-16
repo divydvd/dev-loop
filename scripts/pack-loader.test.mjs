@@ -2151,6 +2151,111 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   const r5Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
   const r5Panel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r5Sha });
   assert.equal(r5Panel.packId, "r5-valid");
+
+  // --- R6: absolute operands after -C, traditional tar clusters, and git --src-prefix/--dst-prefix ---
+  unlinkSync(join(realRepoDir, ".dev-loop", "pack.lock.json"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "escape-root-dir"));
+  symlinkSync(join(realOutsideDir, "secret.txt"), join(realRepoDir, "frontend", "escape-in-front.txt"));
+  for (const r6Bad of [
+    ["make", "-C", "frontend", "-f", join(realRepoDir, "Rules.mk"), "check"],
+    ["make", "-C", "frontend", "-C", join(realRepoDir, "escape-root-dir"), "check"],
+    ["tar", "cCf", "../outside", "-", "Rules.mk"],
+    ["tar", "cCf", "frontend", "-", "escape-in-front.txt"],
+    ["tar", "cCf", "frontend", "Rules.mk", "Rules.mk"],
+    ["tar", "cf", "../outside.tar", "README.md"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r6-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-r6", kind: "command", argv: r6Bad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      (err) => err?.exitCode === 2 && /escapes|\.\.|invalid|forbidden|symlink/i.test(err.message),
+      `expected R6 rejection for ${JSON.stringify(r6Bad)}`,
+    );
+  }
+
+  // Revision-mode rejection for absolute escaping symlink after -C and traditional tar cCf symlink escape
+  for (const r6RevBad of [
+    ["make", "-C", "frontend", "-f", join(realRepoDir, "Rules.mk"), "check"],
+    ["tar", "cCf", "frontend", "-", "escape-in-front.txt"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r6-rev-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-r6-rev", kind: "command", argv: r6RevBad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    git(realRepoDir, ["add", "-A"]);
+    git(realRepoDir, ["commit", "-q", "-m", "commit r6 bad pack"]);
+    const badSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(
+      () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: badSha }),
+      (err) => err?.exitCode === 2 && /escapes|symlink|forbidden/i.test(err.message),
+      `expected revision-mode R6 rejection for ${JSON.stringify(r6RevBad)}`,
+    );
+  }
+  unlinkSync(join(realRepoDir, "escape-root-dir"));
+  unlinkSync(join(realRepoDir, "frontend", "escape-in-front.txt"));
+
+  // Valid R6: absolute in-repo file after -C, traditional tar cCf, and git --src-prefix/--dst-prefix
+  writeFileSync(join(realRepoDir, "RealRoot.mk"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "frontend", "TarInput.txt"), "tar-ok\n", "utf8");
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "r6-valid",
+      version: "1.0.0",
+      validators: [
+        { id: "make-abs-after-c", kind: "command", argv: ["make", "-C", "frontend", "-f", join(realRepoDir, "RealRoot.mk"), "check"], mode: "strict" },
+        { id: "tar-trad-ccf", kind: "command", argv: ["tar", "cCf", "frontend", "/dev/null", "TarInput.txt"], mode: "strict" },
+      ],
+    }, null, 2),
+    "utf8",
+  );
+  // /dev/null is outside repoRoot and must be rejected on tar f; '-' (stdout) must be accepted
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir }), /escapes repository root/i);
+
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "r6-valid",
+      version: "1.0.0",
+      validators: [
+        { id: "make-abs-after-c", kind: "command", argv: ["make", "-C", "frontend", "-f", join(realRepoDir, "RealRoot.mk"), "check"], mode: "strict" },
+        { id: "tar-trad-ccf", kind: "command", argv: ["tar", "cCf", "frontend", "-", "TarInput.txt", "Rules.mk"], mode: "strict" },
+        { id: "git-diff-prefixes", kind: "command", argv: ["git", "diff", "--src-prefix=/before/", "--dst-prefix=/after/", "--check"], mode: "strict" },
+      ],
+    }, null, 2),
+    "utf8",
+  );
+  const r6Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r6Lock.lock.files, "RealRoot.mk"), "make -C frontend -f <repo>/RealRoot.mk must hash 'RealRoot.mk'");
+  assert.ok(!Object.hasOwn(r6Lock.lock.files, "frontend/RealRoot.mk"), "must not hash 'frontend/RealRoot.mk'");
+  assert.ok(Object.hasOwn(r6Lock.lock.files, "frontend/TarInput.txt"), "tar cCf frontend - TarInput.txt must hash 'frontend/TarInput.txt'");
+
+  writeFileSync(join(realRepoDir, "RealRoot.mk"), "check:\n\t@echo tampered\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, "tampering RealRoot.mk must invalidate lock");
+  writeFileSync(join(realRepoDir, "RealRoot.mk"), "check:\n\t@true\n", "utf8");
+
+  writeFileSync(join(realRepoDir, "frontend", "TarInput.txt"), "tampered\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, "tampering frontend/TarInput.txt must invalidate lock");
+  writeFileSync(join(realRepoDir, "frontend", "TarInput.txt"), "tar-ok\n", "utf8");
+
+  const r6Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r6Run.blockingCount, 0, JSON.stringify(r6Run.results));
 });
 
 
