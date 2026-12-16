@@ -2687,6 +2687,16 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["curl", "-F", "f=@input.txt,/dev/null", "http://127.0.0.1:1"],
     ["curl", "-F", "f=ok;headers=@/dev/null", "http://127.0.0.1:1"],
     ["curl", "--data-urlencode", "k@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode", "a[b]@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode=a[b]@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode", "a[b]@at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode=a[b]@at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "--url-query", "a[b]@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--url-query=a[b]@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--proxy-header", "@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-T", "{input.txt,/dev/null}", "http://127.0.0.1:1"],
+    ["curl", "--variable", "p=/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--expand-data", "ok", "http://127.0.0.1:1"],
     ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
     ["curl", "-d", "@-at-escape/secret.txt", "http://127.0.0.1:1"],
     ["curl", "-K", "input.txt", "http://127.0.0.1:1"],
@@ -2709,6 +2719,8 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["tar", "cf", "-", "@at-escape/secret.tar"],
     ["curl", "--data-binary=@/dev/null", "http://127.0.0.1:1"],
     ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode", "a[b]@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode=a[b]@at-escape/secret.txt", "http://127.0.0.1:1"],
   ]) {
     writeFileSync(
       join(realRepoDir, ".dev-loop", "pack.json"),
@@ -2718,12 +2730,23 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     git(realRepoDir, ["add", ".dev-loop/pack.json"]);
     git(realRepoDir, ["commit", "-q", "-m", "r11 rev bad"]);
     const r11BadSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r11-benign-worktree", version: "1.0.0" }, null, 2),
+      "utf8",
+    );
     assert.throws(
-      () => loadProjectPack({ repoRoot: realRepoDir, revision: r11BadSha, requireLock: false }),
+      () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r11BadSha }),
       /escapes repository root|traversal|forbidden|symlink/i,
       `expected R11 revision rejection for ${JSON.stringify(revBadArgv)}`,
     );
   }
+
+  writeFileSync(join(realRepoDir, "urlencode-sep.txt"), "ue-sep-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/urlencode-eq.txt"), "ue-eq-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "urlquery.txt"), "uq-v1\n", "utf8");
+  git(realRepoDir, ["add", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r12 urlencode fixtures"]);
 
   writeFileSync(
     join(realRepoDir, ".dev-loop", "pack.json"),
@@ -2735,6 +2758,7 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         { id: "tar-at", kind: "command", argv: ["tar", "cf", "-", "@-", "@input.tar"], mode: "strict" },
         { id: "tar-sub-at", kind: "command", argv: ["tar", "cCf", "sub", "-", "@inner.tar"], mode: "strict" },
         { id: "curl-at", kind: "command", argv: ["curl", "--data-binary=@input.txt", "-F", "f=@\"sub/form.txt\";headers=@hdr.txt;type=text/plain", "http://127.0.0.1:1"], mode: "strict" },
+        { id: "curl-du", kind: "command", argv: ["curl", "--data-urlencode", "a[b]@urlencode-sep.txt", "--data-urlencode=c[d]@sub/urlencode-eq.txt", "--data-urlencode", "=lit@/dev/null", "--data-urlencode=email=u@/dev/null,x", "--url-query", "q[0]@urlquery.txt", "--url-query=+a[b]@/dev/null", "http://127.0.0.1:1"], mode: "strict" },
         { id: "cat-lit-at", kind: "command", argv: ["cat", "@at-escape"], mode: "strict" },
         { id: "git-rev-at", kind: "command", argv: ["git", "rev-parse", "@~1"], mode: "strict" },
       ],
@@ -2742,18 +2766,24 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     "utf8",
   );
   const r11Lock = writePackLock({ repoRoot: realRepoDir });
-  for (const r11Expected of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "@at-escape"]) {
+  for (const r11Expected of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "@at-escape"]) {
     assert.ok(Object.hasOwn(r11Lock.lock.files, r11Expected), `R11 lock must hash ${r11Expected}`);
   }
   git(realRepoDir, ["add", ".dev-loop/pack.json", ".dev-loop/pack.lock.json"]);
   git(realRepoDir, ["commit", "-q", "-m", "r11 lock"]);
   const r11CleanSha = git(realRepoDir, ["rev-parse", "HEAD"]);
   assert.equal(prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r11CleanSha }).packId, "r11-valid");
-  for (const r11Key of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "@at-escape"]) {
+  for (const r11Key of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "urlencode-sep.txt", "sub/urlencode-eq.txt", "urlquery.txt", "@at-escape"]) {
     const orig = readFileSync(join(realRepoDir, r11Key), "utf8");
     writeFileSync(join(realRepoDir, r11Key), `${orig}tampered\n`, "utf8");
     assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, `tampering ${r11Key} must fail R11 worktree lock check`);
+    git(realRepoDir, ["add", "--", r11Key]);
+    git(realRepoDir, ["commit", "-q", "-m", `tamper ${r11Key}`]);
+    const tamperedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
     writeFileSync(join(realRepoDir, r11Key), orig, "utf8");
+    assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: tamperedSha }), /digest mismatch/i, `tampering ${r11Key} in git commit must fail prepareReviewPanel`);
+    git(realRepoDir, ["add", "--", r11Key]);
+    git(realRepoDir, ["commit", "-q", "-m", `restore ${r11Key}`]);
   }
 });
 
