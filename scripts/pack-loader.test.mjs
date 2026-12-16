@@ -2081,6 +2081,76 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   git(realRepoDir, ["commit", "-q", "-m", "tamper frontend/Makefile without updating lock"]);
   const r4TamperedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
   assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r4TamperedSha }), /digest mismatch/i);
+  writeFileSync(join(realRepoDir, "frontend/Makefile"), "check:\n\t@true\n", "utf8");
+
+  // R5: file-option operands resembling exempt flags (make -f --format=Rules.mk, after --) & make -C with unrelated escaping root symlink
+  unlinkSync(join(realRepoDir, ".dev-loop/pack.lock.json"));
+  symlinkSync(join(realOutsideDir, "secret.txt"), join(realRepoDir, "--format=Escape.mk"));
+  for (const badR5 of [
+    ["make", "-f", "--format=../outside.mk", "check"],
+    ["make", "--file", "--format=../outside.mk", "check"],
+    ["cat", "--", "--format=../outside.mk"],
+    ["make", "-f", "--format=Escape.mk", "check"],
+    ["make", "--file", "--format=Escape.mk", "check"],
+    ["make", "-f--format=Escape.mk", "check"],
+    ["cat", "--", "--format=Escape.mk"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop/pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r5-bad", version: "1.0.0", validators: [{ id: "bad", kind: "command", mode: "strict", argv: badR5 }] }, null, 2),
+      "utf8",
+    );
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir }), /escapes|traversal|forbidden/i, `expected R5 rejection for ${JSON.stringify(badR5)}`);
+  }
+  unlinkSync(join(realRepoDir, "--format=Escape.mk"));
+
+  writeFileSync(join(realRepoDir, "--format=Rules.mk"), "check:\n\t@true\n", "utf8");
+  writeFileSync(join(realRepoDir, "--regexp=Pat.txt"), "check\n", "utf8");
+  writeFileSync(join(realRepoDir, "frontend/Rules.mk"), "check:\n\t@true\n", "utf8");
+  unlinkSync(join(realRepoDir, "Rules.mk"));
+  symlinkSync(join(realOutsideDir, "secret.txt"), join(realRepoDir, "Rules.mk"));
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "r5-root-esc", version: "1.0.0", validators: [{ id: "bad-root", kind: "command", mode: "strict", argv: ["make", "-f", "Rules.mk", "check"] }] }, null, 2),
+    "utf8",
+  );
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir }), /escapes/i, "root make -f Rules.mk must still reject escaping root Rules.mk");
+
+  writeFileSync(
+    join(realRepoDir, ".dev-loop/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "r5-valid",
+      version: "1.0.0",
+      validators: [
+        { id: "make-fmt-sep", kind: "command", mode: "strict", argv: ["make", "-f", "--format=Rules.mk", "check"] },
+        { id: "make-fmt-long", kind: "command", mode: "strict", argv: ["make", "--file", "--format=Rules.mk", "check"] },
+        { id: "make-fmt-inline", kind: "command", mode: "strict", argv: ["make", "-f--format=Rules.mk", "check"] },
+        { id: "grep-rx-file", kind: "command", mode: "strict", argv: ["grep", "-f", "--regexp=Pat.txt", "frontend/Rules.mk"] },
+        { id: "make-c-after", kind: "command", mode: "strict", argv: ["make", "-C", "frontend", "-f", "Rules.mk", "check"] },
+        { id: "make-c-before", kind: "command", mode: "strict", argv: ["make", "-f", "Rules.mk", "-C", "frontend", "check"] },
+      ],
+    }, null, 2),
+    "utf8",
+  );
+  const r5Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r5Lock.lock.files, "--format=Rules.mk"), "make -f --format=Rules.mk must hash '--format=Rules.mk'");
+  assert.ok(Object.hasOwn(r5Lock.lock.files, "--regexp=Pat.txt"), "grep -f --regexp=Pat.txt must hash '--regexp=Pat.txt'");
+  assert.ok(Object.hasOwn(r5Lock.lock.files, "frontend/Rules.mk"), "make -C frontend -f Rules.mk must hash 'frontend/Rules.mk'");
+  assert.ok(!Object.hasOwn(r5Lock.lock.files, "Rules.mk"), "make -C frontend -f Rules.mk must not hash unused root Rules.mk");
+
+  writeFileSync(join(realRepoDir, "--format=Rules.mk"), "check:\n\t@echo tampered-fmt\n", "utf8");
+  assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, "tampering --format=Rules.mk must invalidate lock");
+  writeFileSync(join(realRepoDir, "--format=Rules.mk"), "check:\n\t@true\n", "utf8");
+
+  const r5Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r5Run.blockingCount, 0, JSON.stringify(r5Run.results));
+
+  git(realRepoDir, ["add", "-A"]);
+  git(realRepoDir, ["commit", "-q", "-m", "commit r5 valid pack with unrelated root Rules.mk symlink"]);
+  const r5Sha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  const r5Panel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r5Sha });
+  assert.equal(r5Panel.packId, "r5-valid");
 });
 
 
