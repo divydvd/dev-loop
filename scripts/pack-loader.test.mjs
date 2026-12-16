@@ -2657,6 +2657,104 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     git(realRepoDir, ["add", r10Key]);
     git(realRepoDir, ["commit", "-q", "-m", `restore ${r10Key}`]);
   }
+
+  // --- R11: command-specific @file / <file operands (bsdtar, curl, @argfile) vs literal @ filenames ---
+  writeFileSync(join(realRepoDir, "input.tar"), "tar-bytes\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub", "inner.tar"), "inner-tar-bytes\n", "utf8");
+  writeFileSync(join(realRepoDir, "input.txt"), "curl-payload\n", "utf8");
+  writeFileSync(join(realRepoDir, "hdr.txt"), "X-Test: 1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub", "form.txt"), "form-payload\n", "utf8");
+  symlinkSync(realOutsideDir, join(realRepoDir, "at-escape"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "-at-escape"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "sub/at-cwd-escape"));
+  writeFileSync(join(realRepoDir, "@at-escape"), "literal-at-file\n", "utf8");
+  git(realRepoDir, ["rm", "-q", ".dev-loop/pack.lock.json"]);
+  git(realRepoDir, ["add", "--", "input.tar", "sub/inner.tar", "input.txt", "hdr.txt", "sub/form.txt", "at-escape", "-at-escape", "sub/at-cwd-escape", "@at-escape"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r11 fixtures"]);
+
+  const r11EscapeArgvs = [
+    ["tar", "cf", "-", "@/dev/null"],
+    ["tar", "cf", "-", "--", "@/dev/null"],
+    ["tar", "cf", "-", "@../outside.tar"],
+    ["tar", "cf", "-", "@at-escape/secret.tar"],
+    ["tar", "cf", "-", "@-at-escape/secret.tar"],
+    ["tar", "cCf", "sub", "-", "@at-cwd-escape/secret.tar"],
+    ["curl", "--data-binary=@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-d", "@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-sSd@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-F", "f=@/dev/null;type=text/plain", "http://127.0.0.1:1"],
+    ["curl", "-F", "f=</dev/null;type=text/plain", "http://127.0.0.1:1"],
+    ["curl", "-F", "f=@input.txt,/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-F", "f=ok;headers=@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "--data-urlencode", "k@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-d", "@-at-escape/secret.txt", "http://127.0.0.1:1"],
+    ["curl", "-K", "input.txt", "http://127.0.0.1:1"],
+    ["javac", "@input.txt"],
+  ];
+  for (const badArgv of r11EscapeArgvs) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r11-bad", version: "1.0.0", validators: [{ id: "r11-v", kind: "command", argv: badArgv, mode: "strict" }] }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, requireLock: false }),
+      /escapes repository root|traversal|forbidden|symlink/i,
+      `expected R11 worktree rejection for ${JSON.stringify(badArgv)}`,
+    );
+  }
+  for (const revBadArgv of [
+    ["tar", "cf", "-", "@/dev/null"],
+    ["tar", "cf", "-", "@at-escape/secret.tar"],
+    ["curl", "--data-binary=@/dev/null", "http://127.0.0.1:1"],
+    ["curl", "-d", "@at-escape/secret.txt", "http://127.0.0.1:1"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({ schemaVersion: 1, packId: "r11-rev-bad", version: "1.0.0", validators: [{ id: "r11-rv", kind: "command", argv: revBadArgv, mode: "strict" }] }, null, 2),
+      "utf8",
+    );
+    git(realRepoDir, ["add", ".dev-loop/pack.json"]);
+    git(realRepoDir, ["commit", "-q", "-m", "r11 rev bad"]);
+    const r11BadSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, revision: r11BadSha, requireLock: false }),
+      /escapes repository root|traversal|forbidden|symlink/i,
+      `expected R11 revision rejection for ${JSON.stringify(revBadArgv)}`,
+    );
+  }
+
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "r11-valid",
+      version: "1.0.0",
+      validators: [
+        { id: "tar-at", kind: "command", argv: ["tar", "cf", "-", "@-", "@input.tar"], mode: "strict" },
+        { id: "tar-sub-at", kind: "command", argv: ["tar", "cCf", "sub", "-", "@inner.tar"], mode: "strict" },
+        { id: "curl-at", kind: "command", argv: ["curl", "--data-binary=@input.txt", "-F", "f=@\"sub/form.txt\";headers=@hdr.txt;type=text/plain", "http://127.0.0.1:1"], mode: "strict" },
+        { id: "cat-lit-at", kind: "command", argv: ["cat", "@at-escape"], mode: "strict" },
+        { id: "git-rev-at", kind: "command", argv: ["git", "rev-parse", "@~1"], mode: "strict" },
+      ],
+    }, null, 2),
+    "utf8",
+  );
+  const r11Lock = writePackLock({ repoRoot: realRepoDir });
+  for (const r11Expected of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "@at-escape"]) {
+    assert.ok(Object.hasOwn(r11Lock.lock.files, r11Expected), `R11 lock must hash ${r11Expected}`);
+  }
+  git(realRepoDir, ["add", ".dev-loop/pack.json", ".dev-loop/pack.lock.json"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r11 lock"]);
+  const r11CleanSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  assert.equal(prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r11CleanSha }).packId, "r11-valid");
+  for (const r11Key of ["input.tar", "sub/inner.tar", "input.txt", "sub/form.txt", "hdr.txt", "@at-escape"]) {
+    const orig = readFileSync(join(realRepoDir, r11Key), "utf8");
+    writeFileSync(join(realRepoDir, r11Key), `${orig}tampered\n`, "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, `tampering ${r11Key} must fail R11 worktree lock check`);
+    writeFileSync(join(realRepoDir, r11Key), orig, "utf8");
+  }
 });
 
 
