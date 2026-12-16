@@ -107,6 +107,7 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . -
 ## Reference and community
 
 - [Reference and Application Checks](docs/reference/application-checks.md) — host validation commands, [rule/check map](docs/reference/application-checks.md#rulecheck-map), benchmark tasks, and application-check matrices.
+- [Work Extensibility and Enterprise Blueprint](docs/reference/enterprise-blueprint.md) — `.dev-loop/pack.json` quickstart, non-GitHub `--forge-provider` adapter, static HTML dashboard, and atomic Git ref `CAS` fleet queue.
 - [Contributing Guide](CONTRIBUTING.md) — branch size limits, ASD-STE100 style, and verification commands (`node scripts/check.mjs`).
 - [Security Policy](SECURITY.md) — private vulnerability reporting instructions.
 - [Changelog](CHANGELOG.md) — release history with verification evidence for each change.
