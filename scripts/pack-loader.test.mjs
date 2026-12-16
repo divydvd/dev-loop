@@ -1799,7 +1799,7 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
         validators: [
           { id: "git-grep-nf", kind: "command", mode: "strict", argv: ["git", "grep", "-nfClusterPat.txt", "--", "Makefile"] },
           { id: "spaced-cat", kind: "command", mode: "strict", argv: ["cat", " spaced/target.txt"] },
-          { id: "revonly-arg", kind: "command", mode: "strict", argv: [process.execPath, "driver.mjs", "-Xrevisiononly/check.mjs"] },
+          { id: "revonly-arg", kind: "command", mode: "strict", argv: [process.execPath, "driver.mjs", "-X=revisiononly/check.mjs"] },
           { id: "pickaxe-s-att", kind: "command", mode: "strict", argv: ["git", "diff", "-S/api/", `${baseSha}..HEAD`] },
           { id: "pickaxe-g-att", kind: "command", mode: "strict", argv: ["git", "diff", "-G/api/", `${baseSha}..HEAD`] },
           { id: "pickaxe-us-att", kind: "command", mode: "strict", argv: ["git", "diff", "-uS/api/", `${baseSha}..HEAD`] },
@@ -2442,6 +2442,137 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     git(realRepoDir, ["add", "-f", expectedKey]);
     git(realRepoDir, ["commit", "-q", "-m", `restore ${expectedKey}`]);
   }
+
+  // R9 regressions: decoy clustered short options (cp -vt/outside), --cwd / --cwd= tracking, and separated git log -L
+  mkdirSync(join(realRepoDir, "t"), { recursive: true });
+  writeFileSync(join(realRepoDir, "t/outside"), "decoy\n", "utf8");
+  mkdirSync(join(realRepoDir, "sub2"), { recursive: true });
+  writeFileSync(join(realRepoDir, "sub/cwd-policy.txt"), "cwd-one\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub2/cwd-policy2.txt"), "cwd-two\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/line-policy.txt"), "alpha\nbeta\n", "utf8");
+  if (process.platform !== "win32") {
+    writeFileSync(join(realRepoDir, "sub/colon:policy.c"), "int main() {\n  return 0;\n}\n", "utf8");
+  }
+  git(realRepoDir, ["--literal-pathspecs", "add", "-A"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r9 decoy and fixtures"]);
+  const r9FixtureSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+
+  for (const r9DecoyBad of [
+    ["cp", "-vt/outside", "Makefile"],
+    ["unknowncmd", "-vt/outside", "Makefile"],
+    [process.execPath, "driver.mjs", "-vt/outside"],
+  ]) {
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r9-decoy-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-decoy", kind: "command", argv: r9DecoyBad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      /escapes repository root|forbidden|outside/i,
+      `expected worktree rejection for decoy cluster ${JSON.stringify(r9DecoyBad)}`,
+    );
+    git(realRepoDir, ["add", ".dev-loop/pack.json"]);
+    git(realRepoDir, ["commit", "-q", "-m", `r9 decoy ${r9DecoyBad[0]}`]);
+    const decoySha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(
+      () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: decoySha }),
+      /escapes repository root|forbidden|outside/i,
+      `expected revision rejection for decoy cluster ${JSON.stringify(r9DecoyBad)}`,
+    );
+  }
+  void r9FixtureSha;
+
+  symlinkSync(realOutsideDir, join(realRepoDir, "sub/cwd-escape"));
+  symlinkSync(realOutsideDir, join(realRepoDir, "sub/line-escape"));
+  for (const r9Bad of [
+    ["yarn", "--cwd", "sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["yarn", "--cwd=sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["pnpm", "--dir", "sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["pnpm", "--dir=sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["npm", "--prefix=sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["bun", "--cwd=sub", "run", "cwd-escape/evil.ts"],
+    ["git", "-C", "sub", "log", "-L", "1,2:line-escape/secret.txt"],
+    ["git", "-C", "sub", "log", "-uL", "1,2:line-escape/secret.txt"],
+    ["git", "-C", "sub", "log", "-L", ":main:line-escape/secret.txt"],
+    ["git", "log", "-L", `1,2:${join(realOutsideDir, "secret.txt")}`],
+    ["git", "log", "-L", "1,2:../outside"],
+    ["git", "log", "-L", "1,2"],
+  ]) {
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r9-cwd-line-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-r9", kind: "command", argv: r9Bad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      /escapes repository root|forbidden|outside|traversal|symlink|invalid -L/i,
+      `expected rejection for ${JSON.stringify(r9Bad)}`,
+    );
+  }
+  unlinkSync(join(realRepoDir, "sub/cwd-escape"));
+  unlinkSync(join(realRepoDir, "sub/line-escape"));
+
+  rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+  const r9Validators = [
+    { id: "yarn-cwd-sep", kind: "command", argv: ["yarn", "--cwd", "sub", "exec", "cat", "cwd-policy.txt"], mode: "strict" },
+    { id: "yarn-cwd-eq", kind: "command", argv: ["yarn", "--cwd=sub", "--cwd=sub2", "exec", "cat", "cwd-policy2.txt"], mode: "strict" },
+    { id: "git-log-l-sep", kind: "command", argv: ["git", "-C", "sub", "log", "-L", "1,2:line-policy.txt", "-n", "1"], mode: "strict" },
+    { id: "git-blame-l-rx", kind: "command", argv: ["git", "blame", "-L", "/alpha/,+1", "sub/line-policy.txt"], mode: "strict" },
+  ];
+  if (process.platform !== "win32") {
+    r9Validators.push(
+      { id: "git-log-l-func-colon", kind: "command", argv: ["git", "-C", "sub", "log", "-L", ":main:colon:policy.c", "-n", "1"], mode: "strict" },
+      { id: "git-log-l-att-colon", kind: "command", argv: ["git", "-C", "sub", "log", "-L/alpha/,+1:colon:policy.c", "-n", "1"], mode: "strict" },
+    );
+  }
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "r9-valid", version: "1.0.0", validators: r9Validators }, null, 2),
+    "utf8",
+  );
+  const r9Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r9Lock.lock.files, "sub/cwd-policy.txt"), "separated --cwd must hash sub/cwd-policy.txt");
+  assert.ok(Object.hasOwn(r9Lock.lock.files, "sub2/cwd-policy2.txt"), "equals --cwd= must hash sub2/cwd-policy2.txt");
+  assert.ok(Object.hasOwn(r9Lock.lock.files, "sub/line-policy.txt"), "separated git log -L must hash sub/line-policy.txt");
+  if (process.platform !== "win32") {
+    assert.ok(Object.hasOwn(r9Lock.lock.files, "sub/colon:policy.c"), "git log -L must hash colon-containing filename sub/colon:policy.c");
+  }
+  for (const r9Key of ["sub/cwd-policy.txt", "sub2/cwd-policy2.txt", "sub/line-policy.txt"]) {
+    const orig = readFileSync(join(realRepoDir, r9Key), "utf8");
+    writeFileSync(join(realRepoDir, r9Key), `${orig}tampered\n`, "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, `tampering ${r9Key} must fail lock check`);
+    writeFileSync(join(realRepoDir, r9Key), orig, "utf8");
+  }
+
+  rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+  const r9ExecValidators = [
+    { id: "git-log-l-sep-run", kind: "command", argv: ["git", "-C", "sub", "log", "-L", "1,2:line-policy.txt", "-n", "1"], mode: "strict" },
+    { id: "git-blame-l-rx-run", kind: "command", argv: ["git", "blame", "-L", "/alpha/,+1", "sub/line-policy.txt"], mode: "strict" },
+  ];
+  if (process.platform !== "win32") {
+    r9ExecValidators.push({ id: "git-log-l-func-run", kind: "command", argv: ["git", "-C", "sub", "log", "-L", ":main:colon:policy.c", "-n", "1"], mode: "strict" });
+  }
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({ schemaVersion: 1, packId: "r9-exec", version: "1.0.0", validators: r9ExecValidators }, null, 2),
+    "utf8",
+  );
+  writePackLock({ repoRoot: realRepoDir });
+  const r9Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
+  assert.equal(r9Run.blockingCount, 0, JSON.stringify(r9Run.results));
 });
 
 
