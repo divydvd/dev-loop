@@ -2339,6 +2339,109 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     git(realRepoDir, ["add", "-f", "RealRoot.mk"]);
     git(realRepoDir, ["commit", "-q", "-m", "restore RealRoot.mk"]);
   }
+
+  // --- R8: literal colon-prefixed -C / --work-tree dirs and --literal-pathspecs index objects before -- ---
+  if (process.platform !== "win32") {
+    mkdirSync(join(realRepoDir, "sub", "link"), { recursive: true });
+    writeFileSync(join(realRepoDir, "sub", "link", "secret.txt"), "safe-decoy\n", "utf8");
+    mkdirSync(join(realRepoDir, ":(top)sub"), { recursive: true });
+    symlinkSync(realOutsideDir, join(realRepoDir, ":(top)sub", "link"));
+    mkdirSync(join(realRepoDir, ":sub"), { recursive: true });
+    symlinkSync(realOutsideDir, join(realRepoDir, ":sub", "link"));
+
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    for (const r8DirBad of [
+      ["git", "-C", ":(top)sub", "hash-object", "link/secret.txt"],
+      ["git", "--work-tree=:(top)sub", "diff", "--", "link/secret.txt"],
+      ["git", "-C", ":sub", "hash-object", "link/secret.txt"],
+    ]) {
+      writeFileSync(
+        join(realRepoDir, ".dev-loop", "pack.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packId: "r8-dir-bad",
+          version: "1.0.0",
+          validators: [{ id: "bad-r8-dir", kind: "command", argv: r8DirBad, mode: "strict" }],
+        }, null, 2),
+        "utf8",
+      );
+      assert.throws(
+        () => loadProjectPack({ repoRoot: realRepoDir }),
+        /escapes repository root|forbidden|outside|traversal|symlink/i,
+        `expected worktree rejection for ${JSON.stringify(r8DirBad)}`,
+      );
+      git(realRepoDir, ["--literal-pathspecs", "add", "-A"]);
+      git(realRepoDir, ["commit", "-q", "-m", `r8 bad dir ${r8DirBad.join(" ")}`]);
+      const r8BadSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+      assert.throws(
+        () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r8BadSha }),
+        /escapes repository root|forbidden|outside|traversal|symlink/i,
+        `expected revision-mode rejection for ${JSON.stringify(r8DirBad)}`,
+      );
+    }
+    rmSync(join(realRepoDir, ":(top)sub"), { recursive: true, force: true });
+    rmSync(join(realRepoDir, ":sub"), { recursive: true, force: true });
+  }
+
+  rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+  for (const r8LitBad of [
+    ["git", "--literal-pathspecs", "show", ":Rules.mk"],
+    ["git", "--literal-pathspecs", "show", ":0:Rules.mk"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r8-lit-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-r8-lit", kind: "command", argv: r8LitBad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      /escapes repository root|forbidden|outside|traversal|symlink/i,
+      `expected worktree rejection for ${JSON.stringify(r8LitBad)}`,
+    );
+  }
+
+  for (const [r8LitForm, expectedKey] of [
+    [["git", "--literal-pathspecs", "show", ":RealRoot.mk"], "RealRoot.mk"],
+    [["git", "--literal-pathspecs", "show", ":0:RealRoot.mk"], "RealRoot.mk"],
+    [["git", "--literal-pathspecs", "-C", "frontend", "show", ":./TarInput.txt"], "frontend/TarInput.txt"],
+  ]) {
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r8-lit-lock",
+        version: "1.0.0",
+        validators: [
+          { id: "git-lit-idx", kind: "command", argv: r8LitForm, mode: "strict" },
+          { id: "git-lit-after-dd", kind: "command", argv: ["git", "--literal-pathspecs", "diff", "--", ":Rules.mk"], mode: "strict" },
+        ],
+      }, null, 2),
+      "utf8",
+    );
+    const r8Lock = writePackLock({ repoRoot: realRepoDir });
+    assert.ok(Object.hasOwn(r8Lock.lock.files, expectedKey), `${JSON.stringify(r8LitForm)} must hash '${expectedKey}'`);
+    git(realRepoDir, ["--literal-pathspecs", "add", "-A"]);
+    git(realRepoDir, ["commit", "-q", "-m", `r8 locked ${r8LitForm.join(" ")}`]);
+    const lockedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.equal(prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: lockedSha }).packId, "r8-lit-lock");
+
+    const orig = readFileSync(join(realRepoDir, expectedKey), "utf8");
+    writeFileSync(join(realRepoDir, expectedKey), `${orig}#tampered\n`, "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i);
+    git(realRepoDir, ["add", "-f", expectedKey]);
+    git(realRepoDir, ["commit", "-q", "-m", `r8 tampered ${expectedKey}`]);
+    const tamperedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: tamperedSha }), /digest mismatch/i);
+    writeFileSync(join(realRepoDir, expectedKey), orig, "utf8");
+    git(realRepoDir, ["add", "-f", expectedKey]);
+    git(realRepoDir, ["commit", "-q", "-m", `restore ${expectedKey}`]);
+  }
 });
 
 
