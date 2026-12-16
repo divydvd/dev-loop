@@ -2496,7 +2496,11 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
     ["yarn", "--cwd=sub", "exec", "cat", "cwd-escape/secret.txt"],
     ["pnpm", "--dir", "sub", "exec", "cat", "cwd-escape/secret.txt"],
     ["pnpm", "--dir=sub", "exec", "cat", "cwd-escape/secret.txt"],
-    ["npm", "--prefix=sub", "exec", "cat", "cwd-escape/secret.txt"],
+    ["npm", "--prefix=sub", "run", "check", "--", "cwd-escape/secret.txt"],
+    ["npm", "-C", "sub", "run", "check", "--", "cwd-escape/secret.txt"],
+    ["npm", "-C=sub", "run", "check", "--", "cwd-escape/secret.txt"],
+    ["npm", "-Csub", "run", "check", "--", "cwd-escape/secret.txt"],
+    ["npm", "-sC", "sub", "run", "check", "--", "cwd-escape/secret.txt"],
     ["bun", "--cwd=sub", "run", "cwd-escape/evil.ts"],
     ["git", "-C", "sub", "log", "-L", "1,2:line-escape/secret.txt"],
     ["git", "-C", "sub", "log", "-uL", "1,2:line-escape/secret.txt"],
@@ -2573,6 +2577,86 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
   writePackLock({ repoRoot: realRepoDir });
   const r9Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
   assert.equal(r9Run.blockingCount, 0, JSON.stringify(r9Run.results));
+
+  // R10 regressions: npm exec --prefix / -C runs in invocation root while npm -C / -C= / -sC / -Csub run executes in prefix dir
+  writeFileSync(join(realRepoDir, "npm-exec-policy.txt"), "root-exec-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/npm-exec-policy.txt"), "sub-decoy-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/npm-run-sep.txt"), "sub-run-sep-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/npm-run-eq.txt"), "sub-run-eq-v1\n", "utf8");
+  writeFileSync(join(realRepoDir, "sub/npm-run-att.txt"), "sub-run-att-v1\n", "utf8");
+  git(realRepoDir, ["add", "npm-exec-policy.txt", "sub/npm-exec-policy.txt", "sub/npm-run-sep.txt", "sub/npm-run-eq.txt", "sub/npm-run-att.txt"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r10 npm fixtures"]);
+
+  symlinkSync(realOutsideDir, join(realRepoDir, "root-npm-escape"));
+  for (const r10Bad of [
+    ["npm", "--prefix", "sub", "exec", "--", "cat", "root-npm-escape/secret.txt"],
+    ["npm", "-C", "sub", "exec", "--", "cat", "root-npm-escape/secret.txt"],
+    ["npm", "-C=sub", "exec", "--", "cat", "root-npm-escape/secret.txt"],
+    ["npm", "x", "--prefix", "sub", "--", "cat", "root-npm-escape/secret.txt"],
+    ["npx", "--prefix", "sub", "cat", "root-npm-escape/secret.txt"],
+    ["npx", "-C", "sub", "cat", "root-npm-escape/secret.txt"],
+    ["npm", "-w", "sub", "exec", "--", "cat", "npm-exec-policy.txt"],
+    ["npm", "--workspaces", "exec", "--", "cat", "npm-exec-policy.txt"],
+    ["npm", "explore", "pkg", "--", "cat", "npm-exec-policy.txt"],
+  ]) {
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r10-npm-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-npm", kind: "command", argv: r10Bad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      /escapes repository root|forbidden|outside|workspace/i,
+      `expected rejection for ${JSON.stringify(r10Bad)}`,
+    );
+  }
+  unlinkSync(join(realRepoDir, "root-npm-escape"));
+
+  rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+  writeFileSync(
+    join(realRepoDir, ".dev-loop", "pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "r10-npm-valid",
+      version: "1.0.0",
+      validators: [
+        { id: "npm-exec-prefix", kind: "command", argv: ["npm", "--prefix", "sub", "exec", "--", "cat", "npm-exec-policy.txt"], mode: "strict" },
+        { id: "npm-exec-loglevel", kind: "command", argv: ["npm", "--loglevel", "silent", "-C", "sub", "exec", "--", "cat", "npm-exec-policy.txt"], mode: "strict" },
+        { id: "npm-run-c-sep", kind: "command", argv: ["npm", "-C", "sub", "run", "check", "--", "npm-run-sep.txt"], mode: "strict" },
+        { id: "npm-run-c-eq", kind: "command", argv: ["npm", "-sC=sub", "run", "check", "--", "npm-run-eq.txt"], mode: "strict" },
+        { id: "npm-run-c-att", kind: "command", argv: ["npm", "-Csub", "run", "check", "--", "npm-run-att.txt"], mode: "strict" },
+      ],
+    }, null, 2),
+    "utf8",
+  );
+  const r10Lock = writePackLock({ repoRoot: realRepoDir });
+  assert.ok(Object.hasOwn(r10Lock.lock.files, "npm-exec-policy.txt"), "npm exec --prefix sub must hash root npm-exec-policy.txt");
+  assert.ok(!Object.hasOwn(r10Lock.lock.files, "sub/npm-exec-policy.txt"), "npm exec --prefix sub must not hash sub/npm-exec-policy.txt");
+  assert.ok(Object.hasOwn(r10Lock.lock.files, "sub/npm-run-sep.txt"), "npm -C sub run must hash sub/npm-run-sep.txt");
+  assert.ok(Object.hasOwn(r10Lock.lock.files, "sub/npm-run-eq.txt"), "npm -sC=sub run must hash sub/npm-run-eq.txt");
+  assert.ok(Object.hasOwn(r10Lock.lock.files, "sub/npm-run-att.txt"), "npm -Csub run must hash sub/npm-run-att.txt");
+  git(realRepoDir, ["add", ".dev-loop/pack.json", ".dev-loop/pack.lock.json"]);
+  git(realRepoDir, ["commit", "-q", "-m", "r10 lock"]);
+  const r10CleanSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+  assert.equal(prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r10CleanSha }).packId, "r10-npm-valid");
+  for (const r10Key of ["npm-exec-policy.txt", "sub/npm-run-sep.txt", "sub/npm-run-eq.txt", "sub/npm-run-att.txt"]) {
+    const orig = readFileSync(join(realRepoDir, r10Key), "utf8");
+    writeFileSync(join(realRepoDir, r10Key), `${orig}tampered\n`, "utf8");
+    assert.throws(() => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }), /digest mismatch/i, `tampering ${r10Key} must fail worktree lock check`);
+    git(realRepoDir, ["add", r10Key]);
+    git(realRepoDir, ["commit", "-q", "-m", `tamper ${r10Key}`]);
+    const r10TamperSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(() => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r10TamperSha }), /digest mismatch/i, `tampering ${r10Key} must fail revision lock check`);
+    writeFileSync(join(realRepoDir, r10Key), orig, "utf8");
+    git(realRepoDir, ["add", r10Key]);
+    git(realRepoDir, ["commit", "-q", "-m", `restore ${r10Key}`]);
+  }
 });
 
 
