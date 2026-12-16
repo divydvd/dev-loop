@@ -2256,6 +2256,89 @@ test("M3-CCR7-PACK: enforces repo containment on bare non-interpreter commands w
 
   const r6Run = runPackValidators({ repoRoot: realRepoDir, base: baseSha, head: "WORKTREE", strict: true, requireLock: true });
   assert.equal(r6Run.blockingCount, 0, JSON.stringify(r6Run.results));
+
+  // --- R7: Git short-form pathspecs (:path, ::path, :/:path, :!:path, :^:path) and index stage (:0:path) ---
+  unlinkSync(join(realRepoDir, ".dev-loop", "pack.lock.json"));
+  for (const r7Bad of [
+    ["git", "diff", "--", ":Rules.mk"],
+    ["git", "diff", "--", "::Rules.mk"],
+    ["git", "-C", "frontend", "diff", "--", ":/:Rules.mk"],
+    ["git", "diff", "--", ":!:Rules.mk"],
+    ["git", "diff", "--", ":^:Rules.mk"],
+    ["git", "-C", "frontend", "show", ":0:Rules.mk"],
+    ["git", "-C", "frontend", "show", ":Rules.mk"],
+  ]) {
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r7-bad",
+        version: "1.0.0",
+        validators: [{ id: "bad-r7", kind: "command", argv: r7Bad, mode: "strict" }],
+      }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir }),
+      /escapes repository root|forbidden|outside|traversal|symlink/i,
+      `expected worktree rejection for ${JSON.stringify(r7Bad)}`,
+    );
+    git(realRepoDir, ["add", "-A"]);
+    git(realRepoDir, ["commit", "-q", "-m", `r7 bad ${r7Bad.join(" ")}`]);
+    const r7BadSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(
+      () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: r7BadSha }),
+      /escapes repository root|forbidden|outside|traversal|symlink|lock/i,
+      `expected revision-mode rejection for ${JSON.stringify(r7Bad)}`,
+    );
+  }
+
+  for (const r7Form of [
+    ["git", "diff", "--", ":RealRoot.mk"],
+    ["git", "diff", "--", "::RealRoot.mk"],
+    ["git", "-C", "frontend", "diff", "--", ":/:RealRoot.mk"],
+    ["git", "-C", "frontend", "show", ":0:RealRoot.mk"],
+  ]) {
+    rmSync(join(realRepoDir, ".dev-loop", "pack.lock.json"), { force: true });
+    writeFileSync(
+      join(realRepoDir, ".dev-loop", "pack.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packId: "r7-lock",
+        version: "1.0.0",
+        validators: [
+          { id: "git-short-magic", kind: "command", argv: r7Form, mode: "strict" },
+          { id: "git-literal-colon", kind: "command", argv: ["git", "--literal-pathspecs", "diff", "--", ":Rules.mk"], mode: "strict" },
+        ],
+      }, null, 2),
+      "utf8",
+    );
+    const r7Lock = writePackLock({ repoRoot: realRepoDir });
+    assert.ok(Object.hasOwn(r7Lock.lock.files, "RealRoot.mk"), `${JSON.stringify(r7Form)} must hash 'RealRoot.mk'`);
+    git(realRepoDir, ["add", "-f", ".dev-loop/pack.json", ".dev-loop/pack.lock.json", "RealRoot.mk"]);
+    git(realRepoDir, ["commit", "-q", "-m", `r7 locked ${r7Form.join(" ")}`]);
+    const lockedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    const okPanel = prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: lockedSha });
+    assert.equal(okPanel.packId, "r7-lock");
+
+    writeFileSync(join(realRepoDir, "RealRoot.mk"), `check:\n\t@echo tampered-${r7Form.join("-")}\n`, "utf8");
+    assert.throws(
+      () => loadProjectPack({ repoRoot: realRepoDir, requireLock: true }),
+      /digest mismatch/i,
+      `worktree tamper must fail for ${JSON.stringify(r7Form)}`,
+    );
+    git(realRepoDir, ["add", "-f", "RealRoot.mk"]);
+    git(realRepoDir, ["commit", "-q", "-m", `r7 tampered ${r7Form.join(" ")}`]);
+    const tamperedSha = git(realRepoDir, ["rev-parse", "HEAD"]);
+    assert.throws(
+      () => prepareReviewPanel({ repoRoot: realRepoDir, base: baseSha, head: tamperedSha }),
+      /digest mismatch/i,
+      `revision tamper must fail for ${JSON.stringify(r7Form)}`,
+    );
+    writeFileSync(join(realRepoDir, "RealRoot.mk"), "check:\n\t@true\n", "utf8");
+    git(realRepoDir, ["add", "-f", "RealRoot.mk"]);
+    git(realRepoDir, ["commit", "-q", "-m", "restore RealRoot.mk"]);
+  }
 });
 
 
