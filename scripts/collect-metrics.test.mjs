@@ -1855,18 +1855,14 @@ test("attributes a PR from a large transcript without materializing the full log
   try {
     const url = "https://github.com/org/app/pull/70";
     const older = join(dir, "older"), large = join(dir, "large");
-    const message = (content) => JSON.stringify({ type: "assistant.message", data: { content } });
     for (const [path, date] of [[older, "2026-12-01"], [large, "2026-12-02"]]) {
       mkdirSync(path);
       writeFileSync(join(path, "workspace.yaml"), `repository: org/app\ncreated_at: ${date}\n`);
     }
-    writeFileSync(join(older, "events.jsonl"), message(`${url} ${url} ${url}`));
+    writeFileSync(join(older, "events.jsonl"), JSON.stringify({ type: "assistant.message", data: { content: `${url}1` } }));
     writeFileSync(join(large, "events.jsonl"), [
-      message(url),
       "\n".repeat(7 * 1024 * 1024),
-      message(`${url}1`),
-      '{"type":"assistant.turn_start"}',
-      message(url),
+      JSON.stringify({ type: "assistant.turn_start", data: { content: `${"x".repeat(2 * 64 * 1024)} ${url}` } }),
     ].join("\r\n"));
 
     const code = `
@@ -1879,6 +1875,43 @@ test("attributes a PR from a large transcript without materializing the full log
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
     assert.equal(result.sessionId, "large");
     assert.equal(result.modelCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PR attribution and metrics use the same bytes when a transcript grows", () => {
+  const dir = makeTempDir("growing-transcript");
+  try {
+    const url = "https://github.com/org/app/pull/";
+    const session = join(dir, "session");
+    const eventsPath = join(session, "events.jsonl");
+    mkdirSync(session);
+    writeFileSync(join(session, "workspace.yaml"), "repository: org/app\ncreated_at: 2026-12-01\n");
+    writeFileSync(eventsPath, `{"type":"assistant.turn_start","data":{"content":"${url}1"}}\n`);
+    const code = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { analyzeSessions } from ${JSON.stringify(new URL("./collect-metrics.mjs", import.meta.url).href)};
+      const path = process.argv[2];
+      const open = fs.openSync;
+      let opens = 0;
+      fs.openSync = (file, ...args) => {
+        if (file === path && ++opens === 2) {
+          fs.appendFileSync(path, '{"type":"assistant.turn_start","data":{"content":"${url}2"}}\\n');
+        }
+        return open(file, ...args);
+      };
+      syncBuiltinESMExports();
+      const prs = [1, 2].map((number) => ({ number, url: ${JSON.stringify(url)} + number }));
+      console.log(JSON.stringify(analyzeSessions(prs, { repo: "org/app", sessionsDir: process.argv[1] })));
+    `;
+    const result = JSON.parse(execFileSync(process.execPath, [
+      "--input-type=module", "--eval", code, dir, eventsPath,
+    ], { encoding: "utf8", env: cleanChildEnv() }));
+    assert.equal(result.perPr[1].attribution, "unique");
+    assert.equal(result.perPr[1].modelCalls, 1);
+    assert.deepEqual(result.unmatchedPrNumbers, [2]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

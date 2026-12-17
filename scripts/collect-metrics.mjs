@@ -349,12 +349,12 @@ function parseShellFooter(resText) {
   return /shell continues in background/i.test(resText) ? { shellId: null, state: "running" } : { shellId: null, state: null };
 }
 
-export function parseSessionEvents(eventsPath) {
+export function parseSessionEvents(eventsPath, snapshot) {
   let latestNanoAiu = null, modelCalls = 0, compactions = 0, totalReadChars = 0, duplicateReadChars = 0, ownerRepeatMessages = 0, seenKickoff = false;
   let sessionStartMs = null, sessionEndMs = null;
   const toolStarts = new Map(), seenReadsByPath = new Map(), openTurns = new Map(), openCompactions = new Map(), latestShellById = new Map(), allShellRuns = [], subagentBounds = new Map(), callIdByAgentId = new Map();
   const modelIvs = [], buildTestIvs = [], pollIvs = [], subagentIvs = [], ioOtherIvs = [], humanIvs = [], toolClockIvs = [];
-  for (const line of readJsonlLines(eventsPath)) {
+  for (const line of readJsonlLines(eventsPath, snapshot)) {
     if (!line.trim()) continue;
     let evt;
     try { evt = JSON.parse(line); } catch { continue; }
@@ -530,13 +530,15 @@ export function analyzeSessions(prs, { sessionsDir = null, repo = "", windowPrNu
     const candidates = matches.filter(({ mergedMs }) => !(Number.isFinite(mergedMs) && Number.isFinite(createdMs) && createdMs > mergedMs));
     if (!candidates.length) continue;
     const counts = candidates.map(() => 0);
-    for (const line of readJsonlLines(evPath)) {
+    // Both passes must read the same prefix of the append-only transcript.
+    const snapshot = statSync(evPath);
+    for (const line of readJsonlLines(evPath, snapshot)) {
       if (!line) continue;
       for (let i = 0; i < candidates.length; i++) {
         if (candidates[i].re.test(line)) counts[i] += 1;
       }
     }
-    const session = { id: ws.id || entry.name, eventsPath: evPath };
+    const session = { id: ws.id || entry.name, eventsPath: evPath, snapshot };
     for (let i = 0; i < candidates.length; i++) {
       const { number } = candidates[i];
       if (counts[i] <= (bestHits.get(number) || 0)) continue;
@@ -558,7 +560,7 @@ export function analyzeSessions(prs, { sessionsDir = null, repo = "", windowPrNu
         phaseTiming: summarizePrPhases(pr, null, "unmatched_non_copilot_or_missing_session") };
       continue;
     }
-    if (!sessionMetrics.has(chosen)) sessionMetrics.set(chosen, { id: chosen.id, ...parseSessionEvents(chosen.eventsPath) });
+    if (!sessionMetrics.has(chosen)) sessionMetrics.set(chosen, { id: chosen.id, ...parseSessionEvents(chosen.eventsPath, chosen.snapshot) });
     const s = sessionMetrics.get(chosen);
     mappedCount += 1; distinctSessions.set(s.id, s);
     if ((prsBySession.get(s.id)?.length || 0) > 1) {
