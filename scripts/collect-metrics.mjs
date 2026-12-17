@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
+import { readJsonlLines } from "./read-jsonl-lines.mjs";
 
 const DAY_MS = 86_400_000;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -349,12 +350,11 @@ function parseShellFooter(resText) {
 }
 
 export function parseSessionEvents(eventsPath) {
-  const lines = readFileSync(eventsPath, "utf8").split(/\r?\n/);
   let latestNanoAiu = null, modelCalls = 0, compactions = 0, totalReadChars = 0, duplicateReadChars = 0, ownerRepeatMessages = 0, seenKickoff = false;
   let sessionStartMs = null, sessionEndMs = null;
   const toolStarts = new Map(), seenReadsByPath = new Map(), openTurns = new Map(), openCompactions = new Map(), latestShellById = new Map(), allShellRuns = [], subagentBounds = new Map(), callIdByAgentId = new Map();
   const modelIvs = [], buildTestIvs = [], pollIvs = [], subagentIvs = [], ioOtherIvs = [], humanIvs = [], toolClockIvs = [];
-  for (const line of lines) {
+  for (const line of readJsonlLines(eventsPath)) {
     if (!line.trim()) continue;
     let evt;
     try { evt = JSON.parse(line); } catch { continue; }
@@ -480,7 +480,7 @@ export function parseSessionEvents(eventsPath) {
   const lifetime = sessionStartMs === null ? { activeSec: null, humanWaitSec: null, parallelismFactor: null, timeBuckets: null }
     : summarizeTimingWindow(timingIntervals, { fromMs: sessionStartMs, toMs: sessionEndMs + 1 });
   return {
-    lines, timingIntervals, sessionStartMs, sessionEndMs,
+    timingIntervals, sessionStartMs, sessionEndMs,
     activeIntervals: mergedActive, toolIntervals: mergedTools, toolWorkSec: toolClockIvs.reduce((sum, [s, e]) => sum + (e - s), 0) / 1000,
     totalNanoAiu: latestNanoAiu, modelCalls, compactions, totalReadChars, duplicateReadChars,
     duplicateReadRate: totalReadChars > 0 ? duplicateReadChars / totalReadChars : null, ownerRepeatMessages,
@@ -515,48 +515,58 @@ function summarizePrPhases(pr, session, unavailableStatus = null) {
 
 export function analyzeSessions(prs, { sessionsDir = null, repo = "", windowPrNumbers = null } = {}) {
   if (!sessionsDir || !existsSync(sessionsDir)) return { status: "unavailable", mappedCount: 0, totalOwnerRepeatMessages: null, unmatchedPrNumbers: [], sharedPrNumbers: [], sharedSessions: [], perPr: {} };
-  const sessions = [];
+  const matches = (prs || []).map((pr) => {
+    const needle = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : `/pull/${pr.number}`);
+    return { number: pr.number, mergedMs: Date.parse(pr.mergedAt || ""), re: new RegExp(`${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![0-9])`) };
+  });
+  const chosenByPr = new Map(), bestHits = new Map(), prsBySession = new Map();
   for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const wsPath = join(sessionsDir, entry.name, "workspace.yaml"), evPath = join(sessionsDir, entry.name, "events.jsonl");
     if (!existsSync(wsPath) || !existsSync(evPath)) continue;
     const ws = parseWorkspaceYaml(wsPath);
     if (repo && (!ws.repository || ws.repository.toLowerCase() !== repo.toLowerCase())) continue;
-    sessions.push({ id: ws.id || entry.name, createdAt: ws.created_at || null, ...parseSessionEvents(evPath) });
-  }
-  const chosenByPr = new Map(), prsBySession = new Map();
-  for (const pr of prs || []) {
-    const prMergedMs = Date.parse(pr.mergedAt || "");
-    const needle = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : `/pull/${pr.number}`);
-    const needleRe = new RegExp(`${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![0-9])`);
-    let best = null, bestHits = 0;
-    for (const s of sessions) {
-      const createdMs = Date.parse(s.createdAt || "");
-      if (Number.isFinite(prMergedMs) && Number.isFinite(createdMs) && createdMs > prMergedMs) continue;
-      let hits = 0;
-      for (const l of s.lines) if (needleRe.test(l)) hits += 1;
-      if (hits > bestHits) { bestHits = hits; best = s; }
+    const createdMs = Date.parse(ws.created_at || "");
+    const candidates = matches.filter(({ mergedMs }) => !(Number.isFinite(mergedMs) && Number.isFinite(createdMs) && createdMs > mergedMs));
+    if (!candidates.length) continue;
+    const counts = candidates.map(() => 0);
+    for (const line of readJsonlLines(evPath)) {
+      if (!line) continue;
+      for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i].re.test(line)) counts[i] += 1;
+      }
     }
-    if (best) { chosenByPr.set(pr.number, best); prsBySession.set(best.id, [...(prsBySession.get(best.id) || []), pr.number]); }
+    const session = { id: ws.id || entry.name, eventsPath: evPath };
+    for (let i = 0; i < candidates.length; i++) {
+      const { number } = candidates[i];
+      if (counts[i] <= (bestHits.get(number) || 0)) continue;
+      bestHits.set(number, counts[i]);
+      chosenByPr.set(number, session);
+    }
+  }
+  for (const [number, { id }] of chosenByPr) {
+    prsBySession.set(id, [...(prsBySession.get(id) || []), number]);
   }
   const inWindow = windowPrNumbers ? new Set(windowPrNumbers) : null;
-  const perPr = {}, unmatchedPrNumbers = [], sharedPrNumbers = [], distinctSessions = new Map(), sharedSessions = [];
+  const perPr = {}, unmatchedPrNumbers = [], sharedPrNumbers = [], distinctSessions = new Map(), sharedSessions = [], sessionMetrics = new Map();
   let mappedCount = 0;
   for (const pr of (prs || []).filter((p) => !inWindow || inWindow.has(p.number))) {
-    const s = chosenByPr.get(pr.number);
-    if (!s) {
+    const chosen = chosenByPr.get(pr.number);
+    if (!chosen) {
       unmatchedPrNumbers.push(pr.number);
       perPr[pr.number] = { sessionId: null, sharedSession: false, attribution: "unmatched_non_copilot_or_missing_session", ...NULL_SESSION_METRICS,
         phaseTiming: summarizePrPhases(pr, null, "unmatched_non_copilot_or_missing_session") };
       continue;
     }
+    if (!sessionMetrics.has(chosen)) sessionMetrics.set(chosen, { id: chosen.id, ...parseSessionEvents(chosen.eventsPath) });
+    const s = sessionMetrics.get(chosen);
     mappedCount += 1; distinctSessions.set(s.id, s);
     if ((prsBySession.get(s.id)?.length || 0) > 1) {
       sharedPrNumbers.push(pr.number);
       perPr[pr.number] = { sessionId: s.id, sharedSession: true, attribution: "ambiguous", ...NULL_SESSION_METRICS,
         phaseTiming: summarizePrPhases(pr, s, "shared_session") };
     } else {
-      const { lines: _lines, timingIntervals: _ivs, sessionStartMs: _start, sessionEndMs: _end, activeIntervals: _ai, toolIntervals: _ti, toolWorkSec: _tw, createdAt: _c, id, ...metrics } = s;
+      const { timingIntervals: _ivs, sessionStartMs: _start, sessionEndMs: _end, activeIntervals: _ai, toolIntervals: _ti, toolWorkSec: _tw, id, ...metrics } = s;
       perPr[pr.number] = { sessionId: id, sharedSession: false, attribution: "unique", ...metrics, phaseTiming: summarizePrPhases(pr, s) };
     }
   }

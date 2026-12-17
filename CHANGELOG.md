@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.36 (2026-12-17)
+- **Read large session logs in weekly metrics.**
+  - **What:** Read transcripts line by line. Count pull request links before computing measures for the matched sessions.
+  - **Why:** Both SmarType review windows stopped when Node tried to read a 553 MB transcript into one string.
+  - **Check:** Run `node scripts/check.mjs` and `npm test`. Next week, verify that both repos produce shadow metrics without a transcript string-size error.
+
 ## 0.5.35 (2026-12-15)
 - **Add the contained Work Extensibility Pack seam (`.dev-loop/pack.json` + `pack.lock.json`, `dev-loop pack` CLI, custom Step-5 specialist routing) and the clean-room Enterprise Blueprint (Milestone `M3`).**
   - **What:** Add `skills/dev-loop/scripts/pack-loader.mjs` and repo-root wrapper `scripts/pack-loader.mjs` to validate repo-local `.dev-loop/pack.json` (`schemaVersion: 1`) with realpath and ancestor-symlink containment, raw-byte SHA-256 `pack.lock.json` verification (with UTF-16 code-unit key ordering, `nlink > 1` hard-link write refusal, and atomic temp-file + `rename` writes), secret key and quoted/unquoted credential redaction (`*Token`, `*Secret`, `*Password`, `*ApiKey`, URL userinfo, `glpat-` tokens, and multi-word/escaped-quote credentials in non-secret bindings while keeping `designTokens` intact), and `design-token-literals` (`--no-ext-diff --no-textconv`, multiline template tracking, and comment-only external citation waivers) plus `command` (`shell: false`, preload/eval guards, `--base` / `--head`) validators (`dev-loop pack <init|check|validate|lock|run-validators>`).

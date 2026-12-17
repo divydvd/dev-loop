@@ -1850,6 +1850,40 @@ test("S-T1: mergeIntervals merges unsorted, overlapping, and touching intervals 
   assert.deepEqual(mergeIntervals([]), []);
 });
 
+test("attributes a PR from a large transcript without materializing the full log", () => {
+  const dir = makeTempDir("large-transcript");
+  try {
+    const url = "https://github.com/org/app/pull/70";
+    const older = join(dir, "older"), large = join(dir, "large");
+    const message = (content) => JSON.stringify({ type: "assistant.message", data: { content } });
+    for (const [path, date] of [[older, "2026-12-01"], [large, "2026-12-02"]]) {
+      mkdirSync(path);
+      writeFileSync(join(path, "workspace.yaml"), `repository: org/app\ncreated_at: ${date}\n`);
+    }
+    writeFileSync(join(older, "events.jsonl"), message(`${url} ${url} ${url}`));
+    writeFileSync(join(large, "events.jsonl"), [
+      message(url),
+      "\n".repeat(7 * 1024 * 1024),
+      message(`${url}1`),
+      '{"type":"assistant.turn_start"}',
+      message(url),
+    ].join("\r\n"));
+
+    const code = `
+      import { analyzeSessions } from ${JSON.stringify(new URL("./collect-metrics.mjs", import.meta.url).href)};
+      const pr = { number: 70, url: ${JSON.stringify(url)}, mergedAt: "2026-12-03T00:00:00Z" };
+      console.log(JSON.stringify(analyzeSessions([pr], { repo: "org/app", sessionsDir: process.argv[1] }).perPr[70]));
+    `;
+    const result = JSON.parse(execFileSync(process.execPath, [
+      "--max-old-space-size=32", "--input-type=module", "--eval", code, dir,
+    ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+    assert.equal(result.sessionId, "large");
+    assert.equal(result.modelCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("S-T2: parseSessionEvents excludes ask_user human waits, reading pauses, and unclosed intervals from activeSec", () => {
   const dir = makeTempDir("speed-t2");
   try {
