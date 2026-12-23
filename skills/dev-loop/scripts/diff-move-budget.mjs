@@ -150,33 +150,33 @@ export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeB
     const baseSha = resolveCommit(realRoot, base, "--base");
     try { mergeBaseSha = runGit(realRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
   }
-  const rangeArgs = cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"], seenPaths = new Set();
-  let totalAdded = 0, totalDeleted = 0;
+  const rangeArgs = cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"], fileStats = new Map();
   for (const tok of runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", ...rangeArgs]).split("\0").filter(Boolean)) {
     const [addStr, delStr, ...rest] = tok.split("\t"), filePath = rest.join("\t");
-    if (!filePath || !isProdFile(filePath)) continue;
-    seenPaths.add(filePath);
-    totalAdded += addStr === "-" ? 1 : Number.parseInt(addStr, 10) || 0;
-    totalDeleted += delStr === "-" ? 1 : Number.parseInt(delStr, 10) || 0;
+    if (filePath && isProdFile(filePath)) fileStats.set(filePath, { added: addStr === "-" ? 1 : Number.parseInt(addStr, 10) || 0, deleted: delStr === "-" ? 1 : Number.parseInt(delStr, 10) || 0 });
   }
   const { removedRuns, addedRuns, wholeDeletedFiles, wholeAddedFiles } = parseDiffRuns(runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...rangeArgs]), isProdFile);
   if (cleanHead === "WORKTREE") {
     const prefix = `${realRoot}${sep}`;
     for (const relPath of runGit(realRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean)) {
-      if ((seenPaths.has(relPath) && !wholeDeletedFiles.has(relPath)) || !isProdFile(relPath)) continue;
+      if (!isProdFile(relPath)) continue;
       const abs = resolve(realRoot, relPath); if (!abs.startsWith(prefix)) continue;
+      const prevDel = fileStats.get(relPath)?.deleted ?? 0, hadPrev = fileStats.has(relPath);
       let st; try { st = lstatSync(abs); } catch { continue; }
-      if (st.isSymbolicLink()) { wholeDeletedFiles.delete(relPath); totalAdded += 1; continue; }
+      if (st.isSymbolicLink()) { wholeDeletedFiles.delete(relPath); fileStats.set(relPath, { added: 1, deleted: prevDel }); continue; }
       if (!st.isFile() || !existsSync(abs) || !realpathSync(abs).startsWith(prefix)) continue;
-      const replacedDeleted = wholeDeletedFiles.delete(relPath), buf = readFileSync(abs);
-      if (buf.includes(0)) { totalAdded += 1; continue; }
+      wholeDeletedFiles.delete(relPath);
+      const buf = readFileSync(abs);
+      if (buf.includes(0)) { fileStats.set(relPath, { added: 1, deleted: prevDel }); continue; }
       const utf8 = buf.toString("utf8");
-      totalAdded += utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length;
+      fileStats.set(relPath, { added: utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: prevDel });
       const rawLines = utf8.split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
-      if (!replacedDeleted) wholeAddedFiles.add(relPath);
+      if (!hadPrev) wholeAddedFiles.add(relPath);
       addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
     }
   }
+  let totalAdded = 0, totalDeleted = 0;
+  for (const s of fileStats.values()) { totalAdded += s.added; totalDeleted += s.deleted; }
   const prodLinesChanged = totalAdded + totalDeleted, matched = matchMovedBlocks(removedRuns, addedRuns, { wholeDeletedFiles, wholeAddedFiles });
   const nonMovedAddedProdLines = Math.max(0, totalAdded - matched.movedProdLines), nonMovedDeletedProdLines = Math.max(0, totalDeleted - matched.movedProdLines), nonMovedProdLines = nonMovedAddedProdLines + nonMovedDeletedProdLines;
   return { mergeBaseSha, head: cleanHead, prodLinesChanged, movedProdLines: matched.movedProdLines, nonMovedProdLines, nonMovedAddedProdLines, nonMovedDeletedProdLines, movedAddedLinesByFile: matched.movedAddedLinesByFile, nonMovedAddedRanges: matched.nonMovedAddedRanges, totalNonMovedAddedRanges: matched.totalNonMovedAddedRanges, sizeBudget: evaluateSizeBudget({ prodLinesChanged, movedProdLines: matched.movedProdLines, nonMovedProdLines }) };

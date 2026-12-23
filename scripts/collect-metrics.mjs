@@ -596,13 +596,11 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
     const route = classifyRoute(pr, { checkoutDir, unknownOut: routeNotes }), prodLines = productionLinesChanged(pr), ev = verifyPrEvidence(pr, { repo, ledgerData, checkoutDir });
     const mergeSha = String(pr?.mergeCommit?.oid || pr?.headRefOid || "");
     let movedProdLines = null, nonMovedProdLines = null;
-    if (canCheckMoves && prodLines !== null) {
-      if (prodLines === 0) { movedProdLines = 0; nonMovedProdLines = 0; }
-      else if (SHA_RE.test(mergeSha) && runGit(checkoutDir, ["rev-parse", "--verify", `${mergeSha}^1`]).ok) {
-        try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, mergeBaseSha: `${mergeSha}^1`, head: mergeSha, isProdFile: isProductionPath })); } catch {}
-      }
+    if (!truncated && prodLines === 0) { movedProdLines = 0; nonMovedProdLines = 0; }
+    else if (canCheckMoves && prodLines !== null && SHA_RE.test(mergeSha) && runGit(checkoutDir, ["rev-parse", "--verify", `${mergeSha}^1`]).ok) {
+      try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, mergeBaseSha: `${mergeSha}^1`, head: mergeSha, isProdFile: isProductionPath })); } catch {}
     }
-    if (prodLines !== null && prodLines > 0 && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : "commits_missing");
+    if (!truncated && prodLines !== null && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : "commits_missing");
     perPrMoveStats.push({ number: pr.number, prodLines, movedProdLines, nonMovedProdLines });
     if (ev.verified !== null) { verifiableCount += 1; if (ev.verified) verifiedCount += 1; }
     let firstPushGreen = null;

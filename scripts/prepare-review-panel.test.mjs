@@ -2906,6 +2906,29 @@ test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and preve
   assert.equal(mvRes.prodLinesChanged, mvRes.nonMovedProdLines + 2 * mvRes.movedProdLines);
   assert.equal(mvRes.movedProdLines, 5);
   assert.equal(mvRes.triggeredDomains.includes("security-privacy"), false, "outside symlinked file must not leak trigger tokens");
+
+  // F-1 & F-3: 0-byte tracked deletion + >400-line untracked replacement, and NUL-appended Markdown must not be exempt
+  const edgeRepo = makeFixtureRepo(t, {
+    "src/EmptyStub.ts": "",
+    "docs/guide.md": "# Guide\n\nHello world.\n",
+  });
+  git(edgeRepo.repoDir, ["rm", "src/EmptyStub.ts"]);
+  mkdirSync(join(edgeRepo.repoDir, "src"), { recursive: true });
+  writeFileSync(
+    join(edgeRepo.repoDir, "src/EmptyStub.ts"),
+    Array.from({ length: 405 }, (_, idx) => `export const stubLine${idx} = ${idx};`).join("\n") + "\n",
+    "utf8",
+  );
+  const stubRes = JSON.parse(runRouterCli(["--repo-root", edgeRepo.repoDir, "--base", edgeRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(stubRes.prodLinesChanged, stubRes.nonMovedProdLines + 2 * stubRes.movedProdLines);
+  assert.equal(stubRes.sizeBudget.withinBudget, false);
+
+  const mdNulRepo = makeFixtureRepo(t, { "docs/guide.md": "# Guide\n\nHello world.\n" });
+  git(mdNulRepo.repoDir, ["rm", "docs/guide.md"]);
+  mkdirSync(join(mdNulRepo.repoDir, "docs"), { recursive: true });
+  writeFileSync(join(mdNulRepo.repoDir, "docs/guide.md"), Buffer.from("# Guide\n\nHello world.\n\u0000\u0001", "utf8"));
+  const mdNulRes = JSON.parse(runRouterCli(["--repo-root", mdNulRepo.repoDir, "--base", mdNulRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.notEqual(mdNulRes.mode, "exempt");
 });
 
 

@@ -322,6 +322,25 @@ test("T7 (SJ-2/SJ-3/SJ-4/SJ-6): validates mergeBaseSha without base, handles WOR
   assert.equal(wtStats.prodLinesChanged, 27);
   assert.ok(wtStats.nonMovedAddedRanges.some((r) => r.file === "src/OldService.ts" && r.startLine === 1 && r.endLine === 2));
 
+  // F-1: WORKTREE git rm of 0-byte and binary tracked files + >400-line untracked replacement
+  git(repoDir, ["reset", "--hard", baseSha]);
+  rmSync(join(repoDir, "src/blob.bin"));
+  writeFileSync(join(repoDir, "src/EmptyStub.ts"), "");
+  writeFileSync(join(repoDir, "src/Tracked.bin"), Buffer.from([0x00, 0x01, 0x02]));
+  git(repoDir, ["add", "src/EmptyStub.ts", "src/Tracked.bin"]);
+  git(repoDir, ["commit", "-m", "add empty and binary tracked files"]);
+  const emptyBinBase = git(repoDir, ["rev-parse", "HEAD"]);
+  git(repoDir, ["rm", "src/EmptyStub.ts", "src/Tracked.bin"]);
+  writeFileSync(
+    join(repoDir, "src/EmptyStub.ts"),
+    Array.from({ length: 405 }, (_, idx) => `export const stubItem${idx} = ${idx};`).join("\n") + "\n",
+  );
+  writeFileSync(join(repoDir, "src/Tracked.bin"), Buffer.from([0x00, 0x09]));
+  const emptyBinWt = computeDiffMoveStats({ repoRoot: repoDir, base: emptyBinBase, head: "WORKTREE" });
+  assert.equal(emptyBinWt.prodLinesChanged, emptyBinWt.nonMovedProdLines + 2 * emptyBinWt.movedProdLines);
+  assert.equal(emptyBinWt.nonMovedProdLines, 407);
+  assert.equal(emptyBinWt.sizeBudget.withinBudget, false);
+
   // SJ-4: code-point tie-breaking ("src/Alpha.ts" < "src/alpha.ts") + numerically sorted CLI JSON line numbers
   const tieBlock = ["  const k1 = 1;", "  const k2 = 2;", "  const k3 = 3;"];
   const singleRemoved = [{ file: "src/Source.ts", lines: tieBlock.map((raw, i) => ({ lineNumber: i + 1, raw })) }];

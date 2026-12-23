@@ -103,7 +103,7 @@ const proseWords = (text) => text.replace(/`[^`\n]+`/g, " ").replace(REF_DEF_RE,
 
 function isHarmlessMarkdownChange(relPath, baseText, headText) {
   const p = relPath.replaceAll("\\", "/");
-  if (!/\.md$/i.test(p) || isProductionFile(p) || baseText === null || headText === null) return false;
+  if (!/\.md$/i.test(p) || isProductionFile(p) || baseText === null || headText === null || baseText.includes("\0") || headText.includes("\0")) return false;
   if (/^(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(p) || /(?:review-checklist|regression-matrix)\.md$/i.test(p)) return false;
   const [bSplit, hSplit] = [splitMdCodeAndProse(baseText), splitMdCodeAndProse(headText)];
   if (bSplit.code !== hSplit.code) return false;
@@ -514,7 +514,8 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
         const bytes = readFileSync(full), bin = bytes.includes(0), utf8 = bin ? "" : bytes.toString("utf8");
         hash.update(`\0file:${rel}:${st.mode}\0`).update(bytes);
         fileStats.set(rel, { added: bin ? 1 : utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: prevDel });
-        if (!bin) { untrackedTextByPath.set(rel, utf8); extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8); }
+        untrackedTextByPath.set(rel, bin ? null : utf8);
+        if (!bin) { extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8); }
       }
     }
     diffHunkText = extraHunks.filter(Boolean).join("\n");
@@ -576,7 +577,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const harmless = changedFiles.length === 0 || (!touchesRiskyArea && prodLinesChanged === 0 && changedFiles.every((rel) => {
     if (opPaths.has(rel)) return false;
     const baseText = gitBlobOrNull(realRepoRoot, mergeBaseSha, rel);
-    const headText = head === "WORKTREE" ? (untrackedTextByPath.get(rel) ?? readWorktreeFile(join(realRepoRoot, rel))) : gitBlobOrNull(realRepoRoot, resolvedHead, rel);
+    const headText = head === "WORKTREE" ? (untrackedTextByPath.has(rel) ? untrackedTextByPath.get(rel) : readWorktreeFile(join(realRepoRoot, rel))) : gitBlobOrNull(realRepoRoot, resolvedHead, rel);
     return isHarmlessMarkdownChange(rel, baseText, headText);
   }));
   const triggeredDomains = harmless ? [] : detectDomains(changedFiles, diffHunkText);

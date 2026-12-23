@@ -2099,6 +2099,18 @@ test("S-T6: review regressions — multi-digit sleep, verdict repo slug vs CLI, 
     });
     assert.equal(zeroRep.routeBuckets.trivial.medianActiveSec, 5);
     assert.equal(zeroRep.routeBuckets.trivial.bucketMediansSec.modelSec, 5, "0s session must be retained in bucketMediansSec");
+    assert.equal(zeroRep.routeBuckets.trivial.medianNonMovedProdLines, 0);
+    assert.equal(zeroRep.perPrMoveStats[0].nonMovedProdLines, 0);
+    assert.equal(zeroRep.perPrMoveStats[0].movedProdLines, 0);
+    const testOnlyRep = collectMetrics({
+      repo: "org/app",
+      prs: [
+        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "scripts/foo.test.mjs", additions: 2, deletions: 0 }] },
+        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "scripts/bar.test.mjs", additions: 3, deletions: 0 }] },
+      ],
+      sessionsDir: sessDir,
+    });
+    assert.equal(testOnlyRep.routeBuckets.trivial.medianNonMovedProdLines, 0);
 
     // 5. Copilot Round-1 regressions:
     // (a) assistant.message omitting data.turnId still closes sole numbered open turn ("1")
