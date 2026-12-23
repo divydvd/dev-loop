@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const MAX_STANDARD_PROD_LINES = 400, MAX_REFACTOR_MOVED_LINES = 900, MAX_REFACTOR_NON_MOVED_LINES = 200;
+export const MAX_NON_MOVED_RANGES = 25, MAX_TRIGRAM_BUCKET = 64;
+const ALNUM_RE = /[\p{L}\p{N}]/gu;
+const runGit = (cwd, args) => execFileSync("git", args, { cwd, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+const validateRef = (ref, flag) => { const s = typeof ref === "string" ? ref.trim() : ""; if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw new Error(`Invalid or missing ${flag}: ${ref}`); return s; };
+const unquotePath = (raw) => { const s = raw.replace(/\r$/, "").trim(); return s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1).replace(/\\([\\"])/g, "$1") : s; };
+
+function defaultIsProductionFile(relPath) {
+  const p = String(relPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
+  if (/^\.dev-loop\//.test(p)) return true;
+  if (/\.(?:test|spec)\.[^/]+$/i.test(p) || /(?:^|\/)(?:test|tests|__tests__|androidTest)\//.test(p) || /(?:Test|Tests)\.(?:kt|java|swift)$/.test(p) || /_test\.(?:go|py|rs)$/.test(p) || /(?:^|\/)test_[^/]+\.py$/.test(p)) return false;
+  if (/\.(?:lock|sha256)$/i.test(p) || /(?:^|\/)(?:generated|build|dist|out|\.next|coverage)\//.test(p) || /^(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Podfile\.lock|composer\.lock|Gemfile\.lock)$/.test(p)) return false;
+  if (/^(?:skills|com\.github\.copilot|hooks|\.claude-plugin|\.github)\//.test(p) || /^(?:plugin\.json|gemini-extension\.json|dev-loop-context\.md|GEMINI\.md|AGENTS\.md|CLAUDE\.md)$/.test(p) || /^scripts\/[^/]+\.(?:mjs|cjs|js|sh|py)$/.test(p)) return true;
+  return !(/\.md$/i.test(p) || /^docs\//.test(p));
+}
+export function evaluateSizeBudget({ prodLinesChanged, movedProdLines, nonMovedProdLines }) {
+  const withinStandardBudget = prodLinesChanged <= MAX_STANDARD_PROD_LINES;
+  const withinRefactorMoveBudget = movedProdLines > 0 && movedProdLines <= MAX_REFACTOR_MOVED_LINES && nonMovedProdLines <= MAX_REFACTOR_NON_MOVED_LINES;
+  return { withinStandardBudget, withinRefactorMoveBudget, withinBudget: withinStandardBudget || withinRefactorMoveBudget, maxStandardLines: MAX_STANDARD_PROD_LINES, maxRefactorMovedLines: MAX_REFACTOR_MOVED_LINES, maxRefactorNonMovedLines: MAX_REFACTOR_NON_MOVED_LINES };
+}
+const prepRuns = (runs) => runs.map((r) => ({ file: r.file, lines: r.lines.map((l) => { const norm = String(l.raw ?? "").replace(/\r$/, "").trim(); return { lineNumber: l.lineNumber, norm, alnum: (norm.match(ALNUM_RE) ?? []).length, used: false }; }) }));
+function trimSlice(lines, start, len) {
+  let s = start, e = start + len - 1, nonBlank = 0, alnum = 0;
+  while (s <= e && !lines[s].norm) s += 1;
+  while (e >= s && !lines[e].norm) e -= 1;
+  for (let i = s; i <= e; i += 1) { if (lines[i].norm) nonBlank += 1; alnum += lines[i].alnum; }
+  return { offset: s - start, len: e >= s ? e - s + 1 : 0, nonBlank, alnum };
+}
+export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDeletedFiles = new Set(), wholeAddedFiles = new Set() } = {}) {
+  const rRuns = prepRuns(removedRunsInput), aRuns = prepRuns(addedRunsInput), movedAddedLinesByFile = new Map();
+  let movedProdLines = 0;
+  const markPair = (rRun, rs, aRun, as, len) => {
+    let set = movedAddedLinesByFile.get(aRun.file); if (!set) movedAddedLinesByFile.set(aRun.file, (set = new Set()));
+    for (let k = 0; k < len; k += 1) { rRun.lines[rs + k].used = aRun.lines[as + k].used = true; set.add(aRun.lines[as + k].lineNumber); }
+    movedProdLines += len;
+  };
+  const rByFile = new Map(), aByFile = new Map();
+  rRuns.forEach((r, idx) => rByFile.set(r.file, [...(rByFile.get(r.file) ?? []), idx]));
+  aRuns.forEach((a, idx) => aByFile.set(a.file, [...(aByFile.get(a.file) ?? []), idx]));
+  for (const rFile of [...wholeDeletedFiles].sort()) {
+    const rIdxs = rByFile.get(rFile), rRun = rIdxs?.length === 1 ? rRuns[rIdxs[0]] : null;
+    if (!rRun || !rRun.lines.some((l) => l.norm)) continue;
+    for (const aFile of [...wholeAddedFiles].sort()) {
+      const aIdxs = aByFile.get(aFile), aRun = aIdxs?.length === 1 ? aRuns[aIdxs[0]] : null;
+      if (aRun && !aRun.lines[0]?.used && aRun.lines.length === rRun.lines.length && rRun.lines.every((l, i) => l.norm === aRun.lines[i].norm)) { markPair(rRun, 0, aRun, 0, rRun.lines.length); break; }
+    }
+  }
+  const index = new Map(), candidates = [], diagEnd = new Map();
+  rRuns.forEach(({ lines: ls }, rIdx) => {
+    for (let i = 0; i + 2 < ls.length; i += 1) {
+      if (ls[i].used || ls[i + 1].used || ls[i + 2].used || !(ls[i].norm || ls[i + 1].norm || ls[i + 2].norm)) continue;
+      const key = `${ls[i].norm}\n${ls[i + 1].norm}\n${ls[i + 2].norm}`, b = index.get(key) ?? (index.set(key, []), index.get(key));
+      if (b.length < MAX_TRIGRAM_BUCKET) b.push([rIdx, i]);
+    }
+  });
+  aRuns.forEach(({ lines: als }, aIdx) => {
+    for (let j = 0; j + 2 < als.length; j += 1) {
+      if (als[j].used || als[j + 1].used || als[j + 2].used) continue;
+      for (const [rIdx, i] of index.get(`${als[j].norm}\n${als[j + 1].norm}\n${als[j + 2].norm}`) ?? []) {
+        const dKey = `${rIdx}:${aIdx}:${i - j}`; if (i < (diagEnd.get(dKey) ?? -1)) continue;
+        const rls = rRuns[rIdx].lines; let rs = i, as = j, len = 3;
+        while (rs > 0 && as > 0 && !rls[rs - 1].used && !als[as - 1].used && rls[rs - 1].norm === als[as - 1].norm) { rs -= 1; as -= 1; }
+        while (rs + len < rls.length && as + len < als.length && !rls[rs + len].used && !als[as + len].used && rls[rs + len].norm === als[as + len].norm) len += 1;
+        diagEnd.set(dKey, rs + len); const t = trimSlice(rls, rs, len);
+        if (t.nonBlank >= 3 && t.alnum >= 20) candidates.push({ rIdx, rs: rs + t.offset, aIdx, as: as + t.offset, len: t.len });
+      }
+    }
+  });
+  candidates.sort((x, y) => y.len - x.len || rRuns[x.rIdx].file.localeCompare(rRuns[y.rIdx].file) || rRuns[x.rIdx].lines[x.rs].lineNumber - rRuns[y.rIdx].lines[y.rs].lineNumber || aRuns[x.aIdx].file.localeCompare(aRuns[y.aIdx].file) || aRuns[x.aIdx].lines[x.as].lineNumber - aRuns[y.aIdx].lines[y.as].lineNumber);
+  for (const c of candidates) {
+    const rRun = rRuns[c.rIdx], aRun = aRuns[c.aIdx]; let subStart = -1;
+    const flushSub = (endEx) => { if (subStart < 0) return; const t = trimSlice(rRun.lines, c.rs + subStart, endEx - subStart); if (t.nonBlank >= 3 && t.alnum >= 20) markPair(rRun, c.rs + subStart + t.offset, aRun, c.as + subStart + t.offset, t.len); subStart = -1; };
+    for (let k = 0; k < c.len; k += 1) if (!rRun.lines[c.rs + k].used && !aRun.lines[c.as + k].used) { if (subStart < 0) subStart = k; } else flushSub(k);
+    flushSub(c.len);
+  }
+  const unmovedByFile = new Map(), allRanges = [];
+  for (const aRun of aRuns) for (const l of aRun.lines) if (!l.used) { let arr = unmovedByFile.get(aRun.file); if (!arr) unmovedByFile.set(aRun.file, (arr = [])); arr.push(l.lineNumber); }
+  for (const [file, nums] of [...unmovedByFile.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    nums.sort((a, b) => a - b); const movedSet = movedAddedLinesByFile.get(file); let startLine = nums[0], endLine = nums[0];
+    const pushRange = () => { let near = false; if (movedSet) for (let p = startLine - 2; p <= endLine + 2; p += 1) if (movedSet.has(p)) near = true; allRanges.push({ file, startLine, endLine, kind: near ? "edited-near-move" : "added" }); };
+    for (let i = 1; i < nums.length; i += 1) if (nums[i] === endLine + 1) endLine = nums[i]; else { pushRange(); startLine = endLine = nums[i]; }
+    pushRange();
+  }
+  allRanges.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "edited-near-move" ? -1 : 1) || a.file.localeCompare(b.file) || a.startLine - b.startLine);
+  return { movedProdLines, movedAddedLinesByFile, nonMovedAddedRanges: allRanges.slice(0, MAX_NON_MOVED_RANGES), totalNonMovedAddedRanges: allRanges.length };
+}
+function parseDiffRuns(diffText, isProdFile) {
+  const removedRuns = [], addedRuns = [], wholeDeletedFiles = new Set(), wholeAddedFiles = new Set();
+  let oldFile = null, newFile = null, oldLine = 0, newLine = 0, oldRem = 0, newRem = 0, rCur = null, aCur = null;
+  const flush = () => { if (rCur?.lines.length) removedRuns.push(rCur); if (aCur?.lines.length) addedRuns.push(aCur); rCur = aCur = null; };
+  for (const raw of diffText.split("\n")) {
+    if (oldRem > 0 || newRem > 0) {
+      if (raw.startsWith("-") && oldRem > 0) { if (rCur) rCur.lines.push({ lineNumber: oldLine, raw: raw.slice(1) }); oldLine += 1; oldRem -= 1; continue; }
+      if (raw.startsWith("+") && newRem > 0) { if (aCur) aCur.lines.push({ lineNumber: newLine, raw: raw.slice(1) }); newLine += 1; newRem -= 1; continue; }
+      if (raw.startsWith(" ") && oldRem > 0 && newRem > 0) { flush(); oldLine += 1; newLine += 1; oldRem -= 1; newRem -= 1; continue; }
+      if (raw.startsWith("\\")) continue;
+      oldRem = newRem = 0;
+    }
+    flush();
+    if (raw.startsWith("diff --git ")) oldFile = newFile = null;
+    else if (raw.startsWith("--- ")) { const s = unquotePath(raw.slice(4)); oldFile = s === "/dev/null" ? null : s.startsWith("a/") ? s.slice(2) : s; }
+    else if (raw.startsWith("+++ ")) {
+      const s = unquotePath(raw.slice(4)); newFile = s === "/dev/null" ? null : s.startsWith("b/") ? s.slice(2) : s;
+      if (!oldFile && newFile && isProdFile(newFile)) wholeAddedFiles.add(newFile);
+      if (oldFile && !newFile && isProdFile(oldFile)) wholeDeletedFiles.add(oldFile);
+    } else if (raw.startsWith("@@ ")) {
+      const m = raw.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      if (m) { oldLine = +m[1]; oldRem = m[2] === undefined ? 1 : +m[2]; newLine = +m[3]; newRem = m[4] === undefined ? 1 : +m[4]; rCur = oldFile && isProdFile(oldFile) ? { file: oldFile, lines: [] } : null; aCur = newFile && isProdFile(newFile) ? { file: newFile, lines: [] } : null; }
+    }
+  }
+  flush();
+  return { removedRuns, addedRuns, wholeDeletedFiles, wholeAddedFiles };
+}
+export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeBase = null, head = "HEAD", isProdFile = defaultIsProductionFile }) {
+  if (!repoRoot || !existsSync(repoRoot)) throw new Error(`Repository root does not exist: ${repoRoot}`);
+  const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head"), realRoot = realpathSync(resolve(repoRoot));
+  const headCommit = runGit(realRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead === "WORKTREE" ? "HEAD" : cleanHead}^{commit}`]).trim();
+  let mergeBaseSha = givenMergeBase ? validateRef(givenMergeBase, "--merge-base") : "";
+  if (!mergeBaseSha) {
+    const baseSha = runGit(realRoot, ["rev-parse", "--verify", "--quiet", `${cleanBase}^{commit}`]).trim();
+    try { mergeBaseSha = runGit(realRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
+  }
+  const rangeArgs = cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"], seenPaths = new Set();
+  let totalAdded = 0, totalDeleted = 0;
+  for (const tok of runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", ...rangeArgs]).split("\0").filter(Boolean)) {
+    const [addStr, delStr, ...rest] = tok.split("\t"), filePath = rest.join("\t");
+    if (!filePath || !isProdFile(filePath)) continue;
+    seenPaths.add(filePath);
+    if (addStr !== "-") totalAdded += Number.parseInt(addStr, 10) || 0;
+    if (delStr !== "-") totalDeleted += Number.parseInt(delStr, 10) || 0;
+  }
+  const { removedRuns, addedRuns, wholeDeletedFiles, wholeAddedFiles } = parseDiffRuns(runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...rangeArgs]), isProdFile);
+  if (cleanHead === "WORKTREE") {
+    const prefix = `${realRoot}${sep}`;
+    for (const relPath of runGit(realRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean)) {
+      if (seenPaths.has(relPath) || !isProdFile(relPath)) continue;
+      const abs = resolve(realRoot, relPath); if (!abs.startsWith(prefix) || !existsSync(abs) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) continue;
+      const buf = readFileSync(abs); if (buf.includes(0)) continue;
+      const rawLines = buf.toString("utf8").split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
+      totalAdded += rawLines.length; wholeAddedFiles.add(relPath); addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
+    }
+  }
+  const prodLinesChanged = totalAdded + totalDeleted, matched = matchMovedBlocks(removedRuns, addedRuns, { wholeDeletedFiles, wholeAddedFiles });
+  const nonMovedAddedProdLines = Math.max(0, totalAdded - matched.movedProdLines), nonMovedDeletedProdLines = Math.max(0, totalDeleted - matched.movedProdLines), nonMovedProdLines = nonMovedAddedProdLines + nonMovedDeletedProdLines;
+  return { mergeBaseSha, head: cleanHead, prodLinesChanged, movedProdLines: matched.movedProdLines, nonMovedProdLines, nonMovedAddedProdLines, nonMovedDeletedProdLines, movedAddedLinesByFile: matched.movedAddedLinesByFile, nonMovedAddedRanges: matched.nonMovedAddedRanges, totalNonMovedAddedRanges: matched.totalNonMovedAddedRanges, sizeBudget: evaluateSizeBudget({ prodLinesChanged, movedProdLines: matched.movedProdLines, nonMovedProdLines }) };
+}
+export function isDirectCli(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(metaUrl)); } catch { return resolve(argv1) === dirname(fileURLToPath(metaUrl)); }
+}
+export function runDiffMoveBudgetCli(argv = process.argv.slice(2), io = {}) {
+  const stdout = io.stdout ?? ((line) => process.stdout.write(`${line}\n`)), stderr = io.stderr ?? ((line) => process.stderr.write(`${line}\n`));
+  try {
+    const opts = { repoRoot: process.cwd(), base: "main", head: "HEAD", json: false };
+    for (let i = 0; i < argv.length; i += 1) {
+      const a = argv[i];
+      if (a === "--repo-root" || a === "--base" || a === "--head") { const v = argv[++i]; if (!v || v.startsWith("-")) throw new Error(`Missing value for ${a}`); opts[a === "--repo-root" ? "repoRoot" : a.slice(2)] = v; }
+      else if (a === "--json") opts.json = true;
+      else throw new Error(`Unknown argument: ${a}`);
+    }
+    const stats = computeDiffMoveStats(opts);
+    if (opts.json) stdout(JSON.stringify({ ...stats, movedAddedLinesByFile: Object.fromEntries([...stats.movedAddedLinesByFile.entries()].map(([k, v]) => [k, [...v]])) }, null, 2));
+    else stdout(`diff-move-budget: prodLinesChanged=${stats.prodLinesChanged} movedProdLines=${stats.movedProdLines} nonMovedProdLines=${stats.nonMovedProdLines} withinBudget=${stats.sizeBudget.withinBudget}`);
+    return 0;
+  } catch (err) { stderr(`diff-move-budget error: ${err?.message ?? String(err)}`); return 2; }
+}
+if (isDirectCli(import.meta.url, process.argv[1])) process.exitCode = runDiffMoveBudgetCli();

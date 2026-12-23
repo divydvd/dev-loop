@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI_WRAPPER_PATH = join(REPO_ROOT, "scripts/diff-move-budget.mjs");
+
+function cleanChildEnv() {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) delete env[key];
+  }
+  return env;
+}
+
+function git(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    env: cleanChildEnv(),
+    encoding: "utf8",
+  }).trim();
+}
+
+function makeGitRepo(t, files = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "dev-loop-move-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  git(dir, ["init", "-b", "main"]);
+  git(dir, ["config", "user.name", "Test Bot"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(dir, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+  }
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "initial baseline"]);
+  return dir;
+}
+
+test("evaluateSizeBudget enforces monotonic <= 400 standard and <= 900 moved / <= 200 glue refactor ceilings", async () => {
+  const { evaluateSizeBudget } = await import("../scripts/diff-move-budget.mjs");
+
+  const smallFeature = evaluateSizeBudget({ prodLinesChanged: 330, movedProdLines: 15, nonMovedProdLines: 300 });
+  assert.equal(smallFeature.withinStandardBudget, true);
+  assert.equal(smallFeature.withinRefactorMoveBudget, false);
+  assert.equal(smallFeature.withinBudget, true);
+
+  const validRefactor = evaluateSizeBudget({ prodLinesChanged: 1660, movedProdLines: 800, nonMovedProdLines: 60 });
+  assert.equal(validRefactor.withinStandardBudget, false);
+  assert.equal(validRefactor.withinRefactorMoveBudget, true);
+  assert.equal(validRefactor.withinBudget, true);
+
+  const exactBoundary = evaluateSizeBudget({ prodLinesChanged: 2000, movedProdLines: 900, nonMovedProdLines: 200 });
+  assert.equal(exactBoundary.withinRefactorMoveBudget, true);
+  assert.equal(exactBoundary.withinBudget, true);
+
+  const overMoved = evaluateSizeBudget({ prodLinesChanged: 1850, movedProdLines: 901, nonMovedProdLines: 48 });
+  assert.equal(overMoved.withinBudget, false);
+
+  const overGlue = evaluateSizeBudget({ prodLinesChanged: 1601, movedProdLines: 700, nonMovedProdLines: 201 });
+  assert.equal(overGlue.withinBudget, false);
+
+  const zeroMoves = evaluateSizeBudget({ prodLinesChanged: 450, movedProdLines: 0, nonMovedProdLines: 450 });
+  assert.equal(zeroMoves.withinRefactorMoveBudget, false);
+  assert.equal(zeroMoves.withinBudget, false);
+});
+
+test("pairs a re-indented CRLF 40-line extraction intact without fragmenting on earlier 3-line boilerplate", async (t) => {
+  const { computeDiffMoveStats } = await import("../scripts/diff-move-budget.mjs");
+
+  const sharedBoilerplate = [
+    "if (request == null) {",
+    "  return defaultOrderState;",
+    "}",
+  ];
+  const methodLines = [
+    "function computeInvoiceBreakdown(request, catalog, taxTable) {",
+    ...sharedBoilerplate,
+    ...Array.from({ length: 35 }, (_, idx) => `  const stepValue${idx + 1} = catalog.lookupPrice(${idx + 1}) + taxTable.rateFor(${idx + 1});`),
+    "  return stepValue35;",
+  ];
+  assert.equal(methodLines.length, 40);
+
+  const originalCoordinator = [
+    "export class OrderCoordinator {",
+    ...sharedBoilerplate.map((line) => `\t\t${line}`),
+    ...methodLines.map((line) => `\t\t${line}`),
+    "}",
+    "",
+  ].join("\r\n");
+
+  const repoDir = makeGitRepo(t, { "src/OrderCoordinator.ts": originalCoordinator });
+  git(repoDir, ["checkout", "-b", "refactor-invoice"]);
+
+  const updatedCoordinator = [
+    "import { computeInvoiceBreakdown } from './InvoiceCalculator.ts';",
+    "export class OrderCoordinator {",
+    ...sharedBoilerplate.map((line) => `\t\t${line}`),
+    "\t\tdelegateInvoice(req, cat, tax) { return computeInvoiceBreakdown(req, cat, tax); }",
+    "}",
+    "",
+  ].join("\r\n");
+
+  const extractedModule = [
+    "// Extracted invoice calculation helper",
+    ...methodLines.map((line) => `  ${line}`),
+    "",
+  ].join("\n");
+
+  writeFileSync(join(repoDir, "src/OrderCoordinator.ts"), updatedCoordinator);
+  writeFileSync(join(repoDir, "src/InvoiceCalculator.ts"), extractedModule);
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "refactor: extract computeInvoiceBreakdown"]);
+
+  const stats = computeDiffMoveStats({ repoRoot: repoDir, base: "main", head: "HEAD" });
+  assert.equal(stats.movedProdLines, 40);
+  assert.equal(stats.nonMovedAddedProdLines, 3);
+  assert.equal(stats.nonMovedDeletedProdLines, 0);
+  assert.equal(stats.nonMovedProdLines, 3);
+
+  const movedSet = stats.movedAddedLinesByFile.get("src/InvoiceCalculator.ts");
+  assert.ok(movedSet instanceof Set);
+  assert.equal(movedSet.size, 40);
+  for (let lineNo = 2; lineNo <= 41; lineNo += 1) {
+    assert.equal(movedSet.has(lineNo), true, `expected line ${lineNo} to be marked moved`);
+  }
+  assert.equal(movedSet.has(1), false);
+});
+
+test("enforces 1-to-1 block consumption against copy-pasted duplicates", async (t) => {
+  const { computeDiffMoveStats } = await import("../scripts/diff-move-budget.mjs");
+
+  const helperLines = Array.from(
+    { length: 20 },
+    (_, idx) => `export const computeSlotMetric${idx + 1} = (inputValue) => inputValue * ${idx + 3};`,
+  );
+  const repoDir = makeGitRepo(t, {
+    "src/LegacyMetrics.ts": `${helperLines.join("\n")}\n`,
+  });
+  git(repoDir, ["checkout", "-b", "copy-paste-attempt"]);
+
+  rmSync(join(repoDir, "src/LegacyMetrics.ts"));
+  writeFileSync(join(repoDir, "src/CopyOne.ts"), `${helperLines.join("\n")}\n`);
+  writeFileSync(join(repoDir, "src/CopyTwo.ts"), `${helperLines.join("\n")}\n`);
+  writeFileSync(join(repoDir, "src/CopyThree.ts"), `${helperLines.join("\n")}\n`);
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "duplicate helper 3 times"]);
+
+  const stats = computeDiffMoveStats({ repoRoot: repoDir, base: "main", head: "HEAD" });
+  assert.equal(stats.prodLinesChanged, 80);
+  assert.equal(stats.movedProdLines, 20);
+  assert.equal(stats.nonMovedAddedProdLines, 40);
+  assert.equal(stats.nonMovedDeletedProdLines, 0);
+  assert.equal(stats.nonMovedProdLines, 40);
+});
+
+test("flags a 1-line mid-move edit as edited-near-move and sorts it ahead of plain added ranges", async (t) => {
+  const { computeDiffMoveStats } = await import("../scripts/diff-move-budget.mjs");
+
+  const methodLines = Array.from(
+    { length: 20 },
+    (_, idx) => `  const stageResult${idx + 1} = sessionStore.resolveStage(${idx + 1}, activeContext);`,
+  );
+  const repoDir = makeGitRepo(t, {
+    "src/SessionStore.ts": ["export class SessionStore {", ...methodLines, "}", ""].join("\n"),
+  });
+  git(repoDir, ["checkout", "-b", "mid-move-edit"]);
+
+  writeFileSync(join(repoDir, "src/SessionStore.ts"), "export class SessionStore {}\n");
+  const mutatedMovedLines = [...methodLines];
+  mutatedMovedLines[9] = "  const stageResult10 = sessionStore.resolveStageWithOverride(10, activeContext);";
+
+  writeFileSync(
+    join(repoDir, "src/BrandNewUtility.ts"),
+    [
+      "export function unrelatedGlueOne() { return 1; }",
+      "export function unrelatedGlueTwo() { return 2; }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(repoDir, "src/SessionStageRunner.ts"),
+    ["export function runStages(sessionStore, activeContext) {", ...mutatedMovedLines, "}", ""].join("\n"),
+  );
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "move with subtle 1-line mutation"]);
+
+  const stats = computeDiffMoveStats({ repoRoot: repoDir, base: "main", head: "HEAD" });
+  assert.equal(stats.movedProdLines, 20);
+  assert.deepEqual(stats.nonMovedAddedRanges, [
+    { file: "src/SessionStageRunner.ts", startLine: 1, endLine: 1, kind: "edited-near-move" },
+    { file: "src/SessionStageRunner.ts", startLine: 11, endLine: 11, kind: "edited-near-move" },
+    { file: "src/BrandNewUtility.ts", startLine: 1, endLine: 2, kind: "added" },
+    { file: "src/SessionStore.ts", startLine: 1, endLine: 1, kind: "added" },
+  ]);
+});
+
+test("rejects 1-2 line snippets and brace-only runs while pairing exact 2-line whole-file moves", async (t) => {
+  const { computeDiffMoveStats } = await import("../scripts/diff-move-budget.mjs");
+
+  const repoDir = makeGitRepo(t, {
+    "src/TinyConstants.ts": "export const alphaLimit = 10;\nexport const betaLimit = 20;\n",
+    "src/BracesOnly.ts": "export function oldFn() {\n  if (a) {\n    if (b) {\n      workOne();\n    }\n  }\n}\n",
+  });
+  git(repoDir, ["checkout", "-b", "whole-file-and-braces"]);
+
+  rmSync(join(repoDir, "src/TinyConstants.ts"));
+  writeFileSync(join(repoDir, "src/MovedConstants.ts"), "export const alphaLimit = 10;\nexport const betaLimit = 20;\n");
+  writeFileSync(
+    join(repoDir, "src/BracesOnly.ts"),
+    "export function newFn() {\n  while (c) {\n    while (d) {\n      workTwo();\n    }\n  }\n}\n",
+  );
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "move tiny file and edit braces"]);
+
+  const stats = computeDiffMoveStats({ repoRoot: repoDir, base: "main", head: "HEAD" });
+  assert.equal(stats.movedProdLines, 2);
+  assert.equal(stats.movedAddedLinesByFile.get("src/MovedConstants.ts")?.size, 2);
+  assert.equal(stats.movedAddedLinesByFile.has("src/BracesOnly.ts"), false);
+});
+
+test("supports WORKTREE untracked targets, ignores tests/docs, preserves binary diffs safely, and bounds repeated trigrams", async (t) => {
+  const { matchMovedBlocks } = await import("../scripts/diff-move-budget.mjs");
+
+  const block = Array.from(
+    { length: 12 },
+    (_, idx) => `  const ledgerRow${idx + 1} = normalizeLedgerEntry(rawRows[${idx}]);`,
+  );
+  const repoDir = makeGitRepo(t, {
+    "src/LedgerService.ts": ["export function runLedger(rawRows) {", ...block, "  return true;", "}", ""].join("\n"),
+    "assets/logo.bin": Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff]),
+  });
+  git(repoDir, ["checkout", "-b", "worktree-extract"]);
+
+  writeFileSync(join(repoDir, "src/LedgerService.ts"), "export function runLedger(rawRows) {\n  return extractRows(rawRows);\n}\n");
+  writeFileSync(join(repoDir, "src/ExtractedLedgerRows.ts"), ["export function extractRows(rawRows) {", ...block, "}", ""].join("\n"));
+  writeFileSync(join(repoDir, "src/ExtractedLedgerRows.test.ts"), "export const testOnly = true;\n".repeat(50));
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  writeFileSync(join(repoDir, "docs/notes.md"), "# Notes\n".repeat(30));
+  writeFileSync(join(repoDir, "assets/logo.bin"), Buffer.from([0x00, 0x09, 0x08, 0x07, 0xfe]));
+
+  const cli = spawnSync(
+    process.execPath,
+    [CLI_WRAPPER_PATH, "--repo-root", repoDir, "--base", "main", "--head", "WORKTREE", "--json"],
+    { cwd: REPO_ROOT, env: cleanChildEnv(), encoding: "utf8" },
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  const parsed = JSON.parse(cli.stdout);
+  assert.equal(parsed.movedProdLines, 12);
+  assert.equal(parsed.sizeBudget.withinBudget, true);
+
+  const repeatedRemoved = [{
+    file: "src/RepeatedOld.ts",
+    lines: Array.from({ length: 3000 }, (_, i) => ({ lineNumber: i + 1, raw: "  const repeatedTokenLine = computeSameValue(1);" })),
+  }];
+  const repeatedAdded = [{
+    file: "src/RepeatedNew.ts",
+    lines: Array.from({ length: 3000 }, (_, i) => ({ lineNumber: i + 1, raw: "  const repeatedTokenLine = computeSameValue(1);" })),
+  }];
+  const startedAt = performance.now();
+  const perfResult = matchMovedBlocks(repeatedRemoved, repeatedAdded);
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs < 200, `expected < 200ms with trigram bucket cap, took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(perfResult.movedProdLines, 3000);
+});
