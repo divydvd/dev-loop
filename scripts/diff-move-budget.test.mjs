@@ -267,4 +267,13 @@ test("supports WORKTREE untracked targets, ignores tests/docs, preserves binary 
   const elapsedMs = performance.now() - startedAt;
   assert.ok(elapsedMs < 200, `expected < 200ms with trigram bucket cap, took ${elapsedMs.toFixed(1)}ms`);
   assert.equal(perfResult.movedProdLines, 3000);
+
+  const splitRepeatedRemoved = [
+    { file: "src/PartA.ts", lines: Array.from({ length: 10 }, (_, i) => ({ lineNumber: i + 1, raw: "  const repeatedTokenLine = computeSameValue(1);" })) },
+    { file: "src/PartB.ts", lines: Array.from({ length: 10 }, (_, i) => ({ lineNumber: i + 1, raw: "  const repeatedTokenLine = computeSameValue(1);" })) },
+  ];
+  const mergedRepeatedAdded = [
+    { file: "src/MergedParts.ts", lines: Array.from({ length: 20 }, (_, i) => ({ lineNumber: i + 1, raw: "  const repeatedTokenLine = computeSameValue(1);" })) },
+  ];
+  assert.equal(matchMovedBlocks(splitRepeatedRemoved, mergedRepeatedAdded).movedProdLines, 20);
 });

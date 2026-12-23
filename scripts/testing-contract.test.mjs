@@ -990,4 +990,11 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   assert.match(milestones, /extraction map.*once before PR 1/i);
   assert.match(milestones, /Do not repeat design or extraction-map approval[\s\S]*Core Rule 6[\s\S]*Core Rule 21/);
   assert.match(acceptance, /900.*moved.*200.*non-moved/i);
+
+  const workflow = read(".github/workflows/check.yml");
+  assert.match(workflow, /node --test scripts\/diff-move-budget\.test\.mjs/);
+  const ruleMap = read("docs/reference/application-checks.md").split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+  assert.match(ruleMap, /diff-move-budget\.mjs/);
+  assert.match(ruleMap, /diff-move-budget\.test\.mjs/);
+  assert.match(read("CHANGELOG.md"), /^## 0\.5\.36 \(2026-12-23\)$/m);
 });

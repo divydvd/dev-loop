@@ -61,10 +61,11 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
       if (aRun && !aRun.lines[0]?.used && aRun.lines.length === rRun.lines.length && rRun.lines.every((l, i) => l.norm === aRun.lines[i].norm)) { markPair(rRun, 0, aRun, 0, rRun.lines.length); break; }
     }
   }
-  const index = new Map(), candidates = [], diagEnd = new Map();
+  const index = new Map(), aKeyCount = new Map(), candidates = [], diagEnd = new Map();
   rRuns.forEach(({ lines: ls }, rIdx) => {
     for (let i = 0; i + 2 < ls.length; i += 1) {
       if (ls[i].used || ls[i + 1].used || ls[i + 2].used || !(ls[i].norm || ls[i + 1].norm || ls[i + 2].norm)) continue;
+      if (i > 0 && !ls[i - 1].used && ls[i - 1].norm === ls[i].norm && ls[i].norm === ls[i + 1].norm && ls[i + 1].norm === ls[i + 2].norm) continue;
       const key = `${ls[i].norm}\n${ls[i + 1].norm}\n${ls[i + 2].norm}`, b = index.get(key) ?? (index.set(key, []), index.get(key));
       if (b.length < MAX_TRIGRAM_BUCKET) b.push([rIdx, i]);
     }
@@ -72,7 +73,12 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
   aRuns.forEach(({ lines: als }, aIdx) => {
     for (let j = 0; j + 2 < als.length; j += 1) {
       if (als[j].used || als[j + 1].used || als[j + 2].used) continue;
-      for (const [rIdx, i] of index.get(`${als[j].norm}\n${als[j + 1].norm}\n${als[j + 2].norm}`) ?? []) {
+      const key = `${als[j].norm}\n${als[j + 1].norm}\n${als[j + 2].norm}`, hits = index.get(key);
+      if (!hits) continue;
+      const seen = aKeyCount.get(key) ?? 0;
+      if (seen >= MAX_TRIGRAM_BUCKET) continue;
+      aKeyCount.set(key, seen + 1);
+      for (const [rIdx, i] of hits) {
         const dKey = `${rIdx}:${aIdx}:${i - j}`; if (i < (diagEnd.get(dKey) ?? -1)) continue;
         const rls = rRuns[rIdx].lines; let rs = i, as = j, len = 3;
         while (rs > 0 && as > 0 && !rls[rs - 1].used && !als[as - 1].used && rls[rs - 1].norm === als[as - 1].norm) { rs -= 1; as -= 1; }
@@ -82,12 +88,19 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
       }
     }
   });
-  candidates.sort((x, y) => y.len - x.len || rRuns[x.rIdx].file.localeCompare(rRuns[y.rIdx].file) || rRuns[x.rIdx].lines[x.rs].lineNumber - rRuns[y.rIdx].lines[y.rs].lineNumber || aRuns[x.aIdx].file.localeCompare(aRuns[y.aIdx].file) || aRuns[x.aIdx].lines[x.as].lineNumber - aRuns[y.aIdx].lines[y.as].lineNumber);
-  for (const c of candidates) {
-    const rRun = rRuns[c.rIdx], aRun = aRuns[c.aIdx]; let subStart = -1;
-    const flushSub = (endEx) => { if (subStart < 0) return; const t = trimSlice(rRun.lines, c.rs + subStart, endEx - subStart); if (t.nonBlank >= 3 && t.alnum >= 20) markPair(rRun, c.rs + subStart + t.offset, aRun, c.as + subStart + t.offset, t.len); subStart = -1; };
-    for (let k = 0; k < c.len; k += 1) if (!rRun.lines[c.rs + k].used && !aRun.lines[c.as + k].used) { if (subStart < 0) subStart = k; } else flushSub(k);
-    flushSub(c.len);
+  const cmpCand = (x, y) => y.len - x.len || rRuns[x.rIdx].file.localeCompare(rRuns[y.rIdx].file) || rRuns[x.rIdx].lines[x.rs].lineNumber - rRuns[y.rIdx].lines[y.rs].lineNumber || aRuns[x.aIdx].file.localeCompare(aRuns[y.aIdx].file) || aRuns[x.aIdx].lines[x.as].lineNumber - aRuns[y.aIdx].lines[y.as].lineNumber;
+  const byLen = new Map(); let maxLen = 0;
+  for (const c of candidates) { if (c.len > maxLen) maxLen = c.len; let b = byLen.get(c.len); if (!b) byLen.set(c.len, (b = [])); b.push(c); }
+  for (let len = maxLen; len >= 3; len -= 1) {
+    const bucket = byLen.get(len); if (!bucket) continue;
+    for (const c of bucket.sort(cmpCand)) {
+      const rRun = rRuns[c.rIdx], aRun = aRuns[c.aIdx], subs = []; let subStart = -1, clipped = false;
+      const flushSub = (endEx) => { if (subStart < 0) return; const t = trimSlice(rRun.lines, c.rs + subStart, endEx - subStart); if (t.nonBlank >= 3 && t.alnum >= 20) subs.push({ rIdx: c.rIdx, rs: c.rs + subStart + t.offset, aIdx: c.aIdx, as: c.as + subStart + t.offset, len: t.len }); subStart = -1; };
+      for (let k = 0; k < c.len; k += 1) if (!rRun.lines[c.rs + k].used && !aRun.lines[c.as + k].used) { if (subStart < 0) subStart = k; } else { clipped = true; flushSub(k); }
+      flushSub(c.len);
+      if (!clipped && subs[0]?.len === c.len) markPair(rRun, c.rs, aRun, c.as, c.len);
+      else for (const s of subs) { let b = byLen.get(s.len); if (!b) byLen.set(s.len, (b = [])); b.push(s); }
+    }
   }
   const unmovedByFile = new Map(), allRanges = [];
   for (const aRun of aRuns) for (const l of aRun.lines) if (!l.used) { let arr = unmovedByFile.get(aRun.file); if (!arr) unmovedByFile.set(aRun.file, (arr = [])); arr.push(l.lineNumber); }
