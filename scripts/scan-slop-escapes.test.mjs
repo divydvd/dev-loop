@@ -751,6 +751,20 @@ test("T11: marks verbatim moved suppressions, delays, and 6-line comment blocks 
 
   const editedCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", baseSha, "--strict"]);
   assert.equal(editedCli.status, 1);
+
+  if (process.platform !== "win32") {
+    commitFiles(
+      repoDir,
+      {
+        "src/ExtractedInvoiceEngine.kt": "",
+        'src/quo"ted\tInvoice.kt': legacyLines.join("\n"),
+      },
+      "move legacy invoice engine into C-quoted path with quote and tab",
+    );
+    const quotedRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+    assert.equal(quotedRes.blockingCount, 0);
+    assert.ok(quotedRes.findings.some((f) => f.file === 'src/quo"ted\tInvoice.kt' && f.movedFromBase === true));
+  }
 });
 
 

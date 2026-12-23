@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { globToRegExp as packGlobToRegExp, loadProjectPack } from "./pack-loader.mjs";
 import { computeDiffMoveStats, evaluateSizeBudget } from "./diff-move-budget.mjs";
-import { scanSlopEscapes } from "./scan-slop-escapes.mjs";
+import { isScannableCodeFile, scanSlopEscapes } from "./scan-slop-escapes.mjs";
 
 const MAX_PACKET_SLOP_FINDINGS = 20;
 
@@ -592,7 +592,8 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const [mode, roles, synthesisJudge, judgeRole] = harmless ? ["exempt", [], false, null] : shouldEscalatePanel ? ["panel", [...builtInPanelRoles, ...allocatedPack.map((r) => r.id)], true, "skeptic-judge"] : ["single", ["single-reviewer"], false, null];
   const moveRef = head === "WORKTREE" ? "WORKTREE" : resolvedHead;
   const moveStats = harmless ? { movedProdLines: 0, nonMovedProdLines: 0, nonMovedAddedProdLines: 0, nonMovedDeletedProdLines: 0, sizeBudget: evaluateSizeBudget({ prodLinesChanged: 0, movedProdLines: 0, nonMovedProdLines: 0 }), nonMovedAddedRanges: [], totalNonMovedAddedRanges: 0, movedAddedLinesByFile: new Map() } : computeDiffMoveStats({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, isProdFile: isProductionFile });
-  const slopScan = harmless ? null : scanSlopEscapes({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, strict: false, movedAddedLinesByFile: moveStats.movedAddedLinesByFile });
+  const reuseCodeMoves = !changedFiles.some((f) => isProductionFile(f) && !isScannableCodeFile(f));
+  const slopScan = harmless ? null : scanSlopEscapes({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, strict: false, movedAddedLinesByFile: reuseCodeMoves ? moveStats.movedAddedLinesByFile : null });
   const sortedSlopFindings = slopScan ? [...slopScan.findings].sort((a, b) => Number(Boolean(a.movedFromBase)) - Number(Boolean(b.movedFromBase))) : [];
   const slopEscapes = slopScan ? { mode: slopScan.mode, findingsCount: slopScan.findingsCount, byRule: slopScan.byRule, findings: sortedSlopFindings } : { mode: "shadow", findingsCount: 0, byRule: {}, findings: [] };
   const result = { repoRoot: realRepoRoot, base, baseSha, mergeBaseSha, headRef: head, head: resolvedHead, mode, followUp, budgetMode: effectiveBudget, budgetSource, prodLinesChanged, movedProdLines: moveStats.movedProdLines, nonMovedProdLines: moveStats.nonMovedProdLines, nonMovedAddedProdLines: moveStats.nonMovedAddedProdLines, nonMovedDeletedProdLines: moveStats.nonMovedDeletedProdLines, sizeBudget: moveStats.sizeBudget, nonMovedAddedRanges: moveStats.nonMovedAddedRanges, totalNonMovedAddedRanges: moveStats.totalNonMovedAddedRanges, totalLinesChanged, touchesRiskyArea, matchedRiskyAreas, triggeredDomains, packId: pack?.packId ?? null, matchedPackRoles: matchedPackObjects.map((r) => r.id), mergedIntoArchCorrectness: mergedPack.map((r) => r.id), roles, synthesisJudge, judgeRole, changedFiles, checklistLoaded, slopEscapes, outDir: resolvedOutDir, packets: [] };

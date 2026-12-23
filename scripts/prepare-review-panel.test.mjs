@@ -2845,6 +2845,39 @@ test("37. sorts movedFromBase=false slop findings ahead of movedFromBase=true le
   }
 });
 
+test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and prevents operational Markdown examples from masking slop findings", (t) => {
+  const docSnippet = [
+    "export function sampleExample(x: any): number {",
+    "  // @ts-ignore operational-doc-example",
+    "  const coerced: number = x;",
+    "  return coerced + 1;",
+    "}",
+  ];
+  const { repoDir, baseSha } = makeFixtureRepo(t, {
+    "assets/logo.bin": "\u0000\u0001\u0002\u0003",
+    "skills/dev-loop/SKILL.md": ["# Skill", ...docSnippet, ""].join("\n"),
+  });
+
+  writeFileSync(join(repoDir, "assets/logo.bin"), Buffer.from([0x00, 0x09, 0x08, 0x07]));
+  const paddingLines = Array.from({ length: 393 }, (_, i) => `export const linePad${i} = ${i};`);
+  writeAndCommit(repoDir, {
+    "skills/dev-loop/SKILL.md": "# Skill\n",
+    "src/app.ts": [...docSnippet, ...paddingLines, ""].join("\n"),
+  });
+
+  const commitRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--json"]).stdout);
+  assert.equal(commitRes.prodLinesChanged, commitRes.nonMovedProdLines + 2 * commitRes.movedProdLines);
+  assert.ok(commitRes.prodLinesChanged > 400);
+  assert.equal(commitRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(commitRes.sizeBudget.withinBudget, false);
+  assert.equal(commitRes.slopEscapes.findingsCount, 1);
+  assert.equal(commitRes.slopEscapes.findings[0].movedFromBase, false);
+
+  symlinkSync("app.ts", join(repoDir, "src/app-link.ts"));
+  const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(wtRes.prodLinesChanged, wtRes.nonMovedProdLines + 2 * wtRes.movedProdLines);
+});
+
 
 
 

@@ -9,7 +9,17 @@ export const MAX_NON_MOVED_RANGES = 25, MAX_TRIGRAM_BUCKET = 64;
 const ALNUM_RE = /[\p{L}\p{N}]/gu;
 const runGit = (cwd, args) => execFileSync("git", args, { cwd, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 const validateRef = (ref, flag) => { const s = typeof ref === "string" ? ref.trim() : ""; if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw new Error(`Invalid or missing ${flag}: ${ref}`); return s; };
-const unquotePath = (raw) => { const s = raw.replace(/\r$/, "").trim(); return s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1).replace(/\\([\\"])/g, "$1") : s; };
+function unquotePath(raw) {
+  const s = raw.replace(/\r$/, "").trim(); if (!(s.startsWith('"') && s.endsWith('"'))) return s;
+  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
+  for (let i = 1; i < s.length - 1; i += 1) {
+    const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
+    if (o) { bytes.push(Number.parseInt(o[0], 8)); i += o[0].length; }
+    else if (s[i] === "\\") { const cp = s.codePointAt(++i) ?? 0; bytes.push(...(Object.hasOwn(esc, s[i]) ? [esc[s[i]]] : Buffer.from(String.fromCodePoint(cp)))); if (cp > 0xffff) i += 1; }
+    else { const cp = s.codePointAt(i); bytes.push(...Buffer.from(String.fromCodePoint(cp))); if (cp > 0xffff) i += 1; }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
 
 function defaultIsProductionFile(relPath) {
   const p = String(relPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
@@ -132,18 +142,23 @@ export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeB
     const [addStr, delStr, ...rest] = tok.split("\t"), filePath = rest.join("\t");
     if (!filePath || !isProdFile(filePath)) continue;
     seenPaths.add(filePath);
-    if (addStr !== "-") totalAdded += Number.parseInt(addStr, 10) || 0;
-    if (delStr !== "-") totalDeleted += Number.parseInt(delStr, 10) || 0;
+    totalAdded += addStr === "-" ? 1 : Number.parseInt(addStr, 10) || 0;
+    totalDeleted += delStr === "-" ? 1 : Number.parseInt(delStr, 10) || 0;
   }
   const { removedRuns, addedRuns, wholeDeletedFiles, wholeAddedFiles } = parseDiffRuns(runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...rangeArgs]), isProdFile);
   if (cleanHead === "WORKTREE") {
     const prefix = `${realRoot}${sep}`;
     for (const relPath of runGit(realRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean)) {
       if (seenPaths.has(relPath) || !isProdFile(relPath)) continue;
-      const abs = resolve(realRoot, relPath); if (!abs.startsWith(prefix) || !existsSync(abs) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) continue;
-      const buf = readFileSync(abs); if (buf.includes(0)) continue;
-      const rawLines = buf.toString("utf8").split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
-      totalAdded += rawLines.length; wholeAddedFiles.add(relPath); addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
+      const abs = resolve(realRoot, relPath); if (!abs.startsWith(prefix)) continue;
+      let st; try { st = lstatSync(abs); } catch { continue; }
+      if (st.isSymbolicLink()) { totalAdded += 1; continue; }
+      if (!st.isFile() || !existsSync(abs) || !realpathSync(abs).startsWith(prefix)) continue;
+      const buf = readFileSync(abs), utf8 = buf.toString("utf8");
+      totalAdded += utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length;
+      if (buf.includes(0)) continue;
+      const rawLines = utf8.split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
+      wholeAddedFiles.add(relPath); addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
     }
   }
   const prodLinesChanged = totalAdded + totalDeleted, matched = matchMovedBlocks(removedRuns, addedRuns, { wholeDeletedFiles, wholeAddedFiles });
