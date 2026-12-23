@@ -2760,6 +2760,119 @@ test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while pre
     } finally {
       rmSync(shallowDir, { recursive: true, force: true });
     }
+
+    // Pure file rename (GitHub files API reports additions: 0, deletions: 0) still computes movedProdLines via --no-renames
+    writeFileSync(join(repoDir, "src/RenameSource.js"), "export const r1 = 1;\nexport const r2 = 2;\nexport const r3 = 3;\nexport const r4 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed rename source"]);
+    const preRenameSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["mv", "src/RenameSource.js", "src/RenameDest.js"]);
+    git(repoDir, ["commit", "-m", "refactor: pure file rename"]);
+    const renameSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Multi-commit rebase-merge (2 linear commits on main, mergeCommit = tip) diffs across all 2 commits, not just tip^1..tip
+    writeFileSync(join(repoDir, "src/RebasePart1.js"), "export const p1 = 1;\nexport const p2 = 2;\nexport const p3 = 3;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: rebase commit 1"]);
+    const rbCommit1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/RebasePart2.js"), "export const q1 = 10;\nexport const q2 = 20;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: rebase commit 2"]);
+    const rbCommit2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const renameAndRebaseRep = collectMetrics({
+      repo: "owner/repo",
+      prs: [
+        {
+          number: 104,
+          title: "refactor: pure file rename",
+          createdAt: "2026-12-21T13:00:00Z",
+          mergedAt: "2026-12-21T13:10:00Z",
+          baseRefOid: preRenameSha,
+          headRefOid: renameSha,
+          mergeCommit: { oid: renameSha },
+          body: "",
+          files: [{ path: "src/RenameDest.js", additions: 0, deletions: 0 }],
+          commits: [{ oid: renameSha, committedDate: "2026-12-21T13:05:00Z" }],
+        },
+        {
+          number: 105,
+          title: "feat: two-commit rebase merge",
+          createdAt: "2026-12-21T14:00:00Z",
+          mergedAt: "2026-12-21T14:10:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+            { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+          ],
+        },
+        {
+          number: 106,
+          title: "feat: multi-commit PR without mergeCommit uses baseRefOid",
+          createdAt: "2026-12-21T14:20:00Z",
+          mergedAt: "2026-12-21T14:30:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: null,
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+            { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+          ],
+        },
+      ],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(renameAndRebaseRep.perPrMoveStats, [
+      { number: 104, prodLines: 0, movedProdLines: 4, nonMovedProdLines: 0 },
+      { number: 105, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+      { number: 106, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+    ]);
+
+    // Ambiguous multi-commit headRefOid fallback without baseRefOid marks pr_range_unknown and nulls nonMovedProdLines instead of diffing only tip^1..tip
+    const unknownRangeRep = collectMetrics({
+      repo: "owner/repo",
+      prs: [{
+        number: 107,
+        title: "feat: multi-commit PR without mergeCommit or baseRefOid",
+        createdAt: "2026-12-21T15:00:00Z",
+        mergedAt: "2026-12-21T15:10:00Z",
+        headRefOid: rbCommit2,
+        mergeCommit: null,
+        body: "",
+        files: [
+          { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+          { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+        ],
+        commits: [
+          { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+          { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+        ],
+      }],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(unknownRangeRep.perPrMoveStats, [
+      { number: 107, prodLines: 5, movedProdLines: null, nonMovedProdLines: null },
+    ]);
+    assert.equal(unknownRangeRep.medianNonMovedProdLines, null);
+    assert.ok(unknownRangeRep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }

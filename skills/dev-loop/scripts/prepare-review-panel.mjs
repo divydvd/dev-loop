@@ -2,11 +2,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { globToRegExp as packGlobToRegExp, loadProjectPack } from "./pack-loader.mjs";
-import { computeDiffMoveStats, evaluateSizeBudget } from "./diff-move-budget.mjs";
+import { collectNumstat, computeDiffMoveStats, DIFF_DETERMINISTIC_ARGS, evaluateSizeBudget, GIT_PATH_ARGS } from "./diff-move-budget.mjs";
 import { isScannableCodeFile, scanSlopEscapes } from "./scan-slop-escapes.mjs";
 
 const MAX_PACKET_SLOP_FINDINGS = 20;
@@ -46,7 +46,7 @@ const gitConfigOrNull = (cwd, rev, rel, seen = null, depth = 0, asBuffer = false
   if (resolved === null) throw new Error(`Broken symlinked config: ${c} -> ${next}`);
   return !inSym && resolved === Symbol.for("dev-loop.tree") ? (allowDir ? null : (() => { throw new Error(`Expected regular file, got directory: ${c}`); })()) : resolved;
 };
-const isInsideOrEqual = (baseDir, target) => { const r = relative(baseDir, target); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+const isInsideOrEqual = (baseDir, target) => { const r = relative(baseDir, target); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
 function resolveRealTarget(targetPath) {
   const tail = [];
   let cur = resolve(targetPath);
@@ -343,14 +343,6 @@ function parseReviewChecklist(checklistText) {
   }
   return rules;
 }
-function parseNumstatZ(raw) {
-  const stats = new Map();
-  for (const entry of raw.split("\0").filter(Boolean)) {
-    const [addStr, delStr, ...rest] = entry.split("\t");
-    if (rest.length) stats.set(rest.join("\t"), { added: addStr === "-" ? 1 : Number.parseInt(addStr, 10) || 0, deleted: delStr === "-" ? 1 : Number.parseInt(delStr, 10) || 0 });
-  }
-  return stats;
-}
 const extractChangedHunkLines = (diff) => diff.split(/\r?\n/).filter((l) => (l.startsWith("+") && !l.startsWith("+++ ")) || (l.startsWith("-") && !l.startsWith("--- "))).map((l) => l.slice(1)).join("\n");
 function extractEnclosingHeadings(fileText, lineNums) {
   if (!fileText || !lineNums.length) return "";
@@ -401,14 +393,8 @@ function renderSlopEscapesSection(slopEscapes) {
 }
 function renderMoveAwareSection(result) {
   if (!(result.movedProdLines > 0)) return [];
-  const lines = [
-    "## Move-Aware Refactor Focus",
-    `- **Moved production lines:** \`${result.movedProdLines}\` | **Non-moved production lines:** \`${result.nonMovedProdLines}\` (\`+${result.nonMovedAddedProdLines}/-${result.nonMovedDeletedProdLines}\`) | **Refactor move budget (\`<= 900\` moved, \`<= 200\` glue):** \`${result.sizeBudget.withinRefactorMoveBudget}\``,
-    "- Verify Two-Hats discipline: confirm zero silent behavior drift inside moved blocks, inspect every `edited-near-move` range first, and check caller delegation wiring.",
-    ...result.nonMovedAddedRanges.map((r) => `- \`${String(r.file).replace(/[\x00-\x1F\x7F`]/g, "_")}:${r.startLine === r.endLine ? r.startLine : `${r.startLine}-${r.endLine}`}\` [\`${r.kind}\`]`),
-  ];
-  if (result.totalNonMovedAddedRanges > result.nonMovedAddedRanges.length) lines.push(`- ... (${result.totalNonMovedAddedRanges - result.nonMovedAddedRanges.length} additional range(s) omitted; see \`routing.json\`)`);
-  return [lines.join("\n")];
+  const omitted = result.totalNonMovedAddedRanges - result.nonMovedAddedRanges.length;
+  return [["## Move-Aware Refactor Focus", `- **Moved production lines:** \`${result.movedProdLines}\` | **Non-moved production lines:** \`${result.nonMovedProdLines}\` (\`+${result.nonMovedAddedProdLines}/-${result.nonMovedDeletedProdLines}\`) | **Refactor move budget (\`<= 900\` moved, \`<= 200\` glue):** \`${result.sizeBudget.withinRefactorMoveBudget}\``, "- Verify Two-Hats discipline: confirm zero silent behavior drift inside moved blocks, inspect every `edited-near-move` range first, and check caller delegation wiring.", ...result.nonMovedAddedRanges.map((r) => `- \`${String(r.file).replace(/[\x00-\x1F\x7F`]/g, "_")}:${r.startLine === r.endLine ? r.startLine : `${r.startLine}-${r.endLine}`}\` [\`${r.kind}\`]`), ...(omitted > 0 ? [`- ... (${omitted} additional range(s) omitted; inspect full \`git diff\`)`] : [])].join("\n")];
 }
 function renderPackSections({ role, pack, packRoleById, matchedPackObjects, mergedPack }) {
   const sections = [];
@@ -495,25 +481,25 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
 
   if (head === "WORKTREE") {
     mergeBaseSha = resolveMergeBase(currentHeadSha);
-    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mergeBaseSha]));
-    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U3", mergeBaseSha]);
+    fileStats = collectNumstat(realRepoRoot, [mergeBaseSha, "--"]);
+    const rawCtx = runGit(realRepoRoot, [...GIT_PATH_ARGS, "diff", ...DIFF_DETERMINISTIC_ARGS, "--src-prefix=a/", "--dst-prefix=b/", "-U3", mergeBaseSha, "--"]);
     diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: readWorktreeFile(join(realRepoRoot, rel)) }));
-    const hash = createHash("sha256").update(`mergeBase:${mergeBaseSha}\n`).update(runGit(realRepoRoot, ["diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", mergeBaseSha], "buffer"));
+    const hash = createHash("sha256").update(`mergeBase:${mergeBaseSha}\n`).update(runGit(realRepoRoot, [...GIT_PATH_ARGS, "diff", "--binary", ...DIFF_DETERMINISTIC_ARGS, mergeBaseSha, "--"], "buffer"));
     const extraHunks = [extractChangedHunkLines(rawCtx)];
     const prodExtra = [];
     for (const rel of runGit(realRepoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort()) {
-      const full = join(realRepoRoot, rel), prevDel = fileStats.get(rel)?.deleted ?? 0;
+      const full = join(realRepoRoot, rel);
       let st;
       try { st = lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink()) {
         const target = readlinkSync(full);
         hash.update(`\0symlink:${rel}:${st.mode}:${target}\0`);
-        fileStats.set(rel, { added: 1, deleted: prevDel });
+        fileStats.set(rel, { added: 1, deleted: fileStats.get(rel)?.deleted ?? 0 });
         extraHunks.push(target); if (!isTestOrGeneratedFile(rel)) prodExtra.push(target);
       } else if (st.isFile() && existsSync(full) && isInsideOrEqual(realRepoRoot, realpathSync(full))) {
         const bytes = readFileSync(full), bin = bytes.includes(0), utf8 = bin ? "" : bytes.toString("utf8");
         hash.update(`\0file:${rel}:${st.mode}\0`).update(bytes);
-        fileStats.set(rel, { added: bin ? 1 : utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: prevDel });
+        fileStats.set(rel, { added: bin ? 1 : utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: fileStats.get(rel)?.deleted ?? 0 });
         untrackedTextByPath.set(rel, bin ? null : utf8);
         if (!bin) { extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8); }
       }
@@ -524,8 +510,8 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   } else {
     resolvedHead = runGit(realRepoRoot, ["rev-parse", "--verify", `${head}^{commit}`]).trim();
     mergeBaseSha = resolveMergeBase(resolvedHead);
-    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mergeBaseSha, resolvedHead]));
-    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U3", mergeBaseSha, resolvedHead]);
+    fileStats = collectNumstat(realRepoRoot, [mergeBaseSha, resolvedHead, "--"]);
+    const rawCtx = runGit(realRepoRoot, [...GIT_PATH_ARGS, "diff", ...DIFF_DETERMINISTIC_ARGS, "--src-prefix=a/", "--dst-prefix=b/", "-U3", mergeBaseSha, resolvedHead, "--"]);
     diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: gitBlobOrNull(realRepoRoot, resolvedHead, rel) }));
     diffHunkText = extractChangedHunkLines(rawCtx);
   }
@@ -589,12 +575,10 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const allocatedPack = shouldEscalatePanel ? matchedPackObjects.slice(0, Math.max(0, maxSlots - builtInPanelRoles.length)) : [];
   const mergedPack = shouldEscalatePanel ? matchedPackObjects.slice(allocatedPack.length) : [];
   const [mode, roles, synthesisJudge, judgeRole] = harmless ? ["exempt", [], false, null] : shouldEscalatePanel ? ["panel", [...builtInPanelRoles, ...allocatedPack.map((r) => r.id)], true, "skeptic-judge"] : ["single", ["single-reviewer"], false, null];
-  const moveRef = head === "WORKTREE" ? "WORKTREE" : resolvedHead;
+  const moveRef = head === "WORKTREE" ? "WORKTREE" : resolvedHead, reuseCodeMoves = !changedFiles.some((f) => isProductionFile(f) && !isScannableCodeFile(f));
   const moveStats = harmless ? { movedProdLines: 0, nonMovedProdLines: 0, nonMovedAddedProdLines: 0, nonMovedDeletedProdLines: 0, sizeBudget: evaluateSizeBudget({ prodLinesChanged: 0, movedProdLines: 0, nonMovedProdLines: 0 }), nonMovedAddedRanges: [], totalNonMovedAddedRanges: 0, movedAddedLinesByFile: new Map() } : computeDiffMoveStats({ repoRoot: realRepoRoot, mergeBaseSha, head: moveRef, isProdFile: isProductionFile });
-  const reuseCodeMoves = !changedFiles.some((f) => isProductionFile(f) && !isScannableCodeFile(f));
-  const slopScan = harmless ? null : scanSlopEscapes({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, strict: false, movedAddedLinesByFile: reuseCodeMoves ? moveStats.movedAddedLinesByFile : null });
-  const sortedSlopFindings = slopScan ? [...slopScan.findings].sort((a, b) => Number(Boolean(a.movedFromBase)) - Number(Boolean(b.movedFromBase))) : [];
-  const slopEscapes = slopScan ? { mode: slopScan.mode, findingsCount: slopScan.findingsCount, byRule: slopScan.byRule, findings: sortedSlopFindings } : { mode: "shadow", findingsCount: 0, byRule: {}, findings: [] };
+  const slopScan = harmless ? null : scanSlopEscapes({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, strict: false, movedAddedLinesByFile: reuseCodeMoves ? moveStats.movedAddedLinesByFile : null, movedLineSourcesByFile: reuseCodeMoves ? moveStats.movedLineSourcesByFile : null });
+  const slopEscapes = slopScan ? { mode: slopScan.mode, findingsCount: slopScan.findingsCount, byRule: slopScan.byRule, findings: [...slopScan.findings].sort((a, b) => Number(Boolean(a.movedFromBase)) - Number(Boolean(b.movedFromBase))) } : { mode: "shadow", findingsCount: 0, byRule: {}, findings: [] };
   const result = { repoRoot: realRepoRoot, base, baseSha, mergeBaseSha, headRef: head, head: resolvedHead, mode, followUp, budgetMode: effectiveBudget, budgetSource, prodLinesChanged, movedProdLines: moveStats.movedProdLines, nonMovedProdLines: moveStats.nonMovedProdLines, nonMovedAddedProdLines: moveStats.nonMovedAddedProdLines, nonMovedDeletedProdLines: moveStats.nonMovedDeletedProdLines, sizeBudget: moveStats.sizeBudget, nonMovedAddedRanges: moveStats.nonMovedAddedRanges, totalNonMovedAddedRanges: moveStats.totalNonMovedAddedRanges, totalLinesChanged, touchesRiskyArea, matchedRiskyAreas, triggeredDomains, packId: pack?.packId ?? null, matchedPackRoles: matchedPackObjects.map((r) => r.id), mergedIntoArchCorrectness: mergedPack.map((r) => r.id), roles, synthesisJudge, judgeRole, changedFiles, checklistLoaded, slopEscapes, outDir: resolvedOutDir, packets: [] };
   if (resolvedOutDir) {
     const writeOut = prepareSafeOutDir(resolvedOutDir, realRepoRoot, new Set(packRoleById.keys()));

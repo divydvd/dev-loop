@@ -589,18 +589,39 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
   const ledgerData = readJsonSafe(ledgerDir ? join(ledgerDir, "ledger.json") : null);
   const sessionAnalysis = analyzeSessions(prs, { sessionsDir, repo, windowPrNumbers: windowPrs.map((p) => p.number) });
   let verifiedCount = 0, verifiableCount = 0, firstPushGreenCount = 0, commitInfoCount = 0, durablePassCount = 0, eligibleYieldCount = 0;
-  const canCheckMoves = !truncated && !shallowCheckout && Boolean(checkoutDir && existsSync(checkoutDir));
-  const buckets = { trivial: [], small: [], "multi-task": [] }, perPrMoveStats = [];
+  const buckets = { trivial: [], small: [], "multi-task": [] };
+  const perPrMoveStats = [], canCheckMoves = !truncated && !shallowCheckout && Boolean(checkoutDir && existsSync(checkoutDir));
+  const rev = (ref) => { const r = runGit(checkoutDir, ["rev-parse", "--verify", ref]); return r.ok ? r.stdout.trim() : ""; };
+  const matchesPrFiles = (pr, baseRef, headRef) => {
+    const r = !pr?.filesTruncated && Array.isArray(pr?.files) ? runGit(checkoutDir, ["-c", "core.quotePath=false", "diff", "-M", "--no-ext-diff", "--no-textconv", "--numstat", "-z", baseRef, headRef]) : { ok: false };
+    if (!r.ok) return false;
+    const parts = r.stdout.split("\0"), got = new Map();
+    for (let i = 0; i < parts.length; i += 1) if (parts[i]) { const [a, d, ...rest] = parts[i].split("\t"), dest = rest.join("\t") === "" ? (parts[(i += 2)] || "") : rest.join("\t"); if (dest) got.set(dest, a === "-" ? "-:-" : `${Number.parseInt(a, 10) || 0}:${Number.parseInt(d, 10) || 0}`); }
+    return got.size === pr.files.length && pr.files.every((f) => { const v = got.get(f.path); return v === `${f.additions}:${f.deletions}` || (v === "-:-" && f.additions === 0 && f.deletions === 0); });
+  };
+  const resolvePrMoveRange = (pr) => {
+    const m = String(pr?.mergeCommit?.oid || ""), h = String(pr?.headRefOid || ""), b = String(pr?.baseRefOid || ""), n = Number(pr?.commitsTotalCount ?? (Array.isArray(pr?.commits) ? pr.commits.length : 1));
+    if (SHA_RE.test(m)) {
+      const mc = rev(`${m}^{commit}`), p1 = mc ? rev(`${m}^1`) : "", pn = !pr?.commitsTruncated && n > 1 && mc ? rev(`${m}~${n}`) : "";
+      if (!p1) return { reason: "commits_missing" };
+      if (rev(`${m}^2`) || (!pr?.commitsTruncated && n <= 1)) return { mergeBaseSha: p1, head: m };
+      if (SHA_RE.test(b) && rev(`${b}^{commit}`) && (p1 === b || (pn && pn === b))) return { mergeBaseSha: p1 === b ? p1 : pn, head: m };
+      if (!pr?.commitsTruncated && pn && Array.isArray(pr?.commits) && pr.commits.length === n && pr.commits.every((c) => SHA_RE.test(c?.oid || "")) && pr.commits[n - 1].oid === m && rev(`${m}~${n - 1}`) === pr.commits[0].oid) return { mergeBaseSha: pn, head: m };
+      const m1 = matchesPrFiles(pr, p1, m), mn = Boolean(pn) && matchesPrFiles(pr, pn, m);
+      return m1 && !mn ? { mergeBaseSha: p1, head: m } : mn && !m1 ? { mergeBaseSha: pn, head: m } : { reason: "pr_range_unknown" };
+    }
+    if (!SHA_RE.test(h) || !rev(`${h}^{commit}`)) return { reason: "commits_missing" };
+    if (SHA_RE.test(b)) return rev(`${b}^{commit}`) ? { base: b, head: h } : { reason: "commits_missing" };
+    const hp = !pr?.commitsTruncated && Array.isArray(pr?.commits) && pr.commits.length === 1 && !(pr?.commitsTotalCount > 1) ? rev(`${h}^1`) : "";
+    return hp ? { mergeBaseSha: hp, head: h } : { reason: "pr_range_unknown" };
+  };
   for (const pr of windowPrs) {
     const routeNotes = [];
     const route = classifyRoute(pr, { checkoutDir, unknownOut: routeNotes }), prodLines = productionLinesChanged(pr), ev = verifyPrEvidence(pr, { repo, ledgerData, checkoutDir });
-    const mergeSha = String(pr?.mergeCommit?.oid || pr?.headRefOid || "");
-    let movedProdLines = null, nonMovedProdLines = null;
-    if (!truncated && prodLines === 0) { movedProdLines = 0; nonMovedProdLines = 0; }
-    else if (canCheckMoves && prodLines !== null && SHA_RE.test(mergeSha) && runGit(checkoutDir, ["rev-parse", "--verify", `${mergeSha}^1`]).ok) {
-      try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, mergeBaseSha: `${mergeSha}^1`, head: mergeSha, isProdFile: isProductionPath })); } catch {}
-    }
-    if (!truncated && prodLines !== null && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : "commits_missing");
+    let movedProdLines = null, nonMovedProdLines = null, moveFailureReason = "commits_missing";
+    if (!truncated && prodLines === 0 && Array.isArray(pr?.files) && !pr.files.some((f) => isProductionPath(f.path))) movedProdLines = nonMovedProdLines = 0;
+    else if (canCheckMoves && prodLines !== null) { const range = resolvePrMoveRange(pr); if (range.reason) moveFailureReason = range.reason; else try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, ...range, isProdFile: isProductionPath })); } catch {} }
+    if (!truncated && prodLines !== null && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : moveFailureReason);
     perPrMoveStats.push({ number: pr.number, prodLines, movedProdLines, nonMovedProdLines });
     if (ev.verified !== null) { verifiableCount += 1; if (ev.verified) verifiedCount += 1; }
     let firstPushGreen = null;
@@ -728,7 +749,7 @@ export function formatMarkdownReport(r) {
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |", ...phaseRows].join("\n");
 }
 
-const PR_GRAPHQL_QUERY = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title url body createdAt mergedAt updatedAt headRefOid mergeCommit{oid} files(first:100){pageInfo{hasNextPage} nodes{path additions deletions}} commits(last:50){totalCount nodes{commit{committedDate}}}}}}}";
+const PR_GRAPHQL_QUERY = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title url body createdAt mergedAt updatedAt baseRefOid headRefOid mergeCommit{oid} files(first:100){pageInfo{hasNextPage} nodes{path additions deletions}} commits(last:50){totalCount nodes{commit{oid committedDate}}}}}}}";
 
 export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cutoffMs = -Infinity } = {}) {
   const [owner, name] = String(repo || "").split("/");
@@ -739,7 +760,7 @@ export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cuto
     const args = ["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${PR_GRAPHQL_QUERY}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])];
     const conn = JSON.parse(execFn("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }))?.data?.repository?.pullRequests;
     const nodes = conn?.nodes || [];
-    for (const n of nodes) out.push({ ...n, filesTruncated: Boolean(n.files?.pageInfo?.hasNextPage), files: n.files?.nodes || [], commits: (n.commits?.nodes || []).map((c) => c.commit).filter(Boolean) });
+    for (const n of nodes) out.push({ ...n, filesTruncated: Boolean(n.files?.pageInfo?.hasNextPage), files: n.files?.nodes || [], commitsTotalCount: n.commits?.totalCount ?? null, commitsTruncated: (n.commits?.totalCount ?? 0) > (n.commits?.nodes?.length ?? 0), commits: (n.commits?.nodes || []).map((c) => c.commit).filter(Boolean) });
     const oldestUpdatedMs = nodes.length ? Date.parse(nodes[nodes.length - 1].updatedAt || "") : NaN;
     if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor || (Number.isFinite(cutoffMs) && Number.isFinite(oldestUpdatedMs) && oldestUpdatedMs < cutoffMs)) break;
     if (page === maxPages - 1) truncated = true;

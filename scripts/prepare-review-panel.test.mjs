@@ -2931,6 +2931,52 @@ test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and preve
   assert.notEqual(mdNulRes.mode, "exempt");
 });
 
+test("counts binary add/delete as 1 and modify as 2, handles '..' prefix paths inside repo, and points omitted move-range note to git diff", (t) => {
+  // 1) Binary A=1, D=1, M=2
+  const binRepo = makeFixtureRepo(t, {
+    "src/del.bin": Buffer.from([0x00, 0x01]),
+    "src/mod.bin": Buffer.from([0x00, 0x02]),
+  });
+  git(binRepo.repoDir, ["rm", "src/del.bin"]);
+  writeFileSync(join(binRepo.repoDir, "src/add.bin"), Buffer.from([0x00, 0x03]));
+  writeFileSync(join(binRepo.repoDir, "src/mod.bin"), Buffer.from([0x00, 0x04]));
+  git(binRepo.repoDir, ["add", "-A"]);
+  git(binRepo.repoDir, ["commit", "-m", "binary add+del+mod"]);
+  const binRes = JSON.parse(runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--json"]).stdout);
+  assert.equal(binRes.prodLinesChanged, 4, "add(1) + del(1) + mod(2) = 4");
+  assert.equal(binRes.nonMovedProdLines, 4);
+
+  // 2) Path starting with '..' inside repo: '--out-dir <repo>/..out' must be rejected as inside repo, and untracked '..staging.ts' must be counted
+  const dotDotInsideOut = join(binRepo.repoDir, "..out");
+  const badOutRun = runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--out-dir", dotDotInsideOut, "--json"]);
+  assert.notEqual(badOutRun.status, 0, "--out-dir <repo>/..out is inside repoRoot and must be rejected");
+  assert.match(badOutRun.stderr, /--out-dir must resolve outside --repo-root/);
+
+  const dotFileRepo = makeFixtureRepo(t, { "src/a.ts": "export const a = 1;\n" });
+  writeFileSync(join(dotFileRepo.repoDir, "..staging.ts"), "export const s1 = 1;\nexport const s2 = 2;\n", "utf8");
+  const dotFileRes = JSON.parse(runRouterCli(["--repo-root", dotFileRepo.repoDir, "--base", dotFileRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(dotFileRes.prodLinesChanged, 2, "untracked '..staging.ts' inside repo must be counted");
+
+  // 3) >25 non-moved added ranges in packet.md directs reviewer to full git diff, not routing.json
+  const manyHunksSrc = Array.from({ length: 60 }, (_, i) => `export const base${i} = ${i};`).join("\n") + "\n";
+  const manyHunksRepo = makeFixtureRepo(t, {
+    "src/ManyHunks.ts": manyHunksSrc,
+    "src/MoveBlock.ts": "export function mv() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}\n",
+  });
+  const editedMany = Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? `export const base${i} = ${i};\nexport const added${i} = ${i};` : `export const base${i} = ${i};`)).join("\n") + "\n";
+  writeFileSync(join(manyHunksRepo.repoDir, "src/ManyHunks.ts"), editedMany, "utf8");
+  git(manyHunksRepo.repoDir, ["mv", "src/MoveBlock.ts", "src/MovedBlock.ts"]);
+  git(manyHunksRepo.repoDir, ["add", "-A"]);
+  git(manyHunksRepo.repoDir, ["commit", "-m", "30 non-moved hunks plus move"]);
+  const manyOut = join(manyHunksRepo.outRoot, "many-hunks-out");
+  const manyRun = runRouterCli(["--repo-root", manyHunksRepo.repoDir, "--base", manyHunksRepo.baseSha, "--head", "HEAD", "--out-dir", manyOut, "--json"]);
+  assert.equal(manyRun.status, 0, manyRun.stderr);
+  const packetText = readFileSync(join(manyOut, "single-reviewer-packet.md"), "utf8");
+  assert.match(packetText, /additional range\(s\) omitted; inspect full `git diff`/);
+  assert.doesNotMatch(packetText, /additional range\(s\) omitted; see `routing\.json`/);
+});
+
+
 
 
 

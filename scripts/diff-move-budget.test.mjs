@@ -362,3 +362,110 @@ test("T7 (SJ-2/SJ-3/SJ-4/SJ-6): validates mergeBaseSha without base, handles WOR
   assert.deepEqual(movedLinesJson, [...movedLinesJson].sort((a, b) => a - b));
 });
 
+test("handles unquoted whitespace paths, Python relative indentation, repeated/split spans, binary status accounting, and local diff config", async (t) => {
+  const { computeDiffMoveStats, matchMovedBlocks } = await import("../scripts/diff-move-budget.mjs");
+
+  // 1) Unquoted patch paths with trailing spaces preserve exact file names across git diff
+  if (process.platform !== "win32") {
+    const spacedRepo = makeGitRepo(t, {
+      "src/old trailing ": "export const a1 = 10;\nexport const b1 = 20;\nexport const c1 = 30;\n",
+    });
+    const spacedBase = git(spacedRepo, ["rev-parse", "HEAD"]);
+    git(spacedRepo, ["mv", "src/old trailing ", "src/new trailing "]);
+    git(spacedRepo, ["commit", "-m", "move file with trailing space"]);
+    const spacedStats = computeDiffMoveStats({ repoRoot: spacedRepo, base: spacedBase, head: "HEAD" });
+    assert.equal(spacedStats.movedProdLines, 3);
+    assert.equal(spacedStats.movedAddedLinesByFile.has("src/new trailing "), true);
+  }
+
+  // 2) Python relative indentation: uniform dedent matches, altered relative indentation within block breaks move match
+  const pyMethodRemoved = [{
+    file: "src/service.py",
+    lines: [
+      { lineNumber: 10, raw: "    def compute(x):" },
+      { lineNumber: 11, raw: "        if x > 0:" },
+      { lineNumber: 12, raw: "            total = x + 1" },
+      { lineNumber: 13, raw: "            return total" },
+      { lineNumber: 14, raw: "        return 0" },
+    ],
+  }];
+  const pyUniformDedentAdded = [{
+    file: "src/extracted.py",
+    lines: [
+      { lineNumber: 1, raw: "def compute(x):" },
+      { lineNumber: 2, raw: "    if x > 0:" },
+      { lineNumber: 3, raw: "        total = x + 1" },
+      { lineNumber: 4, raw: "        return total" },
+      { lineNumber: 5, raw: "    return 0" },
+    ],
+  }];
+  assert.equal(matchMovedBlocks(pyMethodRemoved, pyUniformDedentAdded).movedProdLines, 5, "uniform Python dedentation preserves relative block structure");
+
+  const pyBrokenIndentAdded = [{
+    file: "src/extracted.py",
+    lines: [
+      { lineNumber: 1, raw: "def compute(x):" },
+      { lineNumber: 2, raw: "    if x > 0:" },
+      { lineNumber: 3, raw: "        total = x + 1" },
+      { lineNumber: 4, raw: "    return total" }, // dedented out of `if x > 0:` -> control-flow change!
+      { lineNumber: 5, raw: "    return 0" },
+    ],
+  }];
+  const pyBrokenMatch = matchMovedBlocks(pyMethodRemoved, pyBrokenIndentAdded);
+  assert.equal(pyBrokenMatch.movedAddedLinesByFile.get("src/extracted.py")?.has(4) ?? false, false, "dedented statement changing Python control flow must not match as moved");
+  assert.ok(pyBrokenMatch.nonMovedAddedRanges.some((r) => r.file === "src/extracted.py" && r.kind === "edited-near-move" && r.startLine <= 4 && r.endLine >= 4));
+
+  // 3) Repeated blocks > 64 trigrams AND single repeated block split across two destination files
+  const repeatedRemoved = [{
+    file: "src/Table.ts",
+    lines: [
+      ...Array.from({ length: 200 }, (_, i) => ({ lineNumber: i + 1, raw: "  row += 1;" })),
+      { lineNumber: 201, raw: "  flush();" },
+      ...Array.from({ length: 600 }, (_, i) => ({ lineNumber: i + 202, raw: "  row += 1;" })),
+    ],
+  }];
+  const repeatedAdded = [
+    { file: "src/PartA.ts", lines: Array.from({ length: 200 }, (_, i) => ({ lineNumber: i + 1, raw: "  row += 1;" })) },
+    { file: "src/PartB.ts", lines: Array.from({ length: 600 }, (_, i) => ({ lineNumber: i + 1, raw: "  row += 1;" })) },
+  ];
+  assert.equal(matchMovedBlocks(repeatedRemoved, repeatedAdded).movedProdLines, 800, "both 200-line and 600-line repeated spans must match completely");
+
+  const splitRemoved = [{
+    file: "src/AllRepeats.ts",
+    lines: Array.from({ length: 10 }, (_, i) => ({ lineNumber: i + 1, raw: "  step();" })),
+  }];
+  const splitAdded = [
+    { file: "src/Half1.ts", lines: Array.from({ length: 5 }, (_, i) => ({ lineNumber: i + 1, raw: "  step();" })) },
+    { file: "src/Half2.ts", lines: Array.from({ length: 5 }, (_, i) => ({ lineNumber: i + 1, raw: "  step();" })) },
+  ];
+  assert.equal(matchMovedBlocks(splitRemoved, splitAdded).movedProdLines, 10, "10-line block split into two 5-line files must match all 10 lines");
+
+  // 4) Binary A/D/M accounting and pinned diff algorithm/indentHeuristic
+  const repoDir = makeGitRepo(t, {
+    "src/del.bin": Buffer.from([0x00, 0x01, 0x02]),
+    "src/mod.bin": Buffer.from([0x00, 0x03, 0x04]),
+    "src/MoveMe.ts": "export function moveMe() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}\n",
+  });
+  git(repoDir, ["config", "diff.algorithm", "histogram"]);
+  git(repoDir, ["config", "diff.indentHeuristic", "true"]);
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  git(repoDir, ["rm", "src/del.bin"]);
+  git(repoDir, ["commit", "-m", "delete bin"]);
+  const delBinStats = computeDiffMoveStats({ repoRoot: repoDir, base: baseSha, head: "HEAD" });
+  assert.equal(delBinStats.prodLinesChanged, 1);
+  assert.equal(delBinStats.nonMovedProdLines, 1);
+
+  const preModSha = git(repoDir, ["rev-parse", "HEAD"]);
+  writeFileSync(join(repoDir, "src/add.bin"), Buffer.from([0x00, 0x09, 0x0a]));
+  writeFileSync(join(repoDir, "src/mod.bin"), Buffer.from([0x00, 0xff, 0xfe]));
+  git(repoDir, ["mv", "src/MoveMe.ts", "src/Moved.ts"]);
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add+mod bin and move text"]);
+  const modBinStats = computeDiffMoveStats({ repoRoot: repoDir, base: preModSha, head: "HEAD" });
+  assert.equal(modBinStats.movedProdLines, 5);
+  assert.equal(modBinStats.nonMovedProdLines, 3, "added binary (1) + modified binary (2) = 3 non-moved lines");
+  assert.equal(modBinStats.prodLinesChanged, 13, "3 non-moved + 2*5 moved = 13");
+});
+
+

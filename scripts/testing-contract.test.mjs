@@ -959,6 +959,7 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   assert.match(core, /Refactor\b.*zero behavior change/i);
   assert.match(core, /extraction map.*once before PR 1/i);
   assert.match(core, /900\b.*moved.*200\b.*non-moved/i);
+  assert.match(core, /may instead use up to 900 moved and 200 non-moved/i);
 
   const start = skill.split("## Before you start")[1]?.split("### Absence mode")[0] ?? "";
   for (const route of ["small feature", "small bug", "refactor", "larger plan"]) {
