@@ -495,28 +495,26 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
 
   if (head === "WORKTREE") {
     mergeBaseSha = resolveMergeBase(currentHeadSha);
-    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "-z", mergeBaseSha]));
-    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "-U3", mergeBaseSha]);
+    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mergeBaseSha]));
+    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U3", mergeBaseSha]);
     diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: readWorktreeFile(join(realRepoRoot, rel)) }));
-    const hash = createHash("sha256").update(`mergeBase:${mergeBaseSha}\n`).update(runGit(realRepoRoot, ["diff", "--binary", "--no-renames", mergeBaseSha], "buffer"));
+    const hash = createHash("sha256").update(`mergeBase:${mergeBaseSha}\n`).update(runGit(realRepoRoot, ["diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", mergeBaseSha], "buffer"));
     const extraHunks = [extractChangedHunkLines(rawCtx)];
     const prodExtra = [];
     for (const rel of runGit(realRepoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort()) {
-      const full = join(realRepoRoot, rel);
+      const full = join(realRepoRoot, rel), prevDel = fileStats.get(rel)?.deleted ?? 0;
       let st;
       try { st = lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink()) {
         const target = readlinkSync(full);
         hash.update(`\0symlink:${rel}:${st.mode}:${target}\0`);
-        fileStats.set(rel, { added: 1, deleted: 0 });
+        fileStats.set(rel, { added: 1, deleted: prevDel });
         extraHunks.push(target); if (!isTestOrGeneratedFile(rel)) prodExtra.push(target);
-      } else if (st.isFile()) {
-        const bytes = readFileSync(full);
-        const utf8 = bytes.toString("utf8");
+      } else if (st.isFile() && existsSync(full) && isInsideOrEqual(realRepoRoot, realpathSync(full))) {
+        const bytes = readFileSync(full), bin = bytes.includes(0), utf8 = bin ? "" : bytes.toString("utf8");
         hash.update(`\0file:${rel}:${st.mode}\0`).update(bytes);
-        fileStats.set(rel, { added: utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: 0 });
-        untrackedTextByPath.set(rel, utf8);
-        extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8);
+        fileStats.set(rel, { added: bin ? 1 : utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: prevDel });
+        if (!bin) { untrackedTextByPath.set(rel, utf8); extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8); }
       }
     }
     diffHunkText = extraHunks.filter(Boolean).join("\n");
@@ -525,8 +523,8 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   } else {
     resolvedHead = runGit(realRepoRoot, ["rev-parse", "--verify", `${head}^{commit}`]).trim();
     mergeBaseSha = resolveMergeBase(resolvedHead);
-    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "-z", mergeBaseSha, resolvedHead]));
-    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "-U3", mergeBaseSha, resolvedHead]);
+    fileStats = parseNumstatZ(runGit(realRepoRoot, ["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mergeBaseSha, resolvedHead]));
+    const rawCtx = runGit(realRepoRoot, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U3", mergeBaseSha, resolvedHead]);
     diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: gitBlobOrNull(realRepoRoot, resolvedHead, rel) }));
     diffHunkText = extractChangedHunkLines(rawCtx);
   }
@@ -591,7 +589,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const mergedPack = shouldEscalatePanel ? matchedPackObjects.slice(allocatedPack.length) : [];
   const [mode, roles, synthesisJudge, judgeRole] = harmless ? ["exempt", [], false, null] : shouldEscalatePanel ? ["panel", [...builtInPanelRoles, ...allocatedPack.map((r) => r.id)], true, "skeptic-judge"] : ["single", ["single-reviewer"], false, null];
   const moveRef = head === "WORKTREE" ? "WORKTREE" : resolvedHead;
-  const moveStats = harmless ? { movedProdLines: 0, nonMovedProdLines: 0, nonMovedAddedProdLines: 0, nonMovedDeletedProdLines: 0, sizeBudget: evaluateSizeBudget({ prodLinesChanged: 0, movedProdLines: 0, nonMovedProdLines: 0 }), nonMovedAddedRanges: [], totalNonMovedAddedRanges: 0, movedAddedLinesByFile: new Map() } : computeDiffMoveStats({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, isProdFile: isProductionFile });
+  const moveStats = harmless ? { movedProdLines: 0, nonMovedProdLines: 0, nonMovedAddedProdLines: 0, nonMovedDeletedProdLines: 0, sizeBudget: evaluateSizeBudget({ prodLinesChanged: 0, movedProdLines: 0, nonMovedProdLines: 0 }), nonMovedAddedRanges: [], totalNonMovedAddedRanges: 0, movedAddedLinesByFile: new Map() } : computeDiffMoveStats({ repoRoot: realRepoRoot, mergeBaseSha, head: moveRef, isProdFile: isProductionFile });
   const reuseCodeMoves = !changedFiles.some((f) => isProductionFile(f) && !isScannableCodeFile(f));
   const slopScan = harmless ? null : scanSlopEscapes({ repoRoot: realRepoRoot, base: mergeBaseSha, head: moveRef, strict: false, movedAddedLinesByFile: reuseCodeMoves ? moveStats.movedAddedLinesByFile : null });
   const sortedSlopFindings = slopScan ? [...slopScan.findings].sort((a, b) => Number(Boolean(a.movedFromBase)) - Number(Boolean(b.movedFromBase))) : [];

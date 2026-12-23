@@ -996,5 +996,10 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   const ruleMap = read("docs/reference/application-checks.md").split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
   assert.match(ruleMap, /diff-move-budget\.mjs/);
   assert.match(ruleMap, /diff-move-budget\.test\.mjs/);
-  assert.match(read("CHANGELOG.md"), /^## 0\.5\.36 \(2026-12-23\)$/m);
+  const changelog0536 = read("CHANGELOG.md").split("## 0.5.36 (2026-12-23)")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(changelog0536.length > 0, "CHANGELOG.md must include ## 0.5.36 (2026-12-23)");
+  assert.doesNotMatch(changelog0536, /--no-code-moves|movedBlockCount|throughput\.medianNonMovedProdLines|medianProdLinesChanged/);
+  assert.match(changelog0536, /nonMovedAddedRanges/);
+  assert.match(changelog0536, /medianNonMovedProdLines/);
+  assert.match(changelog0536, /perPrMoveStats/);
 });

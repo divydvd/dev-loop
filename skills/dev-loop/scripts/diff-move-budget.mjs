@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 
 export const MAX_STANDARD_PROD_LINES = 400, MAX_REFACTOR_MOVED_LINES = 900, MAX_REFACTOR_NON_MOVED_LINES = 200;
 export const MAX_NON_MOVED_RANGES = 25, MAX_TRIGRAM_BUCKET = 64;
-const ALNUM_RE = /[\p{L}\p{N}]/gu;
+const ALNUM_RE = /[\p{L}\p{N}]/gu, cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0), badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 });
 const runGit = (cwd, args) => execFileSync("git", args, { cwd, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-const validateRef = (ref, flag) => { const s = typeof ref === "string" ? ref.trim() : ""; if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw new Error(`Invalid or missing ${flag}: ${ref}`); return s; };
+const validateRef = (ref, flag) => { const s = typeof ref === "string" ? ref.trim() : ""; if (!s || s.startsWith("-") || /[\s\0]/.test(s)) throw badArg(`Invalid or missing ${flag}: ${ref}`); return s; };
+const resolveCommit = (cwd, ref, flag) => { const clean = validateRef(ref, flag); try { return runGit(cwd, ["rev-parse", "--verify", "--quiet", `${clean}^{commit}`]).trim(); } catch { throw badArg(`Invalid commit for ${flag}: ${ref}`); } };
 function unquotePath(raw) {
   const s = raw.replace(/\r$/, "").trim(); if (!(s.startsWith('"') && s.endsWith('"'))) return s;
   const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
@@ -53,10 +54,10 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
   const rByFile = new Map(), aByFile = new Map();
   rRuns.forEach((r, idx) => rByFile.set(r.file, [...(rByFile.get(r.file) ?? []), idx]));
   aRuns.forEach((a, idx) => aByFile.set(a.file, [...(aByFile.get(a.file) ?? []), idx]));
-  for (const rFile of [...wholeDeletedFiles].sort()) {
+  for (const rFile of [...wholeDeletedFiles].sort(cmpStr)) {
     const rIdxs = rByFile.get(rFile), rRun = rIdxs?.length === 1 ? rRuns[rIdxs[0]] : null;
     if (!rRun || !rRun.lines.some((l) => l.norm)) continue;
-    for (const aFile of [...wholeAddedFiles].sort()) {
+    for (const aFile of [...wholeAddedFiles].sort(cmpStr)) {
       const aIdxs = aByFile.get(aFile), aRun = aIdxs?.length === 1 ? aRuns[aIdxs[0]] : null;
       if (aRun && !aRun.lines[0]?.used && aRun.lines.length === rRun.lines.length && rRun.lines.every((l, i) => l.norm === aRun.lines[i].norm)) { markPair(rRun, 0, aRun, 0, rRun.lines.length); break; }
     }
@@ -88,7 +89,7 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
       }
     }
   });
-  const cmpCand = (x, y) => y.len - x.len || rRuns[x.rIdx].file.localeCompare(rRuns[y.rIdx].file) || rRuns[x.rIdx].lines[x.rs].lineNumber - rRuns[y.rIdx].lines[y.rs].lineNumber || aRuns[x.aIdx].file.localeCompare(aRuns[y.aIdx].file) || aRuns[x.aIdx].lines[x.as].lineNumber - aRuns[y.aIdx].lines[y.as].lineNumber;
+  const cmpCand = (x, y) => y.len - x.len || cmpStr(rRuns[x.rIdx].file, rRuns[y.rIdx].file) || rRuns[x.rIdx].lines[x.rs].lineNumber - rRuns[y.rIdx].lines[y.rs].lineNumber || cmpStr(aRuns[x.aIdx].file, aRuns[y.aIdx].file) || aRuns[x.aIdx].lines[x.as].lineNumber - aRuns[y.aIdx].lines[y.as].lineNumber;
   const byLen = new Map(); let maxLen = 0;
   for (const c of candidates) { if (c.len > maxLen) maxLen = c.len; let b = byLen.get(c.len); if (!b) byLen.set(c.len, (b = [])); b.push(c); }
   for (let len = maxLen; len >= 3; len -= 1) {
@@ -104,13 +105,13 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
   }
   const unmovedByFile = new Map(), allRanges = [];
   for (const aRun of aRuns) for (const l of aRun.lines) if (!l.used) { let arr = unmovedByFile.get(aRun.file); if (!arr) unmovedByFile.set(aRun.file, (arr = [])); arr.push(l.lineNumber); }
-  for (const [file, nums] of [...unmovedByFile.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [file, nums] of [...unmovedByFile.entries()].sort(([a], [b]) => cmpStr(a, b))) {
     nums.sort((a, b) => a - b); const movedSet = movedAddedLinesByFile.get(file); let startLine = nums[0], endLine = nums[0];
     const pushRange = () => { let near = false; if (movedSet) for (let p = startLine - 2; p <= endLine + 2; p += 1) if (movedSet.has(p)) near = true; allRanges.push({ file, startLine, endLine, kind: near ? "edited-near-move" : "added" }); };
     for (let i = 1; i < nums.length; i += 1) if (nums[i] === endLine + 1) endLine = nums[i]; else { pushRange(); startLine = endLine = nums[i]; }
     pushRange();
   }
-  allRanges.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "edited-near-move" ? -1 : 1) || a.file.localeCompare(b.file) || a.startLine - b.startLine);
+  allRanges.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "edited-near-move" ? -1 : 1) || cmpStr(a.file, b.file) || a.startLine - b.startLine);
   return { movedProdLines, movedAddedLinesByFile, nonMovedAddedRanges: allRanges.slice(0, MAX_NON_MOVED_RANGES), totalNonMovedAddedRanges: allRanges.length };
 }
 function parseDiffRuns(diffText, isProdFile) {
@@ -141,17 +142,17 @@ function parseDiffRuns(diffText, isProdFile) {
   return { removedRuns, addedRuns, wholeDeletedFiles, wholeAddedFiles };
 }
 export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeBase = null, head = "HEAD", isProdFile = defaultIsProductionFile }) {
-  if (!repoRoot || !existsSync(repoRoot)) throw new Error(`Repository root does not exist: ${repoRoot}`);
-  const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head"), realRoot = realpathSync(resolve(repoRoot));
-  const headCommit = runGit(realRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead === "WORKTREE" ? "HEAD" : cleanHead}^{commit}`]).trim();
-  let mergeBaseSha = givenMergeBase ? validateRef(givenMergeBase, "--merge-base") : "";
+  if (!repoRoot || !existsSync(repoRoot)) throw badArg(`Repository root does not exist: ${repoRoot}`);
+  const cleanHead = validateRef(head, "--head"), realRoot = realpathSync(resolve(repoRoot));
+  const headCommit = resolveCommit(realRoot, cleanHead === "WORKTREE" ? "HEAD" : cleanHead, "--head");
+  let mergeBaseSha = givenMergeBase !== null && givenMergeBase !== undefined ? resolveCommit(realRoot, givenMergeBase, "--merge-base") : "";
   if (!mergeBaseSha) {
-    const baseSha = runGit(realRoot, ["rev-parse", "--verify", "--quiet", `${cleanBase}^{commit}`]).trim();
+    const baseSha = resolveCommit(realRoot, base, "--base");
     try { mergeBaseSha = runGit(realRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
   }
   const rangeArgs = cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"], seenPaths = new Set();
   let totalAdded = 0, totalDeleted = 0;
-  for (const tok of runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", ...rangeArgs]).split("\0").filter(Boolean)) {
+  for (const tok of runGit(realRoot, ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", ...rangeArgs]).split("\0").filter(Boolean)) {
     const [addStr, delStr, ...rest] = tok.split("\t"), filePath = rest.join("\t");
     if (!filePath || !isProdFile(filePath)) continue;
     seenPaths.add(filePath);
@@ -162,16 +163,18 @@ export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeB
   if (cleanHead === "WORKTREE") {
     const prefix = `${realRoot}${sep}`;
     for (const relPath of runGit(realRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean)) {
-      if (seenPaths.has(relPath) || !isProdFile(relPath)) continue;
+      if ((seenPaths.has(relPath) && !wholeDeletedFiles.has(relPath)) || !isProdFile(relPath)) continue;
       const abs = resolve(realRoot, relPath); if (!abs.startsWith(prefix)) continue;
       let st; try { st = lstatSync(abs); } catch { continue; }
-      if (st.isSymbolicLink()) { totalAdded += 1; continue; }
+      if (st.isSymbolicLink()) { wholeDeletedFiles.delete(relPath); totalAdded += 1; continue; }
       if (!st.isFile() || !existsSync(abs) || !realpathSync(abs).startsWith(prefix)) continue;
-      const buf = readFileSync(abs), utf8 = buf.toString("utf8");
+      const replacedDeleted = wholeDeletedFiles.delete(relPath), buf = readFileSync(abs);
+      if (buf.includes(0)) { totalAdded += 1; continue; }
+      const utf8 = buf.toString("utf8");
       totalAdded += utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length;
-      if (buf.includes(0)) continue;
       const rawLines = utf8.split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
-      wholeAddedFiles.add(relPath); addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
+      if (!replacedDeleted) wholeAddedFiles.add(relPath);
+      addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });
     }
   }
   const prodLinesChanged = totalAdded + totalDeleted, matched = matchMovedBlocks(removedRuns, addedRuns, { wholeDeletedFiles, wholeAddedFiles });
@@ -193,7 +196,7 @@ export function runDiffMoveBudgetCli(argv = process.argv.slice(2), io = {}) {
       else throw new Error(`Unknown argument: ${a}`);
     }
     const stats = computeDiffMoveStats(opts);
-    if (opts.json) stdout(JSON.stringify({ ...stats, movedAddedLinesByFile: Object.fromEntries([...stats.movedAddedLinesByFile.entries()].map(([k, v]) => [k, [...v]])) }, null, 2));
+    if (opts.json) stdout(JSON.stringify({ ...stats, movedAddedLinesByFile: Object.fromEntries([...stats.movedAddedLinesByFile.entries()].sort(([a], [b]) => cmpStr(a, b)).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])) }, null, 2));
     else stdout(`diff-move-budget: prodLinesChanged=${stats.prodLinesChanged} movedProdLines=${stats.movedProdLines} nonMovedProdLines=${stats.nonMovedProdLines} withinBudget=${stats.sizeBudget.withinBudget}`);
     return 0;
   } catch (err) { stderr(`diff-move-budget error: ${err?.message ?? String(err)}`); return 2; }

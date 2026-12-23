@@ -2876,6 +2876,36 @@ test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and preve
   symlinkSync("app.ts", join(repoDir, "src/app-link.ts"));
   const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
   assert.equal(wtRes.prodLinesChanged, wtRes.nonMovedProdLines + 2 * wtRes.movedProdLines);
+
+  // SJ-3 & SJ-6: WORKTREE git-mv + untracked facade + untracked binary + outside file symlink + textconv bypass guard
+  const outsideDir = mkdtempSync(join(tmpdir(), "router-outside-"));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  writeFileSync(join(outsideDir, "plain.ts"), "export const authToken = 'secret';\n", "utf8");
+
+  const mvRepo = makeFixtureRepo(t, {
+    "src/OldFacade.ts": [
+      "export function runItemCalc(input: string): boolean {",
+      "  const trimmed = input.trim();",
+      "  const valid = trimmed.length > 3;",
+      "  return valid;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+  git(mvRepo.repoDir, ["mv", "src/OldFacade.ts", "src/NewFacade.ts"]);
+  writeFileSync(join(mvRepo.repoDir, "src/OldFacade.ts"), "export { runItemCalc } from './NewFacade';\n", "utf8");
+  writeFileSync(join(mvRepo.repoDir, "src/icon.bin"), Buffer.from([0x00, 0x0a, 0x0a, 0x0a, 0xff]));
+  symlinkSync(join(outsideDir, "plain.ts"), join(mvRepo.repoDir, "src/escaped-file.ts"));
+  writeFileSync(join(mvRepo.repoDir, ".gitattributes"), "*.ts diff=spoof\n", "utf8");
+  git(mvRepo.repoDir, ["config", "diff.spoof.textconv", "true"]);
+
+  const mvOut = join(mvRepo.outRoot, "wt-mv-packets");
+  const mvRes = JSON.parse(
+    runRouterCli(["--repo-root", mvRepo.repoDir, "--base", mvRepo.baseSha, "--head", "WORKTREE", "--out-dir", mvOut, "--json"]).stdout,
+  );
+  assert.equal(mvRes.prodLinesChanged, mvRes.nonMovedProdLines + 2 * mvRes.movedProdLines);
+  assert.equal(mvRes.movedProdLines, 5);
+  assert.equal(mvRes.triggeredDomains.includes("security-privacy"), false, "outside symlinked file must not leak trigger tokens");
 });
 
 

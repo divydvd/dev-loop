@@ -765,6 +765,24 @@ test("T11: marks verbatim moved suppressions, delays, and 6-line comment blocks 
     assert.equal(quotedRes.blockingCount, 0);
     assert.ok(quotedRes.findings.some((f) => f.file === 'src/quo"ted\tInvoice.kt' && f.movedFromBase === true));
   }
+
+  // SJ-6 + SJ-3: .gitattributes textconv must not hide slop findings, and WORKTREE git-mv + untracked facade stays blocking
+  commitFiles(
+    repoDir,
+    {
+      ".gitattributes": "*.kt diff=spoof\n",
+      "src/TextconvCheck.kt": 'package sample.orders\n@Suppress("DEPRECATION")\nfun check() = 1\n',
+    },
+    "add textconv attribute and suppression",
+  );
+  git(repoDir, ["config", "diff.spoof.textconv", "true"]);
+  const textconvScan = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  assert.ok(textconvScan.findings.some((f) => f.file === "src/TextconvCheck.kt" && f.severity === "blocking"));
+
+  git(repoDir, ["mv", "src/TextconvCheck.kt", "src/MovedTextconvCheck.kt"]);
+  writeFileSync(join(repoDir, "src/TextconvCheck.kt"), 'package sample.orders\n@Suppress("NEW_FACADE_SUPP")\nfun check() = MovedTextconvCheck()\n', "utf8");
+  const wtFacadeScan = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "WORKTREE", strict: true });
+  assert.ok(wtFacadeScan.findings.some((f) => f.file === "src/TextconvCheck.kt" && f.movedFromBase === false && f.severity === "blocking"));
 });
 
 

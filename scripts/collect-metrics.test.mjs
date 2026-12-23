@@ -2694,10 +2694,60 @@ test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while pre
     assert.equal(withoutGit.medianProdLines, 60);
     assert.equal(withoutGit.medianNonMovedProdLines, null);
     assert.equal(withoutGit.routeBuckets.small.medianNonMovedProdLines, null);
+    assert.equal(withoutGit.routeBuckets.small.coverage, "partial");
+    assert.ok(withoutGit.routeBuckets.small.unknownBecause.includes("checkout_unavailable"));
     assert.deepEqual(withoutGit.perPrMoveStats, [
       { number: 101, prodLines: 90, movedProdLines: null, nonMovedProdLines: null },
       { number: 102, prodLines: 30, movedProdLines: null, nonMovedProdLines: null },
     ]);
+
+    // >120 prodLines refactor without plan still routes to multi-task, and shallow clone records shallow_clone
+    const bigMoveLines = Array.from({ length: 70 }, (_, i) => `  const bigStep${i} = ${i};`);
+    writeFileSync(join(repoDir, "src/BigLegacy.js"), ["export function big() {", ...bigMoveLines, "}", ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed big legacy"]);
+    git(repoDir, ["checkout", "-b", "refactor/big-move"]);
+    writeFileSync(join(repoDir, "src/BigLegacy.js"), "export { big } from './BigExtracted.js';\n");
+    writeFileSync(join(repoDir, "src/BigExtracted.js"), ["export function big() {", ...bigMoveLines, "}", ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "extract BigExtracted"]);
+    const bigHeadSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["checkout", "main"]);
+    git(repoDir, ["merge", "--no-ff", "refactor/big-move", "-m", "Merge big move"]);
+    const bigMergeSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const shallowDir = makeTempDir("shallow-move-metrics");
+    try {
+      git(shallowDir, ["clone", "--depth", "1", `file://${repoDir}`, "repo"]);
+      const shallowRepo = join(shallowDir, "repo");
+      const shallowRep = collectMetrics({
+        repo: "owner/repo",
+        prs: [{
+          number: 103,
+          title: "refactor: extract BigExtracted",
+          state: "MERGED",
+          createdAt: "2026-12-21T11:00:00Z",
+          mergedAt: "2026-12-21T12:00:00Z",
+          headRefOid: bigHeadSha,
+          mergeCommit: { oid: bigMergeSha },
+          body: "",
+          files: [
+            { path: "src/BigLegacy.js", additions: 1, deletions: 72 },
+            { path: "src/BigExtracted.js", additions: 72, deletions: 0 },
+          ],
+          commits: [{ committedDate: "2026-12-21T10:55:00Z" }],
+        }],
+        checkoutDir: shallowRepo,
+        from: "2026-12-19T00:00:00Z",
+        to: "2026-12-22T00:00:00Z",
+        nowMs: Date.parse("2026-12-22T00:00:00Z"),
+      });
+      assert.equal(shallowRep.routeBuckets["multi-task"].count, 1);
+      assert.equal(shallowRep.routeBuckets["multi-task"].coverage, "partial");
+      assert.ok(shallowRep.routeBuckets["multi-task"].unknownBecause.includes("shallow_clone"));
+    } finally {
+      rmSync(shallowDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }

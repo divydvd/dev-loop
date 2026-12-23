@@ -277,3 +277,69 @@ test("supports WORKTREE untracked targets, ignores tests/docs, preserves binary 
   ];
   assert.equal(matchMovedBlocks(splitRepeatedRemoved, mergedRepeatedAdded).movedProdLines, 20);
 });
+
+test("T7 (SJ-2/SJ-3/SJ-4/SJ-6): validates mergeBaseSha without base, handles WORKTREE git-mv + untracked replacement/binary, sorts code-point deterministically, and ignores textconv", async (t) => {
+  const { computeDiffMoveStats, matchMovedBlocks } = await import("../scripts/diff-move-budget.mjs");
+  const block = Array.from({ length: 10 }, (_, i) => `  const domainRow${i} = input[${i}] + ${i + 1};`);
+  const repoDir = makeGitRepo(t, {
+    "src/OldService.ts": ["export function runOld(input) {", ...block, "}", ""].join("\n"),
+  });
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+  git(repoDir, ["checkout", "-b", "sj-branch"]);
+  writeFileSync(join(repoDir, "src/OldService.ts"), "export function runOld(input) {\n  return runNew(input);\n}\n");
+  writeFileSync(join(repoDir, "src/NewService.ts"), ["export function runNew(input) {", ...block, "}", ""].join("\n"));
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-m", "extract NewService"]);
+  const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // SJ-2: mergeBaseSha works when base is omitted, canonicalizes <sha>^1, and rejects range/flag syntax
+  const noBaseStats = computeDiffMoveStats({ repoRoot: repoDir, mergeBaseSha: `${headSha}^1`, head: headSha });
+  assert.equal(noBaseStats.mergeBaseSha, baseSha);
+  assert.equal(noBaseStats.movedProdLines, 10);
+  for (const badMergeBase of [`${baseSha}..${headSha}`, "--all"]) {
+    assert.throws(
+      () => computeDiffMoveStats({ repoRoot: repoDir, mergeBaseSha: badMergeBase, head: headSha }),
+      (err) => err?.exitCode === 2,
+    );
+  }
+
+  // SJ-6: .gitattributes textconv filter must not mask diff stats
+  writeFileSync(join(repoDir, ".gitattributes"), "*.ts diff=spoof\n");
+  git(repoDir, ["config", "diff.spoof.textconv", "true"]);
+  const textconvStats = computeDiffMoveStats({ repoRoot: repoDir, base: baseSha, head: headSha });
+  assert.equal(textconvStats.movedProdLines, 10);
+
+  // SJ-3: WORKTREE git mv + untracked facade at old path + untracked binary with embedded newlines
+  rmSync(join(repoDir, ".gitattributes"));
+  git(repoDir, ["checkout", "-b", "wt-mv", baseSha]);
+  git(repoDir, ["mv", "src/OldService.ts", "src/MovedService.ts"]);
+  writeFileSync(join(repoDir, "src/OldService.ts"), "export { runOld } from './MovedService';\nexport const facade = 1;\n");
+  writeFileSync(join(repoDir, "src/blob.bin"), Buffer.from([0x00, 0x0a, 0x0a, 0x0a, 0x01]));
+  const wtStats = computeDiffMoveStats({ repoRoot: repoDir, base: baseSha, head: "WORKTREE" });
+  // MovedService.ts adds 12 lines (all moved from deleted staged OldService.ts), untracked OldService.ts adds 2 lines, blob.bin adds 1 line
+  assert.equal(wtStats.movedProdLines, 12);
+  assert.equal(wtStats.nonMovedProdLines, 3);
+  assert.equal(wtStats.prodLinesChanged, 27);
+  assert.ok(wtStats.nonMovedAddedRanges.some((r) => r.file === "src/OldService.ts" && r.startLine === 1 && r.endLine === 2));
+
+  // SJ-4: code-point tie-breaking ("src/Alpha.ts" < "src/alpha.ts") + numerically sorted CLI JSON line numbers
+  const tieBlock = ["  const k1 = 1;", "  const k2 = 2;", "  const k3 = 3;"];
+  const singleRemoved = [{ file: "src/Source.ts", lines: tieBlock.map((raw, i) => ({ lineNumber: i + 1, raw })) }];
+  const competingAdded = [
+    { file: "src/alpha.ts", lines: tieBlock.map((raw, i) => ({ lineNumber: i + 1, raw })) },
+    { file: "src/Alpha.ts", lines: tieBlock.map((raw, i) => ({ lineNumber: i + 1, raw })) },
+  ];
+  const caseMatched = matchMovedBlocks(singleRemoved, competingAdded);
+  assert.equal(caseMatched.movedAddedLinesByFile.has("src/Alpha.ts"), true, "cmpStr must pick 'src/Alpha.ts' before 'src/alpha.ts'");
+  assert.equal(caseMatched.movedAddedLinesByFile.has("src/alpha.ts"), false);
+  const cliJson = JSON.parse(
+    spawnSync(
+      process.execPath,
+      [CLI_WRAPPER_PATH, "--repo-root", repoDir, "--base", baseSha, "--head", headSha, "--json"],
+      { cwd: REPO_ROOT, env: cleanChildEnv(), encoding: "utf8" },
+    ).stdout,
+  );
+  const movedLinesJson = cliJson.movedAddedLinesByFile["src/NewService.ts"];
+  assert.deepEqual(movedLinesJson, [...movedLinesJson].sort((a, b) => a - b));
+});
+

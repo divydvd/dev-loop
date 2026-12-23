@@ -182,7 +182,7 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false,
   const headCommit = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead === "WORKTREE" ? "HEAD" : cleanHead}^{commit}`]).trim();
   let mergeBaseSha = baseSha;
   try { mergeBaseSha = runGit(realRepoRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
-  const diffArgs = ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...(cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"])];
+  const diffArgs = ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...(cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"])];
   const addedByFile = new Map([...parseUnifiedZeroDiff(runGit(realRepoRoot, diffArgs)).entries()].filter(([f]) => isScannableCodeFile(f)));
   if (cleanHead === "WORKTREE") {
     for (const relPath of runGit(realRepoRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean).filter(isScannableCodeFile)) {
@@ -193,7 +193,7 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false,
       addedByFile.set(relPath, lines.map((text, idx) => ({ line: idx + 1, text })));
     }
   }
-  const moveMap = movedAddedLinesByFile ?? (addedByFile.size ? computeDiffMoveStats({ repoRoot: realRepoRoot, base: mergeBaseSha, head: cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, isProdFile: isScannableCodeFile }).movedAddedLinesByFile : new Map());
+  const moveMap = movedAddedLinesByFile ?? (addedByFile.size ? computeDiffMoveStats({ repoRoot: realRepoRoot, mergeBaseSha, head: cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, isProdFile: isScannableCodeFile }).movedAddedLinesByFile : new Map());
   const sortedFiles = [], findings = [], byRule = {};
   for (const relPath of [...addedByFile.keys()].sort()) {
     const postLines = readPostImageLines(realRepoRoot, cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, relPath);
