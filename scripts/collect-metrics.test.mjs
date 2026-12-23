@@ -2606,3 +2606,100 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
   }
 });
 
+test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while preserving medianProdLines and Markdown columns", () => {
+  const repoDir = initGitRepo();
+  try {
+    const movedBody = Array.from({ length: 40 }, (_, i) => `export const orderRule${i} = ${i * 5 + 1};`);
+    writeFileSync(
+      join(repoDir, "src/OrderCoordinator.js"),
+      ["export const keepCoordinator = true;", ...movedBody, ""].join("\n"),
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed coordinator"]);
+
+    // PR #101: move 40 lines to src/OrderRules.js + 10 glue lines in src/OrderCoordinator.js (raw prodLines = 90, moved = 40, nonMoved = 10)
+    const glueLines = Array.from({ length: 10 }, (_, i) => `export const delegateOrderRule${i} = () => ${i};`);
+    writeFileSync(
+      join(repoDir, "src/OrderCoordinator.js"),
+      ["export const keepCoordinator = true;", ...glueLines, ""].join("\n"),
+    );
+    writeFileSync(join(repoDir, "src/OrderRules.js"), [...movedBody, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "refactor: extract order rules"]);
+    const sha101 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // PR #102: add 30 net-new lines in src/NewFeature.js (raw prodLines = 30, moved = 0, nonMoved = 30)
+    const netNewLines = Array.from({ length: 30 }, (_, i) => `export const featureFlag${i} = ${i + 1};`);
+    writeFileSync(join(repoDir, "src/NewFeature.js"), [...netNewLines, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add feature flags"]);
+    const sha102 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const prs = [
+      {
+        number: 101,
+        title: "refactor: extract order rules",
+        mergedAt: "2026-12-20T10:00:00Z",
+        createdAt: "2026-12-20T09:00:00Z",
+        mergeCommit: { oid: sha101 },
+        headRefOid: sha101,
+        body: "",
+        files: [
+          { path: "src/OrderCoordinator.js", additions: 10, deletions: 40 },
+          { path: "src/OrderRules.js", additions: 40, deletions: 0 },
+        ],
+        commits: [{ committedDate: "2026-12-20T08:55:00Z" }],
+      },
+      {
+        number: 102,
+        title: "feat: add feature flags",
+        mergedAt: "2026-12-21T10:00:00Z",
+        createdAt: "2026-12-21T09:00:00Z",
+        mergeCommit: { oid: sha102 },
+        headRefOid: sha102,
+        body: "",
+        files: [{ path: "src/NewFeature.js", additions: 30, deletions: 0 }],
+        commits: [{ committedDate: "2026-12-21T08:55:00Z" }],
+      },
+    ];
+
+    const withGit = collectMetrics({
+      repo: "owner/repo",
+      prs,
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.equal(withGit.medianProdLines, 60);
+    assert.equal(withGit.medianNonMovedProdLines, 20);
+    assert.equal(withGit.routeBuckets.small.medianProdLines, 60);
+    assert.equal(withGit.routeBuckets.small.medianNonMovedProdLines, 20);
+    assert.deepEqual(withGit.perPrMoveStats, [
+      { number: 101, prodLines: 90, movedProdLines: 40, nonMovedProdLines: 10 },
+      { number: 102, prodLines: 30, movedProdLines: 0, nonMovedProdLines: 30 },
+    ]);
+
+    const md = formatMarkdownReport(withGit);
+    assert.match(md, /\| Task route \| PRs \| Unique sessions \| Median prod lines \| Median `totalNanoAiu` \|/);
+
+    const withoutGit = collectMetrics({
+      repo: "owner/repo",
+      prs,
+      checkoutDir: null,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.equal(withoutGit.medianProdLines, 60);
+    assert.equal(withoutGit.medianNonMovedProdLines, null);
+    assert.equal(withoutGit.routeBuckets.small.medianNonMovedProdLines, null);
+    assert.deepEqual(withoutGit.perPrMoveStats, [
+      { number: 101, prodLines: 90, movedProdLines: null, nonMovedProdLines: null },
+      { number: 102, prodLines: 30, movedProdLines: null, nonMovedProdLines: null },
+    ]);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+

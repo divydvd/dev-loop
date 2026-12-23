@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
+import { computeDiffMoveStats } from "../skills/dev-loop/scripts/diff-move-budget.mjs";
 import { basename, splitCommands, unwrap } from "../tools/work-ledger/lib/shell.mjs";
 
 const DAY_MS = 86_400_000;
@@ -588,10 +589,20 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
   const ledgerData = readJsonSafe(ledgerDir ? join(ledgerDir, "ledger.json") : null);
   const sessionAnalysis = analyzeSessions(prs, { sessionsDir, repo, windowPrNumbers: windowPrs.map((p) => p.number) });
   let verifiedCount = 0, verifiableCount = 0, firstPushGreenCount = 0, commitInfoCount = 0, durablePassCount = 0, eligibleYieldCount = 0;
-  const buckets = { trivial: [], small: [], "multi-task": [] };
+  const canCheckMoves = !truncated && !shallowCheckout && Boolean(checkoutDir && existsSync(checkoutDir));
+  const buckets = { trivial: [], small: [], "multi-task": [] }, perPrMoveStats = [];
   for (const pr of windowPrs) {
     const routeNotes = [];
     const route = classifyRoute(pr, { checkoutDir, unknownOut: routeNotes }), prodLines = productionLinesChanged(pr), ev = verifyPrEvidence(pr, { repo, ledgerData, checkoutDir });
+    const mergeSha = String(pr?.mergeCommit?.oid || pr?.headRefOid || "");
+    let movedProdLines = null, nonMovedProdLines = null;
+    if (canCheckMoves && prodLines !== null) {
+      if (prodLines === 0) { movedProdLines = 0; nonMovedProdLines = 0; }
+      else if (SHA_RE.test(mergeSha) && runGit(checkoutDir, ["rev-parse", "--verify", `${mergeSha}^1`]).ok) {
+        try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, base: `${mergeSha}^1`, mergeBaseSha: `${mergeSha}^1`, head: mergeSha, isProdFile: isProductionPath })); } catch {}
+      }
+    }
+    perPrMoveStats.push({ number: pr.number, prodLines, movedProdLines, nonMovedProdLines });
     if (ev.verified !== null) { verifiableCount += 1; if (ev.verified) verifiedCount += 1; }
     let firstPushGreen = null;
     const createdMs = Date.parse(pr?.createdAt || ""), commitMs = Array.isArray(pr?.commits) ? pr.commits.map((c) => Date.parse(c?.committedDate || c?.authoredDate || "")) : [];
@@ -606,7 +617,7 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
       eligibleYieldCount += 1;
       if (ev.verified === true && !isFixupOrRegressed && sess.ownerRepeatMessages === 0) durablePassCount += 1;
     }
-    buckets[route].push({ number: pr.number, prodLines, session: sess, evidence: ev, firstPushGreen, routeNotes });
+    buckets[route].push({ number: pr.number, prodLines, movedProdLines, nonMovedProdLines, session: sess, evidence: ev, firstPushGreen, routeNotes });
   }
   const BUCKET_KEYS = ["buildTestSec", "pollSec", "modelSec", "subagentSec", "ioOtherSec"];
   const routeBuckets = Object.fromEntries(Object.entries(buckets).map(([route, items]) => {
@@ -634,6 +645,7 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
     return [route, {
       count: items.length, uniqueSessions: u.length, coverage: bucketCoverage, unknownBecause: bucketUnknown,
       medianProdLines: truncated ? null : exactMedian(items.map((i) => i.prodLines)),
+      medianNonMovedProdLines: truncated ? null : exactMedian(items.map((i) => i.nonMovedProdLines)),
       medianNanoAiu: median(u.map((i) => i.session.totalNanoAiu)), meanModelCalls: mean(u.map((i) => i.session.modelCalls)),
       medianDuplicateReadRate: median(u.map((i) => i.session.duplicateReadRate)),
       medianActiveSec: median(u.map((i) => i.session.activeSec)), medianParallelism: median(u.map((i) => i.session.parallelismFactor)),
@@ -668,6 +680,7 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
 
   return {
     repo, prsTruncated: truncated, window: { from, to, maturityDays }, mergedPrCount: windowPrs.length, medianProdLines: truncated ? null : exactMedian(windowPrs.map((p) => productionLinesChanged(p))),
+    medianNonMovedProdLines: truncated ? null : exactMedian(perPrMoveStats.map((p) => p.nonMovedProdLines)), perPrMoveStats: truncated ? [] : perPrMoveStats,
     coverageSummary: { coverage: summaryCoverage, unknownBecause: summaryUnknown },
     durability: { coverage: durabilityCoverage, unknownBecause: durabilityUnknown, codeSurvival, fixupStatus, fixupPrCount: new Set(windowFixups.map((d) => d.fixupPr)).size, fixups: windowFixups },
     verification: { coverage: verificationCoverage, unknownBecause: verificationUnknown, status: verificationStatus, verifiedCount, verifiableCount, rate: verificationStatus === "ok" || verificationStatus === "exempt_only" ? verifiedCount / windowPrs.length : null },
