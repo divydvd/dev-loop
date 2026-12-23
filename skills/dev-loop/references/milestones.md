@@ -21,7 +21,9 @@ Use compatibility techniques only when the approved feature requires them.
 Prefer independent PRs against the intended integration base when source and contract evidence establish independence.
 Use a dependent stack only for real dependencies, such as a consumer that requires a new API.
 Record the evidence for each prerequisite; missing dependency information does not establish independence.
-Keep each PR to one concern and about 400 production lines or fewer.
+Keep each feature or bug PR to one concern and about 400 production lines or fewer.
+For a pure structural refactor with zero behavior change, extract one cohesive domain per PR within 900 moved production lines and 200 non-moved production lines (`scripts/diff-move-budget.mjs`).
+Get owner approval of the upfront extraction map (target modules, line estimates, and PR order) once before PR 1; pause again only if boundaries or behavior change.
 Tests, docs, and generated files do not count. Estimate each PR before implementation and reassess its final diff.
 If a complete outcome remains too large, plan safe prerequisite concerns without falsely declaring them useful standalone outcomes.
 Preserve any required integrated final check.

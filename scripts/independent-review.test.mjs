@@ -80,3 +80,10 @@ test("CI runs the independent review regression suite", () => {
   assert.match(workflow, /node --test scripts\/independent-review\.test\.mjs/);
   assert.match(workflow, /node --test scripts\/prepare-review-panel\.test\.mjs/);
 });
+
+test("review-panel reference keeps panel escalation on raw prodLinesChanged and documents Move-Aware Refactor Focus", () => {
+  assert.match(panel, /raw\s+`?prodLinesChanged`?/i);
+  assert.match(panel, /Move-Aware Refactor Focus/);
+  assert.match(panel, /nonMovedAddedRanges/);
+  assert.match(panel, /movedFromBase/);
+});

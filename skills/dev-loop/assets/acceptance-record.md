@@ -9,7 +9,7 @@
   Map every acceptance condition and important risk to case IDs or an explicit gap.
   Assess relevant edge categories; give exclusions a reason. Keep this record with the plan and ledger.
 - **Regression selection:** <permanent inventory path; selected case IDs and levels; trigger evidence and exclusions; inventory updates or reason unchanged; missing setup/coverage gaps>
-- **Size estimate:** <production lines per task, per PR, and total; exclude tests, docs, and generated files. Above 400: assess safe milestones and bases under `references/milestones.md`>
+- **Size estimate:** <production lines per task, per PR, and total; exclude tests, docs, and generated files. Standard limit: <= 400 production lines; pure refactor limit: <= 900 moved and <= 200 non-moved production lines (`scripts/diff-move-budget.mjs`). Above the route limit: assess safe milestones and bases under `references/milestones.md`>
 - **Milestone selection:** <for large work: useful boundaries, dependency evidence, and why each PR is safe; for small work: one proportionate PR>
 - **Out of scope:** <what this task does not change>
 - **Risky area:** <none | the area from the profile> (a risky area needs the owner's plan review)

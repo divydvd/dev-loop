@@ -15,7 +15,7 @@ Do not skip a step because a change looks small. Each route below says which ste
 - If the repo has `docs/flows/INDEX.md`, read it and the flow docs for the area. Use the `flow-docs` skill. If the profile says that the repo has no flow docs, skip the flow-doc work in each step.
 - To resume a task, find its plan in `docs/superpowers/plans/`. Read the plan, its ledger (`.superpowers/sdd/<plan>/progress.md`) if it has one, and `git log`. Do not do the done tasks again.
 - For each substantive change, read `references/testing.md` before implementation.
-  Apply it to every small feature, small bug, and larger plan.
+  Apply it to every small feature, small bug, refactor, and larger plan.
   Save the proportional matrix with the acceptance record before implementation; reassess it when resuming.
   The question and harmless spelling or formatting routes remain exempt.
 
@@ -74,6 +74,10 @@ For non-UI tasks, skip that reference and the profile's UI reuse pointers.
 - **Bug:** use `systematic-debugging`. Reproduce the bug, find the root cause, and write a test that fails because of the bug.
   - If the fix is in one area and has 3 tasks or fewer, save the acceptance record (`assets/acceptance-record.md`) before you write the fix. Save it as the plan, in `docs/superpowers/plans/<YYYY-MM-DD>-<topic>.md`. If it touches `### Risky areas`, still wait for `Core Rule 6` plan review and run `Core Rule 7` independent task review; then fix it with strict `test-driven-development` without `writing-plans`, and copy the record into the PR body.
   - If the fix is bigger, write a plan (step 2).
+- **Refactor:** restructure code with zero behavior change. Follow the Two-Hats rule: never mix new features, config changes, or bug fixes with structural code moves in one PR.
+  - Lock observable behavior with characterization tests (`references/testing.md`) before you move code.
+  - A single-PR refactor needs no `brainstorming` design gate; save the acceptance record (`assets/acceptance-record.md`) in `docs/superpowers/plans/<YYYY-MM-DD>-<topic>.md` before moving code, and keep `Core Rule 6` plan review and `Core Rule 7` task review when touching `### Risky areas`.
+  - A multi-PR refactor (`references/milestones.md`) gets owner approval of the upfront extraction map (target modules, line estimates, and PR order) once before PR 1. Do not pause on PRs 2..N unless boundaries or behavior change.
 - **Trivial change:** only harmless spelling or formatting edits qualify for the independent-review exemption (`com.github.copilot/**`, `skills/**`, and `AGENTS.md` are operational instructions and are never trivial). Record the reason in the PR body. A changed command or operational instruction is not trivial. A config change that changes behavior is a behavior change. For a harmless edit, make the change and go to step 4. In step 6, run only the fast checks.
 - **Question:** for an explicit design-review request, use `design-review` as review-only work. Otherwise, answer with evidence (paths, commands, and results). Do not change code.
 - **Large work:** read `references/milestones.md` before choosing delivery boundaries, including work likely to need more than about 3 PRs.
@@ -101,9 +105,9 @@ A review-only request does not start implementation. A late review alone does no
   Use `assets/regression-matrix.md` when establishing a project baseline, not a duplicate inventory or a list of permanent passes.
 - Make tasks of 2–5 minutes. Mark the tasks that can run in parallel.
 - Estimate production lines per task and PR in the acceptance record. Tests, docs, and generated files do not count.
-  For large work or totals above 400, use `references/milestones.md` before the build.
-  Record useful outcomes, acceptance checks, real dependencies, and each PR's branch and base.
-  Keep each PR to one concern and about 400 production lines or fewer; do not make a stack from size alone.
+  Keep feature and bug PRs to about 400 changed production lines or fewer, and pure refactor PRs to 900 moved production lines or fewer plus 200 non-moved production lines or fewer (`scripts/diff-move-budget.mjs`).
+  For large work or totals above the route budget, use `references/milestones.md` before the build.
+  Record useful outcomes, acceptance checks, real dependencies, and each PR's branch and base; do not make a stack from size alone.
 - If a task touches a risky area from the profile, mark the task and the plan "risky". Wait for the owner's plan review only then.
 - Choose the execution method from the core rules. Do not ask.
 
@@ -139,7 +143,7 @@ Retain assignment-level gaps and required final integration checks; one ready PR
 - Give later substantive changes a focused independent review (`--base <reviewed-sha> --follow-up`: `single` mode unless follow-up edits exceed `120` production lines or touch a new risky area, including under Budget mode) of the changed behavior and affected interactions before the next push. Harmless spelling or formatting edits do not need another review. Do not request a full review merely to obtain a clean verdict.
 - Record the reviewer identity, reviewed commit or snapshot, scope, verdict, and findings disposition in the PR body and ledger. Record changes after review separately. Link a reviewed snapshot to its committed content; do not claim the reviewer checked a later commit. The coverage record must account for the final substantive content.
 - Check each finding with `receiving-code-review`. Fix the Critical and Important findings that pass this check. List the other findings in the PR body, with the reason.
-- Check the size with `git diff --stat <base>...HEAD`. Count only production code: not tests, docs, or generated files. If it is still more than about 400 lines, split it, and write in the Dev-loop feedback why the estimate was wrong.
+- Check the size with `scripts/diff-move-budget.mjs` (`node <dev-loop-skill-dir>/scripts/diff-move-budget.mjs --repo-root <repo-root> --base <base> --head HEAD --json`) and `git diff --stat <base>...HEAD`. Count only production code: not tests, docs, or generated files. If a standard PR exceeds 400 production lines, or a pure refactor PR exceeds 900 moved or 200 non-moved production lines (`sizeBudget.withinBudget === false`), split it, and write in the Dev-loop feedback why the estimate was wrong.
 
 ## 6. Verify
 Commit all changes first. Do this step after the last commit to the branch, so that all evidence is at the head commit.

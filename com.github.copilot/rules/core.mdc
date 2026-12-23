@@ -9,12 +9,12 @@ These rules are the owner's instructions. They take precedence over skill instru
 ## Start
 1. Read `AGENTS.md`. If the repo has a flow-doc index (`docs/flows/INDEX.md`), read it and the flow docs for the area. Do not ask the owner for facts that the repo contains.
 2. For each feature, bug, or code change, use the `dev-loop` skill.
-3. Route the task. Feature or behavior change, also a small one: `brainstorming`. Bug: `systematic-debugging`. Trivial change (only harmless spelling or formatting): make and verify it, without brainstorming or writing-plans. Question: answer with evidence, and do not change code.
+3. Route the task. Feature or behavior change, also a small one: `brainstorming`. Bug: `systematic-debugging`. Refactor (restructure code with zero behavior change): characterization tests first; never mix behavior changes with structural moves in one PR. Trivial change (only harmless spelling or formatting): make and verify it, without brainstorming or writing-plans. Question: answer with evidence, and do not change code.
 4. Ask only real doubts. Ask them early, one at a time, with your recommended choice first.
    For direct `away mode` or `I'm back` instructions, or saved active absence state, use `skills/dev-loop/references/absence-mode.md`. Preserve all approvals; defer only blocked steps and their dependents. For direct `budget mode`, `budget mode off`, or `standard mode` instructions, saved task budget state, or `Budget mode` `Enabled: yes` in `AGENTS.md`, use `skills/dev-loop/references/budget-mode.md`; keep all approvals, required test tiers, risky-area panels, and independent review.
 
 ## The owner's standing answers to skill questions
-5. Design: the owner approves the design of each feature once, at the brainstorming gate. Do not write feature code before this approval. For a small feature, the design is 2–5 lines and one question. For a UI change, show a mockup of each changed screen without an offer.
+5. Design: the owner approves the design of each feature once, at the brainstorming gate. Do not write feature code before this approval. For a small feature, the design is 2–5 lines and one question. For a UI change, show a mockup of each changed screen without an offer. A single-PR refactor needs no design gate; a multi-PR refactor needs owner approval of the upfront extraction map once before PR 1.
 6. Plan review: wait for it only when the plan touches a risky area from the profile. Otherwise, link the plan and continue.
 7. Execution method: Native (`executing-plans`) for 6 tasks or fewer, also with tasks in a risky area. Subagent-driven only for bigger plans. Do not ask. Get one independent review for each task in a risky area. If a review subagent fails, start it again once. Do not put your own review in its place.
 8. Finish: always "Push and create a Pull Request". Do not show the finish menu. The base is the default branch, unless the plan names a different base.
@@ -22,7 +22,7 @@ These rules are the owner's instructions. They take precedence over skill instru
 
 ## Size and quality
 10. Start each plan with an acceptance record: goal, done when, required evidence, and stop conditions.
-11. Keep each PR to one concern and about 400 changed lines of production code or fewer. Tests, docs, and generated files do not count. Estimate the size in the plan. For large work or estimates above 400, use `skills/dev-loop/references/milestones.md`: assess useful, safe milestones; prefer independent PR bases; stack only real dependencies.
+11. Keep each PR to one concern and about 400 changed lines of production code or fewer. For a pure structural refactor with zero behavior change, keep each PR to 900 moved production lines or fewer and 200 non-moved production lines or fewer (`skills/dev-loop/scripts/diff-move-budget.mjs`). Tests, docs, and generated files do not count. Estimate the size in the plan. For large work or estimates above the route budget, use `skills/dev-loop/references/milestones.md`: assess useful, safe milestones; prefer independent PR bases; stack only real dependencies.
 12. Fix the root cause. Do not hide a fault with broad catches, retries, sleeps, flags, or disabled tests.
 13. Use the simplest design that meets the goal. Do not write code for future needs. Remove the code that you replace.
 14. Do not try the same fix again without new evidence. After 2 failed fixes, question the approach. After 3, stop and report "blocked" with the evidence.

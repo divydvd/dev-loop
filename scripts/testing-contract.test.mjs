@@ -953,3 +953,31 @@ test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 loca
   const changelog = read("CHANGELOG.md");
   assert.match(changelog, /^## 0\.5\.31 \(2026-12-10\)$/m, "CHANGELOG.md must include ## 0.5.31 (2026-12-10)");
 });
+
+test("refactor route wires characterization tests, Two-Hats separation, upfront extraction-map approval, and move-aware budget", () => {
+  const core = read("com.github.copilot/rules/core.mdc");
+  assert.match(core, /Refactor\b.*zero behavior change/i);
+  assert.match(core, /extraction map.*once before PR 1/i);
+  assert.match(core, /900\b.*moved.*200\b.*non-moved/i);
+
+  const start = skill.split("## Before you start")[1]?.split("### Absence mode")[0] ?? "";
+  for (const route of ["small feature", "small bug", "refactor", "larger plan"]) {
+    assert.ok(start.includes(route), `missing route in Before you start: ${route}`);
+  }
+
+  const routeSection = skill.split("## 1. Route")[1]?.split("## 2. Plan")[0] ?? "";
+  assert.match(routeSection, /- \*\*Refactor:/);
+  assert.match(routeSection, /characterization tests/i);
+  assert.match(routeSection, /Two-Hats/i);
+  assert.match(routeSection, /extraction map.*once before PR 1/i);
+
+  const planSection = skill.split("## 2. Plan")[1]?.split("## 3. Build")[0] ?? "";
+  const reviewSection = skill.split("## 5. Self-review")[1]?.split("## 6. Verify")[0] ?? "";
+  assert.match(planSection, /900.*moved.*200.*non-moved/i);
+  assert.match(reviewSection, /scripts\/diff-move-budget\.mjs/);
+
+  assert.match(guidance, /characterization tests/i);
+  assert.match(milestones, /900.*moved.*200.*non-moved/i);
+  assert.match(milestones, /extraction map.*once before PR 1/i);
+  assert.match(acceptance, /900.*moved.*200.*non-moved/i);
+});
