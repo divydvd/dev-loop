@@ -967,17 +967,27 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
 
   const routeSection = skill.split("## 1. Route")[1]?.split("## 2. Plan")[0] ?? "";
   assert.match(routeSection, /- \*\*Refactor:/);
-  assert.match(routeSection, /characterization tests/i);
+  assert.match(routeSection, /characterization tests.*unmoved.*pass/i);
   assert.match(routeSection, /Two-Hats/i);
+  assert.match(routeSection, /3 tasks or fewer[\s\S]*assets\/acceptance-record\.md/);
   assert.match(routeSection, /extraction map.*once before PR 1/i);
+  assert.match(routeSection, /Do not repeat design or extraction-map approval[\s\S]*Core Rule 6[\s\S]*Core Rule 7[\s\S]*Core Rule 21/);
+
+  const budgetSection = skill.split("### Budget mode")[1]?.split("## Keep the context small")[0] ?? "";
+  const buildSection = skill.split("## 3. Build")[1]?.split("## 4. Flow docs")[0] ?? "";
+  assert.match(budgetSection, /baseline-passing characterization tests/i);
+  assert.match(buildSection, /baseline-passing characterization tests/i);
 
   const planSection = skill.split("## 2. Plan")[1]?.split("## 3. Build")[0] ?? "";
   const reviewSection = skill.split("## 5. Self-review")[1]?.split("## 6. Verify")[0] ?? "";
   assert.match(planSection, /900.*moved.*200.*non-moved/i);
-  assert.match(reviewSection, /scripts\/diff-move-budget\.mjs/);
+  assert.match(reviewSection, /scripts\/diff-move-budget\.mjs[\s\S]*--head <head-or-WORKTREE>/);
+  assert.match(reviewSection, /sizeBudget\.withinStandardBudget/);
+  assert.match(reviewSection, /sizeBudget\.withinRefactorMoveBudget/);
 
-  assert.match(guidance, /characterization tests/i);
+  assert.match(guidance, /characterization tests[\s\S]*unmoved[\s\S]*pass/i);
   assert.match(milestones, /900.*moved.*200.*non-moved/i);
   assert.match(milestones, /extraction map.*once before PR 1/i);
+  assert.match(milestones, /Do not repeat design or extraction-map approval[\s\S]*Core Rule 6[\s\S]*Core Rule 21/);
   assert.match(acceptance, /900.*moved.*200.*non-moved/i);
 });
