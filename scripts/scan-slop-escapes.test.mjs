@@ -668,5 +668,90 @@ test("T10: covers PEM payloads, optional/Go/raw/triple-quoted secret redaction, 
   );
 });
 
+test("T11: marks verbatim moved suppressions, delays, and 6-line comment blocks advisory in --strict while 1-line edited comment blocks stay blocking", (t) => {
+  const legacyLines = [
+    "package sample.orders",
+    "class LegacyInvoiceEngine {",
+    "  fun computeInvoiceTotal(items: List<Any>): Int {",
+    '    @Suppress("UNCHECKED_CAST")',
+    "    val typedItems = items as List<Int>",
+    "    // Legacy note line 1 explaining historical settlement rounding",
+    "    // Legacy note line 2 explaining historical settlement rounding",
+    "    // Legacy note line 3 explaining historical settlement rounding",
+    "    // Legacy note line 4 explaining historical settlement rounding",
+    "    // Legacy note line 5 explaining historical settlement rounding",
+    "    // Legacy note line 6 explaining historical settlement rounding",
+    "    Thread.sleep(250L)",
+    "    return typedItems.sum()",
+    "  }",
+    "}",
+    "",
+  ];
+  const { repoDir } = makeFixtureRepo(t, {
+    "src/LegacyOrderCoordinator.kt": [
+      "package sample.orders",
+      "class LegacyOrderCoordinator {",
+      "  fun keepAnchor() = 1",
+      "}",
+      ...legacyLines.slice(1),
+    ].join("\n"),
+  });
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  commitFiles(
+    repoDir,
+    {
+      "src/LegacyOrderCoordinator.kt": [
+        "package sample.orders",
+        "class LegacyOrderCoordinator {",
+        "  fun keepAnchor() = 1",
+        "}",
+        "",
+      ].join("\n"),
+      "src/ExtractedInvoiceEngine.kt": legacyLines.join("\n"),
+    },
+    "pure move of legacy invoice engine",
+  );
+
+  const pureMoveRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  assert.equal(pureMoveRes.findingsCount, 3);
+  assert.equal(pureMoveRes.blockingCount, 0);
+  for (const f of pureMoveRes.findings) {
+    assert.equal(f.movedFromBase, true);
+    assert.equal(f.severity, "advisory");
+  }
+  const pureCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", baseSha, "--strict"]);
+  assert.equal(pureCli.status, 0, pureCli.stderr);
+
+  const editedCommentLines = [...legacyLines];
+  editedCommentLines[8] = "    // Edited comment line inside moved block";
+  editedCommentLines.splice(13, 0, '    @Suppress("DEPRECATION")');
+  commitFiles(
+    repoDir,
+    {
+      "src/ExtractedInvoiceEngine.kt": editedCommentLines.join("\n"),
+    },
+    "edit one comment line in moved block and add new suppression",
+  );
+
+  const editedRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  const commentFinding = editedRes.findings.find((f) => f.ruleId === "comment-bloat-block");
+  const newSuppFinding = editedRes.findings.find((f) => f.ruleId === "suppression-added" && f.snippet.includes("DEPRECATION"));
+  const movedSuppFinding = editedRes.findings.find((f) => f.ruleId === "suppression-added" && f.snippet.includes("UNCHECKED_CAST"));
+  assert.ok(commentFinding);
+  assert.equal(commentFinding.movedFromBase, false);
+  assert.equal(commentFinding.severity, "blocking");
+  assert.ok(newSuppFinding);
+  assert.equal(newSuppFinding.movedFromBase, false);
+  assert.equal(newSuppFinding.severity, "blocking");
+  assert.ok(movedSuppFinding);
+  assert.equal(movedSuppFinding.movedFromBase, true);
+  assert.equal(movedSuppFinding.severity, "advisory");
+  assert.equal(editedRes.blockingCount, 2);
+
+  const editedCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", baseSha, "--strict"]);
+  assert.equal(editedCli.status, 1);
+});
+
 
 

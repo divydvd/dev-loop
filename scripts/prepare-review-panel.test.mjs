@@ -2733,6 +2733,118 @@ test("M3-CCR3-F1: committed pack allows contained symlinked directory operands (
   assert.notEqual(dirLockRes.status, 0, "directory at pack.lock.json must fail closed");
 });
 
+test("36. move-aware refactor keeps panel escalation on raw prodLinesChanged in standard and budget modes and renders Move-Aware Refactor Focus", (t) => {
+  const domainBody = Array.from(
+    { length: 800 },
+    (_, i) => `  const invoiceRuleStep${i} = baseTotal + ${i * 3 + 1};`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/OrderCoordinator.ts": [
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      ...domainBody,
+      "    return invoiceRuleStep799;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const movedWithEdit = [...domainBody];
+  movedWithEdit[400] = "  const invoiceRuleStep400 = baseTotal + 999999; // subtle mid-move edit";
+  const delegators = Array.from({ length: 20 }, (_, i) => `  delegateStep${i}(): number { return ${i}; }`);
+  writeAndCommit(repoDir, {
+    "src/OrderCoordinator.ts": [
+      'import { runInvoiceRules } from "./InvoiceRulesEngine";',
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      "    return runInvoiceRules(baseTotal);",
+      "  }",
+      ...delegators,
+      "}",
+      "",
+    ].join("\n"),
+    "src/InvoiceRulesEngine.ts": [
+      "export function runInvoiceRules(baseTotal: number): number {",
+      ...movedWithEdit,
+      "  return invoiceRuleStep799;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const stdDir = join(outRoot, "refactor-std");
+  const stdRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", stdDir, "--json"]).stdout);
+  assert.equal(stdRes.mode, "panel");
+  assert.equal(stdRes.synthesisJudge, true);
+  assert.ok(stdRes.prodLinesChanged > 1600);
+  assert.ok(stdRes.movedProdLines >= 798);
+  assert.ok(stdRes.nonMovedProdLines <= 60);
+  assert.equal(stdRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(stdRes.sizeBudget.withinRefactorMoveBudget, true);
+  assert.equal(stdRes.nonMovedAddedRanges[0].kind, "edited-near-move");
+
+  const budgetDir = join(outRoot, "refactor-budget");
+  const budgetRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--budget-mode", "on", "--out-dir", budgetDir, "--json"]).stdout,
+  );
+  assert.equal(budgetRes.mode, "panel", "Budget mode must still escalate >400 raw prodLinesChanged refactors to panel");
+  assert.equal(budgetRes.synthesisJudge, true);
+
+  const archPacket = readFileSync(join(stdDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(stdDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /## Move-Aware Refactor Focus/);
+    assert.match(pkt, /edited-near-move/);
+    assert.match(pkt, /src\/InvoiceRulesEngine\.ts:402/);
+  }
+});
+
+test("37. sorts movedFromBase=false slop findings ahead of movedFromBase=true legacy hits inside the 20-item packet cap", (t) => {
+  const legacySuppressions = Array.from(
+    { length: 35 },
+    (_, i) => `  // @ts-ignore legacy-hit-${i}\n  const legacyVal${i}: number = rawInput[${i}];`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/LegacyBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  return legacyVal34;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  writeAndCommit(repoDir, {
+    "src/LegacyBatchProcessor.ts": [
+      'export { processBatch } from "./ExtractedBatchProcessor";',
+      "",
+    ].join("\n"),
+    "src/ExtractedBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  // @ts-ignore brand-new-unmoved-escape",
+      "  const brandNewVal: number = rawInput[99];",
+      "  return legacyVal34 + brandNewVal;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const packetDir = join(outRoot, "slop-move-cap");
+  const res = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", packetDir, "--json"]).stdout);
+  assert.equal(res.slopEscapes.findingsCount, 36);
+  assert.equal(res.slopEscapes.findings[0].movedFromBase, false);
+  assert.match(res.slopEscapes.findings[0].snippet, /brand-new-unmoved-escape/);
+
+  const archPacket = readFileSync(join(packetDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(packetDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /brand-new-unmoved-escape.*movedFromBase=`false`|movedFromBase=`false`.*brand-new-unmoved-escape/);
+    assert.match(pkt, /16 additional finding\(s\) omitted/);
+  }
+});
+
 
 
 

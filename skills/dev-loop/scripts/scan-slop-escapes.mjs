@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeDiffMoveStats } from "./diff-move-budget.mjs";
 import { isProductionFile } from "./prepare-review-panel.mjs";
 
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
@@ -147,14 +148,14 @@ function stripAbortTimeout(code) {
   }
   return out + code.slice(last);
 }
-function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
+function scanAddedFileLines(relPath, addedEntries, postImageLines, strict, movedSet = null) {
   const findings = [], allowHash = HASH_COMMENT_FILE_RE.test(relPath);
-  const pushFinding = (line, ruleId, text, commentRefs) => {
-    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), severity = strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
-    findings.push({ file: relPath, line, ruleId, severity, citedExternalRef, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true });
+  const pushFinding = (line, ruleId, text, commentRefs, movedFromBase = Boolean(movedSet?.has(line))) => {
+    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), severity = !movedFromBase && strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
+    findings.push({ file: relPath, line, ruleId, severity, citedExternalRef, movedFromBase, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true });
   };
   let runLines = [], lexState = { inBlock: false, inQuote: "", stack: [] }, carryRef = "";
-  const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, ""); runLines = []; };
+  const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, "", runLines.every((e) => Boolean(movedSet?.has(e.line)))); runLines = []; };
   const parsedLines = postImageLines.map((raw) => {
     const r = splitCodeAndComments(raw, relPath, lexState), out = { ...r, prevRef: carryRef };
     carryRef = r.commentText && !r.code.trim() ? `${carryRef} ${r.commentText}`.trim().slice(-1024) : ""; lexState = r.state; return out;
@@ -174,7 +175,7 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   flushRun();
   return findings.sort((a, b) => a.line - b.line);
 }
-export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false }) {
+export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false, movedAddedLinesByFile = null }) {
   if (!repoRoot || !existsSync(repoRoot)) throw new Error(`Repository root does not exist: ${repoRoot}`);
   const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head"), realRepoRoot = realpathSync(resolve(repoRoot));
   const baseSha = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanBase}^{commit}`]).trim();
@@ -192,12 +193,13 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false 
       addedByFile.set(relPath, lines.map((text, idx) => ({ line: idx + 1, text })));
     }
   }
+  const moveMap = movedAddedLinesByFile ?? (addedByFile.size ? computeDiffMoveStats({ repoRoot: realRepoRoot, base: mergeBaseSha, head: cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, isProdFile: isScannableCodeFile }).movedAddedLinesByFile : new Map());
   const sortedFiles = [], findings = [], byRule = {};
   for (const relPath of [...addedByFile.keys()].sort()) {
     const postLines = readPostImageLines(realRepoRoot, cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, relPath);
     if (postLines === null) continue;
     sortedFiles.push(relPath);
-    findings.push(...scanAddedFileLines(relPath, addedByFile.get(relPath), postLines, Boolean(strict)));
+    findings.push(...scanAddedFileLines(relPath, addedByFile.get(relPath), postLines, Boolean(strict), moveMap.get(relPath) ?? null));
   }
   let blockingCount = 0;
   for (const f of findings) { byRule[f.ruleId] = (byRule[f.ruleId] ?? 0) + 1; if (strict && f.severity === "blocking") blockingCount += 1; }
