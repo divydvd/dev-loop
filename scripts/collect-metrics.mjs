@@ -592,28 +592,29 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
   const buckets = { trivial: [], small: [], "multi-task": [] };
   const perPrMoveStats = [], canCheckMoves = !truncated && !shallowCheckout && Boolean(checkoutDir && existsSync(checkoutDir));
   const rev = (ref) => { const r = runGit(checkoutDir, ["rev-parse", "--verify", ref]); return r.ok ? r.stdout.trim() : ""; };
+  const sha = (s) => (SHA_RE.test(String(s || "")) ? rev(`${String(s).toLowerCase()}^{commit}`) : "");
   const matchesPrFiles = (pr, baseRef, headRef) => {
-    const r = !pr?.filesTruncated && Array.isArray(pr?.files) ? runGit(checkoutDir, ["-c", "core.quotePath=false", "diff", "-M", "--no-ext-diff", "--no-textconv", "--numstat", "-z", baseRef, headRef]) : { ok: false };
+    const r = !pr?.filesTruncated && Array.isArray(pr?.files) ? runGit(checkoutDir, ["-c", "core.quotePath=false", "diff", "-M", "--no-ext-diff", "--no-textconv", "--numstat", "-z", baseRef, headRef, "--"]) : { ok: false };
     if (!r.ok) return false;
     const parts = r.stdout.split("\0"), got = new Map();
     for (let i = 0; i < parts.length; i += 1) if (parts[i]) { const [a, d, ...rest] = parts[i].split("\t"), dest = rest.join("\t") === "" ? (parts[(i += 2)] || "") : rest.join("\t"); if (dest) got.set(dest, a === "-" ? "-:-" : `${Number.parseInt(a, 10) || 0}:${Number.parseInt(d, 10) || 0}`); }
     return got.size === pr.files.length && pr.files.every((f) => { const v = got.get(f.path); return v === `${f.additions}:${f.deletions}` || (v === "-:-" && f.additions === 0 && f.deletions === 0); });
   };
   const resolvePrMoveRange = (pr) => {
-    const m = String(pr?.mergeCommit?.oid || ""), h = String(pr?.headRefOid || ""), b = String(pr?.baseRefOid || ""), n = Number(pr?.commitsTotalCount ?? (Array.isArray(pr?.commits) ? pr.commits.length : 1));
+    const m = String(pr?.mergeCommit?.oid || ""), h = String(pr?.headRefOid || ""), b = String(pr?.baseRefOid || ""), total = Number.isInteger(pr?.commitsTotalCount) && pr.commitsTotalCount >= 1 ? pr.commitsTotalCount : !pr?.commitsTruncated && Array.isArray(pr?.commits) && pr.commits.length >= 1 ? pr.commits.length : 0, hasN = total >= 1 && (!Array.isArray(pr?.commits) || total >= pr.commits.length);
     if (SHA_RE.test(m)) {
-      const mc = rev(`${m}^{commit}`), p1 = mc ? rev(`${m}^1`) : "", pn = !pr?.commitsTruncated && n > 1 && mc ? rev(`${m}~${n}`) : "";
+      const mc = sha(m), p1 = mc ? rev(`${mc}^1`) : "", bc = sha(b), pn = hasN && total > 1 && mc ? rev(`${mc}~${total}`) : "";
       if (!p1) return { reason: "commits_missing" };
-      if (rev(`${m}^2`) || (!pr?.commitsTruncated && n <= 1)) return { mergeBaseSha: p1, head: m };
-      if (SHA_RE.test(b) && rev(`${b}^{commit}`) && (p1 === b || (pn && pn === b))) return { mergeBaseSha: p1 === b ? p1 : pn, head: m };
-      if (!pr?.commitsTruncated && pn && Array.isArray(pr?.commits) && pr.commits.length === n && pr.commits.every((c) => SHA_RE.test(c?.oid || "")) && pr.commits[n - 1].oid === m && rev(`${m}~${n - 1}`) === pr.commits[0].oid) return { mergeBaseSha: pn, head: m };
-      const m1 = matchesPrFiles(pr, p1, m), mn = Boolean(pn) && matchesPrFiles(pr, pn, m);
-      return m1 && !mn ? { mergeBaseSha: p1, head: m } : mn && !m1 ? { mergeBaseSha: pn, head: m } : { reason: "pr_range_unknown" };
+      if (rev(`${mc}^2`) || (hasN && total === 1) || (bc && p1 === bc)) return { mergeBaseSha: p1, head: mc };
+      if (!pr?.commitsTruncated && pn && Array.isArray(pr?.commits) && pr.commits.length === total && pr.commits.every((c, i) => { const co = sha(c?.oid); return co && rev(`${mc}~${total - 1 - i}`) === co; })) return { mergeBaseSha: pn, head: mc };
+      const hits = [...new Set([p1, pn, bc && runGit(checkoutDir, ["merge-base", "--is-ancestor", bc, mc]).ok ? bc : ""].filter(Boolean))].filter((c) => matchesPrFiles(pr, c, mc));
+      return hits.length === 1 ? { mergeBaseSha: hits[0], head: mc } : { reason: "pr_range_unknown" };
     }
-    if (!SHA_RE.test(h) || !rev(`${h}^{commit}`)) return { reason: "commits_missing" };
-    if (SHA_RE.test(b)) return rev(`${b}^{commit}`) ? { base: b, head: h } : { reason: "commits_missing" };
-    const hp = !pr?.commitsTruncated && Array.isArray(pr?.commits) && pr.commits.length === 1 && !(pr?.commitsTotalCount > 1) ? rev(`${h}^1`) : "";
-    return hp ? { mergeBaseSha: hp, head: h } : { reason: "pr_range_unknown" };
+    const hc = sha(h), bc = sha(b);
+    if (!hc) return { reason: "commits_missing" };
+    if (b) return bc ? { base: bc, head: hc } : { reason: "commits_missing" };
+    const hp = hasN && total === 1 ? rev(`${hc}^1`) : "";
+    return hp ? { mergeBaseSha: hp, head: hc } : { reason: "pr_range_unknown" };
   };
   for (const pr of windowPrs) {
     const routeNotes = [];

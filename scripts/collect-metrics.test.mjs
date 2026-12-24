@@ -2873,6 +2873,128 @@ test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while pre
     ]);
     assert.equal(unknownRangeRep.medianNonMovedProdLines, null);
     assert.ok(unknownRangeRep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
+
+    // SJ-1 regressions:
+    // (1) 2-commit PR squash-merged after 1 unrelated main commit where baseRefOid === m~2 must diff m^1..m, not m~2..m
+    const unrelatedMoved = Array.from({ length: 15 }, (_, i) => `export const mainMove${i} = ${i * 3};`);
+    writeFileSync(join(repoDir, "src/MainLegacy.js"), [...unrelatedMoved, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed main legacy"]);
+    const squashBaseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    git(repoDir, ["checkout", "-b", "feat/two-commit-squash"]);
+    writeFileSync(join(repoDir, "src/SquashA.js"), "export const sa1 = 1;\nexport const sa2 = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "squash branch commit 1"]);
+    const sqBranch1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/SquashB.js"), "export const sb1 = 3;\nexport const sb2 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "squash branch commit 2"]);
+    const sqBranch2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Meanwhile on main: 1 unrelated commit moves 15 lines from MainLegacy.js -> MainExtracted.js
+    git(repoDir, ["checkout", "main"]);
+    rmSync(join(repoDir, "src/MainLegacy.js"));
+    writeFileSync(join(repoDir, "src/MainExtracted.js"), [...unrelatedMoved, ""].join("\n"));
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: unrelated main move"]);
+
+    // Squash-merge the 2-commit PR onto main as 1 commit (so squashMergeSha~2 === squashBaseSha!)
+    writeFileSync(join(repoDir, "src/SquashA.js"), "export const sa1 = 1;\nexport const sa2 = 2;\n");
+    writeFileSync(join(repoDir, "src/SquashB.js"), "export const sb1 = 3;\nexport const sb2 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: two-commit squash (#108)"]);
+    const squashMergeSha = git(repoDir, ["rev-parse", "HEAD"]);
+    assert.equal(git(repoDir, ["rev-parse", `${squashMergeSha}~2`]), squashBaseSha);
+
+    git(repoDir, ["commit", "--allow-empty", "-m", "chore: empty first commit"]);
+    const ffEmpty1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/UpperCaseOid.js"), "export const u1 = 1;\nexport const u2 = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: second commit with uppercase abbreviated OIDs (#111)"]);
+    const ffUpper2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const sj1Rep = collectMetrics({
+      repo: "owner/repo",
+      prs: [
+        {
+          // (1) Squash merge after 1 main commit where baseRefOid === m~2 (40-char lowercase): must NOT sweep unrelated main move!
+          number: 108,
+          title: "feat: two-commit squash",
+          createdAt: "2026-12-21T16:00:00Z",
+          mergedAt: "2026-12-21T16:10:00Z",
+          baseRefOid: squashBaseSha,
+          headRefOid: sqBranch2,
+          mergeCommit: { oid: squashMergeSha },
+          body: "",
+          files: [
+            { path: "src/SquashA.js", additions: 2, deletions: 0 },
+            { path: "src/SquashB.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: sqBranch1, committedDate: "2026-12-21T15:50:00Z" },
+            { oid: sqBranch2, committedDate: "2026-12-21T15:55:00Z" },
+          ],
+        },
+        {
+          // (2a) Multi-commit linear PR with commits: null + baseRefOid resolves full 2-commit range via matchesPrFiles
+          number: 109,
+          title: "feat: forge-provider linear PR with null commits and baseRefOid",
+          createdAt: "2026-12-21T16:20:00Z",
+          mergedAt: "2026-12-21T16:30:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: null,
+        },
+        {
+          // (2b) Multi-commit linear PR with commits: [] and no baseRefOid reports pr_range_unknown instead of diffing m^1..m
+          number: 110,
+          title: "feat: linear PR with empty commits and no baseRefOid",
+          createdAt: "2026-12-21T16:40:00Z",
+          mergedAt: "2026-12-21T16:50:00Z",
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [],
+        },
+        {
+          // (3) Abbreviated uppercase SHA_RE OIDs on a 2-commit FF PR where commit 1 is empty (so m1 and mn both match files; only canonical OID ancestry resolves!)
+          number: 111,
+          title: "feat: uppercase abbreviated OIDs on 2-commit FF merge",
+          createdAt: "2026-12-21T16:52:00Z",
+          mergedAt: "2026-12-21T16:55:00Z",
+          headRefOid: ffUpper2.slice(0, 10).toUpperCase(),
+          mergeCommit: { oid: ffUpper2.slice(0, 10).toUpperCase() },
+          body: "",
+          files: [{ path: "src/UpperCaseOid.js", additions: 2, deletions: 0 }],
+          commits: [
+            { oid: ffEmpty1.slice(0, 10).toUpperCase(), committedDate: "2026-12-21T16:53:00Z" },
+            { oid: ffUpper2.slice(0, 10).toUpperCase(), committedDate: "2026-12-21T16:54:00Z" },
+          ],
+        },
+      ],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(sj1Rep.perPrMoveStats, [
+      { number: 108, prodLines: 4, movedProdLines: 0, nonMovedProdLines: 4 },
+      { number: 109, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+      { number: 110, prodLines: 5, movedProdLines: null, nonMovedProdLines: null },
+      { number: 111, prodLines: 2, movedProdLines: 0, nonMovedProdLines: 2 },
+    ]);
+    assert.ok(sj1Rep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }
