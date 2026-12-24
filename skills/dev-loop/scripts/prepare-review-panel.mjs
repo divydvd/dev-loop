@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:p
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { globToRegExp as packGlobToRegExp, loadProjectPack } from "./pack-loader.mjs";
-import { collectNumstat, computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, evaluateSizeBudget, getWorkingTreeEncodings, GIT_PATH_ARGS } from "./diff-move-budget.mjs";
+import { collectNumstat, computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, evaluateSizeBudget, getWorkingTreeEncodings, GIT_PATH_ARGS, readWorktreeBytes } from "./diff-move-budget.mjs";
 import { isScannableCodeFile, scanSlopEscapes } from "./scan-slop-escapes.mjs";
 
 const MAX_PACKET_SLOP_FINDINGS = 20;
@@ -477,7 +477,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const resolveMergeBase = (sha) => { try { return runGit(realRepoRoot, ["merge-base", baseSha, sha]).trim() || baseSha; } catch { return baseSha; } };
   let [mergeBaseSha, resolvedHead, fileStats, diffHunkText, diffContextText] = [baseSha, head, new Map(), "", ""];
   const untrackedTextByPath = new Map();
-  const readWorktreeFile = (rel) => { try { const abs = join(realRepoRoot, rel); return lstatSync(abs).isFile() ? decodeWorktreeBytes(readFileSync(abs), getWorkingTreeEncodings(realRepoRoot, [rel]).get(rel), rel).text : null; } catch { return null; } };
+  const readWorktreeFile = (rel) => { try { const abs = join(realRepoRoot, rel), st = lstatSync(abs); return st.isFile() ? decodeWorktreeBytes(readWorktreeBytes(abs, rel, st), getWorkingTreeEncodings(realRepoRoot, [rel]).get(rel), rel).text : null; } catch (err) { if (err?.exitCode === 2) throw err; return null; } };
 
   if (head === "WORKTREE") {
     mergeBaseSha = resolveMergeBase(currentHeadSha);
@@ -496,7 +496,7 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
         fileStats.set(rel, { added: 1, deleted: fileStats.get(rel)?.deleted ?? 0 });
         extraHunks.push(target); if (!isTestOrGeneratedFile(rel)) prodExtra.push(target);
       } else if (st.isFile() && existsSync(full) && isInsideOrEqual(realRepoRoot, realpathSync(full))) {
-        const bytes = readFileSync(full), dec = decodeWorktreeBytes(bytes, wteMap.get(rel), rel);
+        const bytes = readWorktreeBytes(full, rel, st), dec = decodeWorktreeBytes(bytes, wteMap.get(rel), rel);
         hash.update(`\0file:${rel}:${st.mode}\0`).update(bytes);
         fileStats.set(rel, { added: dec.lineCount, deleted: fileStats.get(rel)?.deleted ?? 0 });
         untrackedTextByPath.set(rel, dec.text);

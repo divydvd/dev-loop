@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -572,6 +572,40 @@ test("R2: case-sensitive test_*.py, preserved trailing spaces, indexed whole-fil
   assert.throws(
     () => computeDiffMoveStats({ repoRoot: wteRepo, base: wteBase, head: "WORKTREE" }),
     /unavailable/i,
+  );
+
+  // 6) SJ-R2-1: >= 64 mismatched-indent occurrences in an earlier added run must not starve a later valid moved Python block
+  const pyMoved = [
+    { lineNumber: 1, raw: "if ready_state:" },
+    { lineNumber: 2, raw: "    alpha = compute_alpha()" },
+    { lineNumber: 3, raw: "    return alpha" },
+  ];
+  const pyNoisyLines = [];
+  for (let i = 0; i < 70; i += 1) {
+    pyNoisyLines.push(
+      { lineNumber: pyNoisyLines.length + 1, raw: "if ready_state:" },
+      { lineNumber: pyNoisyLines.length + 2, raw: "alpha = compute_alpha()" },
+      { lineNumber: pyNoisyLines.length + 3, raw: "return alpha" },
+      { lineNumber: pyNoisyLines.length + 4, raw: `sep_${i} = ${i}` },
+    );
+  }
+  const pyStarveRes = matchMovedBlocks(
+    [{ file: "src/old_mod.py", lines: pyMoved }],
+    [
+      { file: "src/noisy_mod.py", lines: pyNoisyLines },
+      { file: "src/new_mod.py", lines: pyMoved },
+    ],
+  );
+  assert.equal(pyStarveRes.movedProdLines, 3, "mismatched-indent hits in earlier run must not starve valid moved block");
+
+  // 7) SJ-R2-2: Oversized untracked regular file (> 32 MiB) fails closed before reading into memory
+  unlinkSync(join(wteRepo, ".gitattributes"));
+  unlinkSync(join(wteRepo, "src/Untracked.ps1"));
+  writeFileSync(join(wteRepo, "src/Huge.js"), "");
+  truncateSync(join(wteRepo, "src/Huge.js"), 32 * 1024 * 1024 + 1);
+  assert.throws(
+    () => computeDiffMoveStats({ repoRoot: wteRepo, base: wteBase, head: "WORKTREE" }),
+    /unavailable.*exceeds/i,
   );
 });
 

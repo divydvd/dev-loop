@@ -1,15 +1,13 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process"; import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"; import { dirname, resolve, sep } from "node:path"; import { fileURLToPath } from "node:url";
 
-export const MAX_STANDARD_PROD_LINES = 400, MAX_REFACTOR_MOVED_LINES = 900, MAX_REFACTOR_NON_MOVED_LINES = 200, MAX_NON_MOVED_RANGES = 25, MAX_TRIGRAM_BUCKET = 64;
+export const MAX_STANDARD_PROD_LINES = 400, MAX_REFACTOR_MOVED_LINES = 900, MAX_REFACTOR_NON_MOVED_LINES = 200, MAX_NON_MOVED_RANGES = 25, MAX_TRIGRAM_BUCKET = 64, MAX_WORKTREE_BYTES = 32 * 1024 * 1024;
 export const DIFF_DETERMINISTIC_ARGS = ["--diff-algorithm=myers", "--no-indent-heuristic", "--no-renames", "--no-ext-diff", "--no-textconv"], GIT_PATH_ARGS = ["-c", "core.quotePath=false", "--literal-pathspecs"];
 const INDENT_SENSITIVE_RE = /\.(?:py|pyi|pyw|star|bzl|ya?ml|nim|coffee|pug|jade|haml|sass)$/i, ALNUM_RE = /[\p{L}\p{N}]/gu, SUPPORTED_WTE = new Set(["UTF-8", "UTF8", "UTF-8-BOM", "ASCII", "US-ASCII", "UTF-16", "UTF-16LE", "UTF-16BE", "UTF-16LE-BOM", "UTF-16BE-BOM"]), cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0), badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 });
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))), countLines = (s) => (s === "" ? 0 : s.replace(/\r?\n$/, "").split(/\r?\n/).length);
+export const readWorktreeBytes = (abs, relPath, st = lstatSync(abs)) => { if (st.size > MAX_WORKTREE_BYTES) throw badArg(`Worktree line count unavailable: ${relPath} exceeds ${MAX_WORKTREE_BYTES} bytes`); return readFileSync(abs); };
 function runGit(cwd, args, checkEnc = false, input = undefined) {
-  const res = spawnSync("git", args, { cwd, input, env: gitEnv(), encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+  const res = spawnSync("git", args, { cwd, input, env: gitEnv(), encoding: "utf8", maxBuffer: MAX_WORKTREE_BYTES });
   if (res.error || res.status !== 0) throw res.error ?? new Error((res.stderr || `git ${args[0]} exited ${res.status}`).trim());
   if (checkEnc && /^error: (?:failed to encode|.*BOM)/m.test(res.stderr || "")) throw badArg(`Worktree line count unavailable: ${res.stderr.trim()}`);
   return res.stdout;
@@ -78,9 +76,9 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
     aRuns.forEach(({ lines: als, indentSens: aInd }, aIdx) => {
       for (let j = 0; j + 2 < als.length; j += 1) {
         if (als[j].used || als[j + 1].used || als[j + 2].used) continue;
-        const key = `${als[j].norm}\n${als[j + 1].norm}\n${als[j + 2].norm}`, hits = index.get(key), kEndKey = `${aIdx}\0${key}`, seen = aKeyCount.get(key) ?? 0;
-        if (!hits || j < (keyEnd.get(kEndKey) ?? -1) || seen >= MAX_TRIGRAM_BUCKET) continue;
-        aKeyCount.set(key, seen + 1);
+        const key = `${als[j].norm}\n${als[j + 1].norm}\n${als[j + 2].norm}`, hits = index.get(key), kEndKey = `${aIdx}\0${key}`, stKey = aKeyCount.get(key) ?? [0, 0], prevCand = candidates.length;
+        if (!hits || j < (keyEnd.get(kEndKey) ?? -1) || stKey[0] >= MAX_TRIGRAM_BUCKET * 4 || stKey[1] >= MAX_TRIGRAM_BUCKET * 32) continue;
+        stKey[1] += 1; aKeyCount.set(key, stKey);
         for (const [rIdx, i] of hits) {
           const rls = rRuns[rIdx].lines, checkInd = aInd || rRuns[rIdx].indentSens; let reqD = null;
           if (checkInd) { for (let k = 0; k < 3; k += 1) if (rls[i + k].norm) { const c = rls[i + k].indent - als[j + k].indent; reqD = reqD === null ? c : c === reqD ? reqD : Number.NaN; } if (Number.isNaN(reqD)) continue; }
@@ -91,6 +89,7 @@ export function matchMovedBlocks(removedRunsInput, addedRunsInput, { wholeDelete
           diagEnd.set(dKey, rs + len); if (!checkInd && len > 3) keyEnd.set(kEndKey, Math.max(keyEnd.get(kEndKey) ?? 0, as + len));
           const t = trimSlice(rls, rs, len); if (t.nonBlank >= 3 && t.alnum >= 20) candidates.push({ rIdx, rs: rs + t.offset, aIdx, as: as + t.offset, len: t.len });
         }
+        if (candidates.length > prevCand) stKey[0] += 1;
       }
     });
     const byLen = new Map(); let maxLen = 0; for (const c of candidates) { if (c.len > maxLen) maxLen = c.len; let b = byLen.get(c.len); if (!b) byLen.set(c.len, (b = [])); b.push(c); }
@@ -147,7 +146,7 @@ export function computeDiffMoveStats({ repoRoot, base, mergeBaseSha: givenMergeB
       let st; try { st = lstatSync(abs); } catch { continue; }
       if (st.isSymbolicLink()) { wholeDeletedFiles.delete(relPath); fileStats.set(relPath, { added: 1, deleted: prevDel }); continue; }
       if (!st.isFile() || !existsSync(abs) || !realpathSync(abs).startsWith(prefix)) continue;
-      wholeDeletedFiles.delete(relPath); const dec = decodeWorktreeBytes(readFileSync(abs), wteMap.get(relPath), relPath);
+      wholeDeletedFiles.delete(relPath); const dec = decodeWorktreeBytes(readWorktreeBytes(abs, relPath, st), wteMap.get(relPath), relPath);
       if (dec.binary) { fileStats.set(relPath, { added: 1, deleted: prevDel }); continue; }
       const rawLines = dec.text.split("\n"); if (rawLines.at(-1) === "") rawLines.pop();
       fileStats.set(relPath, { added: dec.lineCount, deleted: prevDel }); if (!hadPrev) wholeAddedFiles.add(relPath); addedRuns.push({ file: relPath, lines: rawLines.map((raw, idx) => ({ lineNumber: idx + 1, raw })) });

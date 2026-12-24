@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Deterministic diff scanner for added slop-escape patterns in production code (shadow default; --strict exits 1).
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, getWorkingTreeEncodings, GIT_PATH_ARGS, unquoteGitPath } from "./diff-move-budget.mjs";
+import { computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, getWorkingTreeEncodings, GIT_PATH_ARGS, readWorktreeBytes, unquoteGitPath } from "./diff-move-budget.mjs";
 import { isProductionFile } from "./prepare-review-panel.mjs";
 const BLOAT_END = new WeakMap();
 
@@ -104,11 +104,11 @@ function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, i
 function readPostImageLines(realRepoRoot, head, relPath) {
   try {
     if (head !== "WORKTREE") return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
-    const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath);
-    if (!abs.startsWith(prefix) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) return null;
-    const dec = decodeWorktreeBytes(readFileSync(abs), getWorkingTreeEncodings(realRepoRoot, [relPath]).get(relPath), relPath);
+    const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath), st = lstatSync(abs);
+    if (!abs.startsWith(prefix) || !st.isFile() || !realpathSync(abs).startsWith(prefix)) return null;
+    const dec = decodeWorktreeBytes(readWorktreeBytes(abs, relPath, st), getWorkingTreeEncodings(realRepoRoot, [relPath]).get(relPath), relPath);
     return dec.binary ? null : dec.text.split(/\r?\n/);
-  } catch { return []; }
+  } catch (err) { if (err?.exitCode === 2) throw err; return []; }
 }
 function parseUnifiedZeroDiff(diffText) {
   const addedByFile = new Map();
