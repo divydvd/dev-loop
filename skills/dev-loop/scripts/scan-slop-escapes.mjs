@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Deterministic diff scanner for added slop-escape patterns in production code (shadow default; --strict exits 1).
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, getWorkingTreeEncodings, GIT_PATH_ARGS, readWorktreeBytes, unquoteGitPath } from "./diff-move-budget.mjs";
 import { isProductionFile } from "./prepare-review-panel.mjs";
+const BLOAT_END = new WeakMap();
 
 const NON_CODE_EXT_RE = /\.(?:md|mdc|txt|rst|adoc|json|toml|lock|snap|svg|png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 const HASH_COMMENT_FILE_RE = /(?:^|\/)(?:Dockerfile|Makefile|CMakeLists\.txt)$|\.(?:py|pyi|sh|bash|zsh|rb|pl|pm|r|ya?ml|conf|ini|cfg|env|mk|cmake)$/i;
@@ -102,21 +104,11 @@ function splitCodeAndComments(rawLine, relPath = "", state = { inBlock: false, i
 function readPostImageLines(realRepoRoot, head, relPath) {
   try {
     if (head !== "WORKTREE") return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
-    const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath);
-    if (!abs.startsWith(prefix) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) return null;
-    const buf = readFileSync(abs); return buf.includes(0) ? null : buf.toString("utf8").split(/\r?\n/);
-  } catch { return []; }
-}
-function unquoteGitPath(raw) {
-  const s = raw.replace(/\r$/, ""); if (!(s.startsWith('"') && s.endsWith('"'))) return s.trim();
-  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 }, bytes = [];
-  for (let i = 1; i < s.length - 1; i += 1) {
-    const o = s[i] === "\\" ? s.slice(i + 1).match(/^[0-7]{1,3}/) : null;
-    if (o) { bytes.push(parseInt(o[0], 8)); i += o[0].length; }
-    else if (s[i] === "\\") { const cp = s.codePointAt(++i) ?? 0; bytes.push(...(Object.hasOwn(esc, s[i]) ? [esc[s[i]]] : Buffer.from(String.fromCodePoint(cp)))); if (cp > 0xffff) i += 1; }
-    else { const cp = s.codePointAt(i); bytes.push(...Buffer.from(String.fromCodePoint(cp))); if (cp > 0xffff) i += 1; }
-  }
-  return Buffer.from(bytes).toString("utf8");
+    const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath), st = lstatSync(abs);
+    if (!abs.startsWith(prefix) || !st.isFile() || !realpathSync(abs).startsWith(prefix)) return null;
+    const dec = decodeWorktreeBytes(readWorktreeBytes(abs, relPath, st), getWorkingTreeEncodings(realRepoRoot, [relPath]).get(relPath), relPath);
+    return dec.binary ? null : dec.text.split(/\r?\n/);
+  } catch (err) { if (err?.exitCode === 2) throw err; return []; }
 }
 function parseUnifiedZeroDiff(diffText) {
   const addedByFile = new Map();
@@ -147,14 +139,15 @@ function stripAbortTimeout(code) {
   }
   return out + code.slice(last);
 }
-function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
+function scanAddedFileLines(relPath, addedEntries, postImageLines, strict, verifyMoved = null) {
   const findings = [], allowHash = HASH_COMMENT_FILE_RE.test(relPath);
-  const pushFinding = (line, ruleId, text, commentRefs) => {
-    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), severity = strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
-    findings.push({ file: relPath, line, ruleId, severity, citedExternalRef, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true });
+  const pushFinding = (line, ruleId, text, commentRefs, spanLen = 1) => {
+    const citedExternalRef = EXTERNAL_REF_RE.test(commentRefs), movedFromBase = Boolean(verifyMoved?.(line, ruleId, citedExternalRef, spanLen)), severity = !movedFromBase && strict && (ruleId === "comment-bloat-block" || !citedExternalRef) ? "blocking" : "advisory";
+    const f = { file: relPath, line, ruleId, severity, citedExternalRef, movedFromBase, snippet: sanitizeSnippet(text, 160), remediation: REMEDIATIONS[ruleId], untrusted: true };
+    if (spanLen > 1) BLOAT_END.set(f, line + spanLen - 1); findings.push(f);
   };
   let runLines = [], lexState = { inBlock: false, inQuote: "", stack: [] }, carryRef = "";
-  const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, ""); runLines = []; };
+  const flushRun = () => { if (runLines.length >= 5 && runLines[0].line >= 5) pushFinding(runLines[0].line, "comment-bloat-block", runLines[0].text, "", runLines.length); runLines = []; };
   const parsedLines = postImageLines.map((raw) => {
     const r = splitCodeAndComments(raw, relPath, lexState), out = { ...r, prevRef: carryRef };
     carryRef = r.commentText && !r.code.trim() ? `${carryRef} ${r.commentText}`.trim().slice(-1024) : ""; lexState = r.state; return out;
@@ -174,14 +167,14 @@ function scanAddedFileLines(relPath, addedEntries, postImageLines, strict) {
   flushRun();
   return findings.sort((a, b) => a.line - b.line);
 }
-export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false }) {
+export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false, movedAddedLinesByFile = null, movedLineSourcesByFile = null }) {
   if (!repoRoot || !existsSync(repoRoot)) throw new Error(`Repository root does not exist: ${repoRoot}`);
   const cleanBase = validateRef(base, "--base"), cleanHead = validateRef(head, "--head"), realRepoRoot = realpathSync(resolve(repoRoot));
   const baseSha = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanBase}^{commit}`]).trim();
   const headCommit = runGit(realRepoRoot, ["rev-parse", "--verify", "--quiet", `${cleanHead === "WORKTREE" ? "HEAD" : cleanHead}^{commit}`]).trim();
   let mergeBaseSha = baseSha;
   try { mergeBaseSha = runGit(realRepoRoot, ["merge-base", baseSha, headCommit]).trim() || baseSha; } catch { mergeBaseSha = baseSha; }
-  const diffArgs = ["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...(cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"])];
+  const diffArgs = [...GIT_PATH_ARGS, "diff", "--no-color", ...DIFF_DETERMINISTIC_ARGS, "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", ...(cleanHead === "WORKTREE" ? [mergeBaseSha, "--"] : [mergeBaseSha, headCommit, "--"])];
   const addedByFile = new Map([...parseUnifiedZeroDiff(runGit(realRepoRoot, diffArgs)).entries()].filter(([f]) => isScannableCodeFile(f)));
   if (cleanHead === "WORKTREE") {
     for (const relPath of runGit(realRepoRoot, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean).filter(isScannableCodeFile)) {
@@ -192,12 +185,20 @@ export function scanSlopEscapes({ repoRoot, base, head = "HEAD", strict = false 
       addedByFile.set(relPath, lines.map((text, idx) => ({ line: idx + 1, text })));
     }
   }
+  const computedMoves = (!movedAddedLinesByFile || (!movedLineSourcesByFile && movedAddedLinesByFile.size > 0)) && addedByFile.size ? computeDiffMoveStats({ repoRoot: realRepoRoot, mergeBaseSha, head: cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, isProdFile: isScannableCodeFile }) : null;
+  const moveMap = movedAddedLinesByFile ?? computedMoves?.movedAddedLinesByFile ?? new Map(), srcByFile = movedLineSourcesByFile ?? computedMoves?.movedLineSourcesByFile ?? new Map(), baseCache = new Map();
+  const getBaseFindings = (srcFile) => { if (!baseCache.has(srcFile)) { const s = readPostImageLines(realRepoRoot, mergeBaseSha, srcFile); baseCache.set(srcFile, s?.length ? scanAddedFileLines(srcFile, s.map((text, i) => ({ line: i + 1, text })), s, false, null) : []); } return baseCache.get(srcFile); };
   const sortedFiles = [], findings = [], byRule = {};
   for (const relPath of [...addedByFile.keys()].sort()) {
     const postLines = readPostImageLines(realRepoRoot, cleanHead === "WORKTREE" ? "WORKTREE" : headCommit, relPath);
     if (postLines === null) continue;
     sortedFiles.push(relPath);
-    findings.push(...scanAddedFileLines(relPath, addedByFile.get(relPath), postLines, Boolean(strict)));
+    const movedSet = moveMap.get(relPath), srcMap = srcByFile.get(relPath), verifyMoved = movedSet && srcMap ? (line, ruleId, destCited, spanLen) => {
+      const s0 = srcMap.get(line); if (!s0 || !movedSet.has(line)) return false;
+      for (let k = 1; k < spanLen; k += 1) { const sk = srcMap.get(line + k); if (!movedSet.has(line + k) || sk?.file !== s0.file || sk.line !== s0.line + k) return false; }
+      return getBaseFindings(s0.file).some((sf) => sf.ruleId === ruleId && (spanLen > 1 ? sf.line <= s0.line && (BLOAT_END.get(sf) ?? sf.line) >= s0.line + spanLen - 1 : sf.line === s0.line && !(sf.citedExternalRef && !destCited)));
+    } : null;
+    findings.push(...scanAddedFileLines(relPath, addedByFile.get(relPath), postLines, Boolean(strict), verifyMoved));
   }
   let blockingCount = 0;
   for (const f of findings) { byRule[f.ruleId] = (byRule[f.ruleId] ?? 0) + 1; if (strict && f.severity === "blocking") blockingCount += 1; }

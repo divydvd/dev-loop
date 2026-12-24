@@ -668,5 +668,173 @@ test("T10: covers PEM payloads, optional/Go/raw/triple-quoted secret redaction, 
   );
 });
 
+test("T11: marks verbatim moved suppressions, delays, and 6-line comment blocks advisory in --strict while 1-line edited comment blocks stay blocking", (t) => {
+  const legacyLines = [
+    "package sample.orders",
+    "class LegacyInvoiceEngine {",
+    "  fun computeInvoiceTotal(items: List<Any>): Int {",
+    '    @Suppress("UNCHECKED_CAST")',
+    "    val typedItems = items as List<Int>",
+    "    // Legacy note line 1 explaining historical settlement rounding",
+    "    // Legacy note line 2 explaining historical settlement rounding",
+    "    // Legacy note line 3 explaining historical settlement rounding",
+    "    // Legacy note line 4 explaining historical settlement rounding",
+    "    // Legacy note line 5 explaining historical settlement rounding",
+    "    // Legacy note line 6 explaining historical settlement rounding",
+    "    Thread.sleep(250L)",
+    "    return typedItems.sum()",
+    "  }",
+    "}",
+    "",
+  ];
+  const { repoDir } = makeFixtureRepo(t, {
+    "src/LegacyOrderCoordinator.kt": [
+      "package sample.orders",
+      "class LegacyOrderCoordinator {",
+      "  fun keepAnchor() = 1",
+      "}",
+      ...legacyLines.slice(1),
+    ].join("\n"),
+  });
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  commitFiles(
+    repoDir,
+    {
+      "src/LegacyOrderCoordinator.kt": [
+        "package sample.orders",
+        "class LegacyOrderCoordinator {",
+        "  fun keepAnchor() = 1",
+        "}",
+        "",
+      ].join("\n"),
+      "src/ExtractedInvoiceEngine.kt": legacyLines.join("\n"),
+    },
+    "pure move of legacy invoice engine",
+  );
+
+  const pureMoveRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  assert.equal(pureMoveRes.findingsCount, 3);
+  assert.equal(pureMoveRes.blockingCount, 0);
+  for (const f of pureMoveRes.findings) {
+    assert.equal(f.movedFromBase, true);
+    assert.equal(f.severity, "advisory");
+  }
+  const pureCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", baseSha, "--strict"]);
+  assert.equal(pureCli.status, 0, pureCli.stderr);
+
+  const editedCommentLines = [...legacyLines];
+  editedCommentLines[8] = "    // Edited comment line inside moved block";
+  editedCommentLines.splice(13, 0, '    @Suppress("DEPRECATION")');
+  commitFiles(
+    repoDir,
+    {
+      "src/ExtractedInvoiceEngine.kt": editedCommentLines.join("\n"),
+    },
+    "edit one comment line in moved block and add new suppression",
+  );
+
+  const editedRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  const commentFinding = editedRes.findings.find((f) => f.ruleId === "comment-bloat-block");
+  const newSuppFinding = editedRes.findings.find((f) => f.ruleId === "suppression-added" && f.snippet.includes("DEPRECATION"));
+  const movedSuppFinding = editedRes.findings.find((f) => f.ruleId === "suppression-added" && f.snippet.includes("UNCHECKED_CAST"));
+  assert.ok(commentFinding);
+  assert.equal(commentFinding.movedFromBase, false);
+  assert.equal(commentFinding.severity, "blocking");
+  assert.ok(newSuppFinding);
+  assert.equal(newSuppFinding.movedFromBase, false);
+  assert.equal(newSuppFinding.severity, "blocking");
+  assert.ok(movedSuppFinding);
+  assert.equal(movedSuppFinding.movedFromBase, true);
+  assert.equal(movedSuppFinding.severity, "advisory");
+  assert.equal(editedRes.blockingCount, 2);
+
+  const editedCli = runCli(ROOT_CLI_PATH, ["--repo-root", repoDir, "--base", baseSha, "--strict"]);
+  assert.equal(editedCli.status, 1);
+
+  if (process.platform !== "win32") {
+    commitFiles(
+      repoDir,
+      {
+        "src/ExtractedInvoiceEngine.kt": "",
+        'src/quo"ted\tInvoice.kt': legacyLines.join("\n"),
+      },
+      "move legacy invoice engine into C-quoted path with quote and tab",
+    );
+    const quotedRes = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+    assert.equal(quotedRes.blockingCount, 0);
+    assert.ok(quotedRes.findings.some((f) => f.file === 'src/quo"ted\tInvoice.kt' && f.movedFromBase === true));
+  }
+
+  // SJ-6 + SJ-3: .gitattributes textconv must not hide slop findings, and WORKTREE git-mv + untracked facade stays blocking
+  const preMvSha = commitFiles(
+    repoDir,
+    {
+      ".gitattributes": "*.kt diff=spoof\n",
+      "src/TextconvCheck.kt": 'package sample.orders\n@Suppress("DEPRECATION")\nfun check() = 1\n',
+    },
+    "add textconv attribute and suppression",
+  );
+  git(repoDir, ["config", "diff.spoof.textconv", "true"]);
+  const textconvScan = scanSlopEscapes({ repoRoot: repoDir, base: baseSha, head: "HEAD", strict: true });
+  assert.ok(textconvScan.findings.some((f) => f.file === "src/TextconvCheck.kt" && f.severity === "blocking"));
+
+  git(repoDir, ["mv", "src/TextconvCheck.kt", "src/MovedTextconvCheck.kt"]);
+  writeFileSync(join(repoDir, "src/TextconvCheck.kt"), 'package sample.orders\n@Suppress("NEW_FACADE_SUPP")\nfun check() = MovedTextconvCheck()\n', "utf8");
+  const wtFacadeScan = scanSlopEscapes({ repoRoot: repoDir, base: preMvSha, head: "WORKTREE", strict: true });
+  assert.ok(wtFacadeScan.findings.some((f) => f.file === "src/MovedTextconvCheck.kt" && f.movedFromBase === true && f.severity === "advisory"));
+  assert.ok(wtFacadeScan.findings.some((f) => f.file === "src/TextconvCheck.kt" && f.movedFromBase === false && f.severity === "blocking"));
+
+  // Source-location verification: dropped external ref, newly triggered race-comment delay, raw-string-to-block-comment excuse, and trailing-space filename
+  const srcVerifyBase = commitFiles(
+    repoDir,
+    {
+      "src/JustifiedSource.kt": 'package sample.orders\n// Issue #42 upstream compiler bug\n@Suppress("UNCHECKED_CAST")\nval a = 1\nval b = 2\n',
+      "src/DestWithoutRef.kt": "package sample.orders\nfun dest() = 0\n",
+      "src/CleanRafSource.ts": "export function draw(render: () => void) {\n  requestAnimationFrame(render);\n  const ok = true;\n  return ok;\n}\n",
+      "src/DestRaceComment.ts": "// wait for frame flicker to settle\n",
+      "src/StringSource.kt": 'package sample.orders\nval msg = """\n  temporary fix text inside string literal\n  line two\n  line three\n"""\n',
+      "src/DestOpenBlockComment.kt": "package sample.orders\n/*\n",
+      "src/SpacedPath.kt ": "package sample.orders\nfun spaced() = 1\n",
+    },
+    "seed source verification fixtures",
+  );
+  writeFileSync(join(repoDir, "src/JustifiedSource.kt"), "package sample.orders\n// Issue #42 upstream compiler bug\n", "utf8");
+  writeFileSync(join(repoDir, "src/DestWithoutRef.kt"), 'package sample.orders\n@Suppress("UNCHECKED_CAST")\nval a = 1\nval b = 2\n', "utf8");
+  writeFileSync(join(repoDir, "src/CleanRafSource.ts"), "export function draw() { return false; }\n", "utf8");
+  writeFileSync(
+    join(repoDir, "src/DestRaceComment.ts"),
+    "// wait for frame flicker to settle\n  requestAnimationFrame(render);\n  const ok = true;\n  return ok;\n",
+    "utf8",
+  );
+  writeFileSync(join(repoDir, "src/StringSource.kt"), "package sample.orders\nval msg = \"\"\n", "utf8");
+  writeFileSync(
+    join(repoDir, "src/DestOpenBlockComment.kt"),
+    "package sample.orders\n/*\n  temporary fix text inside string literal\n  line two\n  line three\n*/\n",
+    "utf8",
+  );
+  writeFileSync(join(repoDir, "src/SpacedPath.kt "), 'package sample.orders\n@Suppress("UNCHECKED_CAST")\nfun spaced() = 1\n', "utf8");
+
+  const srcVerifyScan = scanSlopEscapes({ repoRoot: repoDir, base: srcVerifyBase, head: "WORKTREE", strict: true });
+  const droppedRef = srcVerifyScan.findings.find((f) => f.file === "src/DestWithoutRef.kt" && f.ruleId === "suppression-added");
+  assert.ok(droppedRef, "expected suppression-added finding in src/DestWithoutRef.kt");
+  assert.equal(droppedRef.movedFromBase, false, "dropping Issue #42 justification on move must stay blocking");
+  assert.equal(droppedRef.severity, "blocking");
+
+  const rafUnderRace = srcVerifyScan.findings.find((f) => f.file === "src/DestRaceComment.ts" && f.ruleId === "symptom-delay-hack");
+  assert.ok(rafUnderRace, "expected symptom-delay-hack finding in src/DestRaceComment.ts");
+  assert.equal(rafUnderRace.movedFromBase, false, "clean rAF moved under race comment had no source finding so must stay blocking");
+  assert.equal(rafUnderRace.severity, "blocking");
+
+  const strToComment = srcVerifyScan.findings.find((f) => f.file === "src/DestOpenBlockComment.kt" && f.ruleId === "excuse-comment");
+  assert.ok(strToComment, "expected excuse-comment finding in src/DestOpenBlockComment.kt");
+  assert.equal(strToComment.movedFromBase, false, "string literal lines moved inside /* ... */ comment had no source finding");
+  assert.equal(strToComment.severity, "blocking");
+
+  const spacedFinding = srcVerifyScan.findings.find((f) => f.file === "src/SpacedPath.kt " && f.ruleId === "suppression-added");
+  assert.ok(spacedFinding, "expected finding on unquoted path with trailing space");
+  assert.equal(spacedFinding.severity, "blocking");
+});
+
 
 

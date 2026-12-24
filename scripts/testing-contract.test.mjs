@@ -953,3 +953,60 @@ test("M2-T4: application-checks.md maps M2 rules/checks, M2 files contain 0 loca
   const changelog = read("CHANGELOG.md");
   assert.match(changelog, /^## 0\.5\.31 \(2026-12-10\)$/m, "CHANGELOG.md must include ## 0.5.31 (2026-12-10)");
 });
+
+test("refactor route wires characterization tests, Two-Hats separation, upfront extraction-map approval, and move-aware budget", () => {
+  const core = read("com.github.copilot/rules/core.mdc");
+  assert.match(core, /Refactor\b.*zero behavior change/i);
+  assert.match(core, /extraction map.*once before PR 1/i);
+  assert.match(core, /900\b.*moved.*200\b.*non-moved/i);
+  assert.match(core, /may instead use up to 900 moved and 200 non-moved/i);
+
+  const start = skill.split("## Before you start")[1]?.split("### Absence mode")[0] ?? "";
+  for (const route of ["small feature", "small bug", "refactor", "larger plan"]) {
+    assert.ok(start.includes(route), `missing route in Before you start: ${route}`);
+  }
+
+  const routeSection = skill.split("## 1. Route")[1]?.split("## 2. Plan")[0] ?? "";
+  assert.match(routeSection, /- \*\*Refactor:/);
+  assert.match(routeSection, /characterization tests.*unmoved.*pass/i);
+  assert.match(routeSection, /Two-Hats/i);
+  assert.match(routeSection, /3 tasks or fewer[\s\S]*assets\/acceptance-record\.md/);
+  assert.match(routeSection, /extraction map.*once before PR 1/i);
+  assert.match(routeSection, /Do not repeat design or extraction-map approval[\s\S]*Core Rule 6[\s\S]*Core Rule 7[\s\S]*Core Rule 21/);
+
+  const budgetSection = skill.split("### Budget mode")[1]?.split("## Keep the context small")[0] ?? "";
+  const buildSection = skill.split("## 3. Build")[1]?.split("## 4. Flow docs")[0] ?? "";
+  assert.match(budgetSection, /baseline-passing characterization tests/i);
+  assert.match(buildSection, /baseline-passing characterization tests/i);
+
+  const planSection = skill.split("## 2. Plan")[1]?.split("## 3. Build")[0] ?? "";
+  const reviewSection = skill.split("## 5. Self-review")[1]?.split("## 6. Verify")[0] ?? "";
+  assert.match(planSection, /900.*moved.*200.*non-moved/i);
+  assert.match(reviewSection, /scripts\/diff-move-budget\.mjs[\s\S]*--head <head-or-WORKTREE>/);
+  assert.match(reviewSection, /sizeBudget\.withinStandardBudget/);
+  assert.match(reviewSection, /sizeBudget\.withinRefactorMoveBudget/);
+
+  assert.match(guidance, /characterization tests[\s\S]*unmoved[\s\S]*pass/i);
+  assert.match(milestones, /900.*moved.*200.*non-moved/i);
+  assert.match(milestones, /extraction map.*once before PR 1/i);
+  assert.match(milestones, /Do not repeat design or extraction-map approval[\s\S]*Core Rule 6[\s\S]*Core Rule 21/);
+  assert.match(acceptance, /900.*moved.*200.*non-moved/i);
+
+  const workflow = read(".github/workflows/check.yml");
+  assert.match(workflow, /node --test scripts\/diff-move-budget\.test\.mjs/);
+  const ruleMap = read("docs/reference/application-checks.md").split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+  assert.match(ruleMap, /diff-move-budget\.mjs/);
+  assert.match(ruleMap, /diff-move-budget\.test\.mjs/);
+  const changelog0536 = read("CHANGELOG.md").split("## 0.5.36 (2026-12-23)")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(changelog0536.length > 0, "CHANGELOG.md must include ## 0.5.36 (2026-12-23)");
+  assert.doesNotMatch(changelog0536, /--no-code-moves|movedBlockCount|throughput\.medianNonMovedProdLines|medianProdLinesChanged/);
+  assert.match(changelog0536, /nonMovedAddedRanges/);
+  assert.match(changelog0536, /medianNonMovedProdLines/);
+  assert.match(changelog0536, /perPrMoveStats/);
+
+  // Pure Refactor in ### Risky areas under Budget mode uses passing characterization tests while keeping risky-area approvals and reviews
+  const budgetDoc = read("skills/dev-loop/references/budget-mode.md");
+  const budgetTdd = budgetDoc.split("## Slice-Batched TDD Contract")[1]?.split("## Non-Negotiable Safety Gates")[0] ?? "";
+  assert.match(budgetTdd, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
+  assert.match(guidance, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
+});

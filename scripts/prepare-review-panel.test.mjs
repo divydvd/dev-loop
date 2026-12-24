@@ -2733,6 +2733,269 @@ test("M3-CCR3-F1: committed pack allows contained symlinked directory operands (
   assert.notEqual(dirLockRes.status, 0, "directory at pack.lock.json must fail closed");
 });
 
+test("36. move-aware refactor keeps panel escalation on raw prodLinesChanged in standard and budget modes and renders Move-Aware Refactor Focus", (t) => {
+  const domainBody = Array.from(
+    { length: 800 },
+    (_, i) => `  const invoiceRuleStep${i} = baseTotal + ${i * 3 + 1};`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/OrderCoordinator.ts": [
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      ...domainBody,
+      "    return invoiceRuleStep799;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const movedWithEdit = [...domainBody];
+  movedWithEdit[400] = "  const invoiceRuleStep400 = baseTotal + 999999; // subtle mid-move edit";
+  const delegators = Array.from({ length: 20 }, (_, i) => `  delegateStep${i}(): number { return ${i}; }`);
+  writeAndCommit(repoDir, {
+    "src/OrderCoordinator.ts": [
+      'import { runInvoiceRules } from "./InvoiceRulesEngine";',
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      "    return runInvoiceRules(baseTotal);",
+      "  }",
+      ...delegators,
+      "}",
+      "",
+    ].join("\n"),
+    "src/InvoiceRulesEngine.ts": [
+      "export function runInvoiceRules(baseTotal: number): number {",
+      ...movedWithEdit,
+      "  return invoiceRuleStep799;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const stdDir = join(outRoot, "refactor-std");
+  const stdRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", stdDir, "--json"]).stdout);
+  assert.equal(stdRes.mode, "panel");
+  assert.equal(stdRes.synthesisJudge, true);
+  assert.ok(stdRes.prodLinesChanged > 1600);
+  assert.ok(stdRes.movedProdLines >= 798);
+  assert.ok(stdRes.nonMovedProdLines <= 60);
+  assert.equal(stdRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(stdRes.sizeBudget.withinRefactorMoveBudget, true);
+  assert.equal(stdRes.nonMovedAddedRanges[0].kind, "edited-near-move");
+
+  const budgetDir = join(outRoot, "refactor-budget");
+  const budgetRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--budget-mode", "on", "--out-dir", budgetDir, "--json"]).stdout,
+  );
+  assert.equal(budgetRes.mode, "panel", "Budget mode must still escalate >400 raw prodLinesChanged refactors to panel");
+  assert.equal(budgetRes.synthesisJudge, true);
+
+  const archPacket = readFileSync(join(stdDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(stdDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /## Move-Aware Refactor Focus/);
+    assert.match(pkt, /edited-near-move/);
+    assert.match(pkt, /src\/InvoiceRulesEngine\.ts:402/);
+  }
+});
+
+test("37. sorts movedFromBase=false slop findings ahead of movedFromBase=true legacy hits inside the 20-item packet cap", (t) => {
+  const legacySuppressions = Array.from(
+    { length: 35 },
+    (_, i) => `  // @ts-ignore legacy-hit-${i}\n  const legacyVal${i}: number = rawInput[${i}];`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/LegacyBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  return legacyVal34;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  writeAndCommit(repoDir, {
+    "src/LegacyBatchProcessor.ts": [
+      'export { processBatch } from "./ExtractedBatchProcessor";',
+      "",
+    ].join("\n"),
+    "src/ExtractedBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  // @ts-ignore brand-new-unmoved-escape",
+      "  const brandNewVal: number = rawInput[99];",
+      "  return legacyVal34 + brandNewVal;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const packetDir = join(outRoot, "slop-move-cap");
+  const res = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", packetDir, "--json"]).stdout);
+  assert.equal(res.slopEscapes.findingsCount, 36);
+  assert.equal(res.slopEscapes.findings[0].movedFromBase, false);
+  assert.match(res.slopEscapes.findings[0].snippet, /brand-new-unmoved-escape/);
+
+  const archPacket = readFileSync(join(packetDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(packetDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /brand-new-unmoved-escape.*movedFromBase=`false`|movedFromBase=`false`.*brand-new-unmoved-escape/);
+    assert.match(pkt, /16 additional finding\(s\) omitted/);
+  }
+});
+
+test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and prevents operational Markdown examples from masking slop findings", (t) => {
+  const docSnippet = [
+    "export function sampleExample(x: any): number {",
+    "  // @ts-ignore operational-doc-example",
+    "  const coerced: number = x;",
+    "  return coerced + 1;",
+    "}",
+  ];
+  const { repoDir, baseSha } = makeFixtureRepo(t, {
+    "assets/logo.bin": "\u0000\u0001\u0002\u0003",
+    "skills/dev-loop/SKILL.md": ["# Skill", ...docSnippet, ""].join("\n"),
+  });
+
+  writeFileSync(join(repoDir, "assets/logo.bin"), Buffer.from([0x00, 0x09, 0x08, 0x07]));
+  const paddingLines = Array.from({ length: 393 }, (_, i) => `export const linePad${i} = ${i};`);
+  writeAndCommit(repoDir, {
+    "skills/dev-loop/SKILL.md": "# Skill\n",
+    "src/app.ts": [...docSnippet, ...paddingLines, ""].join("\n"),
+  });
+
+  const commitRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--json"]).stdout);
+  assert.equal(commitRes.prodLinesChanged, commitRes.nonMovedProdLines + 2 * commitRes.movedProdLines);
+  assert.ok(commitRes.prodLinesChanged > 400);
+  assert.equal(commitRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(commitRes.sizeBudget.withinBudget, false);
+  assert.equal(commitRes.slopEscapes.findingsCount, 1);
+  assert.equal(commitRes.slopEscapes.findings[0].movedFromBase, false);
+
+  symlinkSync("app.ts", join(repoDir, "src/app-link.ts"));
+  const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(wtRes.prodLinesChanged, wtRes.nonMovedProdLines + 2 * wtRes.movedProdLines);
+
+  // SJ-3 & SJ-6: WORKTREE git-mv + untracked facade + untracked binary + outside file symlink + textconv bypass guard
+  const outsideDir = mkdtempSync(join(tmpdir(), "router-outside-"));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  writeFileSync(join(outsideDir, "plain.ts"), "export const authToken = 'secret';\n", "utf8");
+
+  const mvRepo = makeFixtureRepo(t, {
+    "src/OldFacade.ts": [
+      "export function runItemCalc(input: string): boolean {",
+      "  const trimmed = input.trim();",
+      "  const valid = trimmed.length > 3;",
+      "  return valid;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+  git(mvRepo.repoDir, ["mv", "src/OldFacade.ts", "src/NewFacade.ts"]);
+  writeFileSync(join(mvRepo.repoDir, "src/OldFacade.ts"), "export { runItemCalc } from './NewFacade';\n", "utf8");
+  writeFileSync(join(mvRepo.repoDir, "src/icon.bin"), Buffer.from([0x00, 0x0a, 0x0a, 0x0a, 0xff]));
+  symlinkSync(join(outsideDir, "plain.ts"), join(mvRepo.repoDir, "src/escaped-file.ts"));
+  writeFileSync(join(mvRepo.repoDir, ".gitattributes"), "*.ts diff=spoof\n", "utf8");
+  git(mvRepo.repoDir, ["config", "diff.spoof.textconv", "true"]);
+
+  const mvOut = join(mvRepo.outRoot, "wt-mv-packets");
+  const mvRes = JSON.parse(
+    runRouterCli(["--repo-root", mvRepo.repoDir, "--base", mvRepo.baseSha, "--head", "WORKTREE", "--out-dir", mvOut, "--json"]).stdout,
+  );
+  assert.equal(mvRes.prodLinesChanged, mvRes.nonMovedProdLines + 2 * mvRes.movedProdLines);
+  assert.equal(mvRes.movedProdLines, 5);
+  assert.equal(mvRes.triggeredDomains.includes("security-privacy"), false, "outside symlinked file must not leak trigger tokens");
+
+  // F-1 & F-3: 0-byte tracked deletion + >400-line untracked replacement, and NUL-appended Markdown must not be exempt
+  const edgeRepo = makeFixtureRepo(t, {
+    "src/EmptyStub.ts": "",
+    "docs/guide.md": "# Guide\n\nHello world.\n",
+  });
+  git(edgeRepo.repoDir, ["rm", "src/EmptyStub.ts"]);
+  mkdirSync(join(edgeRepo.repoDir, "src"), { recursive: true });
+  writeFileSync(
+    join(edgeRepo.repoDir, "src/EmptyStub.ts"),
+    Array.from({ length: 405 }, (_, idx) => `export const stubLine${idx} = ${idx};`).join("\n") + "\n",
+    "utf8",
+  );
+  const stubRes = JSON.parse(runRouterCli(["--repo-root", edgeRepo.repoDir, "--base", edgeRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(stubRes.prodLinesChanged, stubRes.nonMovedProdLines + 2 * stubRes.movedProdLines);
+  assert.equal(stubRes.sizeBudget.withinBudget, false);
+
+  const mdNulRepo = makeFixtureRepo(t, { "docs/guide.md": "# Guide\n\nHello world.\n" });
+  git(mdNulRepo.repoDir, ["rm", "docs/guide.md"]);
+  mkdirSync(join(mdNulRepo.repoDir, "docs"), { recursive: true });
+  writeFileSync(join(mdNulRepo.repoDir, "docs/guide.md"), Buffer.from("# Guide\n\nHello world.\n\u0000\u0001", "utf8"));
+  const mdNulRes = JSON.parse(runRouterCli(["--repo-root", mdNulRepo.repoDir, "--base", mdNulRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.notEqual(mdNulRes.mode, "exempt");
+});
+
+test("counts binary add/delete as 1 and modify as 2, handles '..' prefix paths inside repo, and points omitted move-range note to git diff", (t) => {
+  // 1) Binary A=1, D=1, M=2
+  const binRepo = makeFixtureRepo(t, {
+    "src/del.bin": Buffer.from([0x00, 0x01]),
+    "src/mod.bin": Buffer.from([0x00, 0x02]),
+  });
+  git(binRepo.repoDir, ["rm", "src/del.bin"]);
+  writeFileSync(join(binRepo.repoDir, "src/add.bin"), Buffer.from([0x00, 0x03]));
+  writeFileSync(join(binRepo.repoDir, "src/mod.bin"), Buffer.from([0x00, 0x04]));
+  git(binRepo.repoDir, ["add", "-A"]);
+  git(binRepo.repoDir, ["commit", "-m", "binary add+del+mod"]);
+  const binRes = JSON.parse(runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--json"]).stdout);
+  assert.equal(binRes.prodLinesChanged, 4, "add(1) + del(1) + mod(2) = 4");
+  assert.equal(binRes.nonMovedProdLines, 4);
+
+  // 2) Path starting with '..' inside repo: '--out-dir <repo>/..out' must be rejected as inside repo, and untracked '..staging.ts' must be counted
+  const dotDotInsideOut = join(binRepo.repoDir, "..out");
+  const badOutRun = runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--out-dir", dotDotInsideOut, "--json"]);
+  assert.notEqual(badOutRun.status, 0, "--out-dir <repo>/..out is inside repoRoot and must be rejected");
+  assert.match(badOutRun.stderr, /--out-dir must resolve outside --repo-root/);
+
+  const dotFileRepo = makeFixtureRepo(t, { "src/a.ts": "export const a = 1;\n" });
+  writeFileSync(join(dotFileRepo.repoDir, "..staging.ts"), "export const s1 = 1;\nexport const s2 = 2;\n", "utf8");
+  const dotFileRes = JSON.parse(runRouterCli(["--repo-root", dotFileRepo.repoDir, "--base", dotFileRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(dotFileRes.prodLinesChanged, 2, "untracked '..staging.ts' inside repo must be counted");
+
+  // 3) >25 non-moved added ranges in packet.md directs reviewer to full git diff, not routing.json
+  const manyHunksSrc = Array.from({ length: 60 }, (_, i) => `export const base${i} = ${i};`).join("\n") + "\n";
+  const manyHunksRepo = makeFixtureRepo(t, {
+    "src/ManyHunks.ts": manyHunksSrc,
+    "src/MoveBlock.ts": "export function mv() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}\n",
+  });
+  const editedMany = Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? `export const base${i} = ${i};\nexport const added${i} = ${i};` : `export const base${i} = ${i};`)).join("\n") + "\n";
+  writeFileSync(join(manyHunksRepo.repoDir, "src/ManyHunks.ts"), editedMany, "utf8");
+  git(manyHunksRepo.repoDir, ["mv", "src/MoveBlock.ts", "src/MovedBlock.ts"]);
+  git(manyHunksRepo.repoDir, ["add", "-A"]);
+  git(manyHunksRepo.repoDir, ["commit", "-m", "30 non-moved hunks plus move"]);
+  const manyOut = join(manyHunksRepo.outRoot, "many-hunks-out");
+  const manyRun = runRouterCli(["--repo-root", manyHunksRepo.repoDir, "--base", manyHunksRepo.baseSha, "--head", "HEAD", "--out-dir", manyOut, "--json"]);
+  assert.equal(manyRun.status, 0, manyRun.stderr);
+  const packetText = readFileSync(join(manyOut, "single-reviewer-packet.md"), "utf8");
+  assert.match(packetText, /additional range\(s\) omitted; inspect full `git diff`/);
+  assert.doesNotMatch(packetText, /additional range\(s\) omitted; see `routing\.json`/);
+
+  // 4) Untracked 401-line UTF-16LE file via .gitattributes escalates to panel instead of counting as 1 binary line; invalid encoding fails closed
+  const utf16Repo = makeFixtureRepo(t, {
+    ".gitattributes": "*.ps1 text working-tree-encoding=UTF-16LE\n",
+  });
+  mkdirSync(join(utf16Repo.repoDir, "src"), { recursive: true });
+  const ps401 = `${Array.from({ length: 401 }, (_, i) => `Write-Host "item-${i}"`).join("\r\n")}\r\n`;
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.from(ps401, "utf16le"));
+  const utf16Run = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--budget-mode", "on", "--json"]);
+  assert.equal(utf16Run.status, 0, utf16Run.stderr);
+  const utf16Res = JSON.parse(utf16Run.stdout);
+  assert.equal(utf16Res.prodLinesChanged, 401, "untracked UTF-16LE file must count all 401 lines");
+  assert.equal(utf16Res.mode, "panel", "401-line untracked UTF-16LE file must escalate to panel even under --budget-mode on");
+
+  // Invalid BOM for UTF-16LE or unsupported working-tree-encoding reports worktree count unavailable (non-zero exit)
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ps401, "utf16le")]));
+  const badBomRun = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--json"]);
+  assert.notEqual(badBomRun.status, 0);
+  assert.match(badBomRun.stderr, /unavailable/i);
+});
+
+
 
 
 
