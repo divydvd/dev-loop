@@ -42,7 +42,7 @@ On resume, read this task's saved record, confirm session/assignment scope and `
 
 ## Slice-Batched TDD Contract
 - **Non-risky features:** Group failing tests by cohesive vertical slice (`1` slice per `1–3` related tasks). Write all failing tests for the slice first, run the suite once to watch them fail for the expected missing behavior before writing production code, implement the slice, and run the suite to verify green.
-- **Bugs and `### Risky areas`:** Keep strict single-fault reproduce-first TDD. Reproduce the exact bug or risky behavior with a failing test first before any fix.
+- **Bugs and `### Risky areas`:** Keep strict single-fault reproduce-first TDD for bugs and behavior changes (reproduce the exact bug or risky behavior with a failing test first before any fix); a pure `Refactor` in `### Risky areas` locks unmoved behavior with passing characterization tests first while keeping all risky-area approvals and independent reviews.
 
 ## Non-Negotiable Safety Gates
 Budget mode compresses turn count and non-risky fan-out; it never weakens safety boundaries, even if requested alongside `"budget mode"` in chat:

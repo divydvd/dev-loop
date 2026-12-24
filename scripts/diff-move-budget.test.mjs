@@ -468,4 +468,112 @@ test("handles unquoted whitespace paths, Python relative indentation, repeated/s
   assert.equal(modBinStats.prodLinesChanged, 13, "3 non-moved + 2*5 moved = 13");
 });
 
+test("R2: case-sensitive test_*.py, preserved trailing spaces, indexed whole-file moves, >4 repeated spans, and working-tree-encoding", async (t) => {
+  const { computeDiffMoveStats, matchMovedBlocks } = await import("../scripts/diff-move-budget.mjs");
+
+  // 1) Case-sensitive Python test prefix: src/TEST_orders.py counts as production; src/test_helpers.py stays excluded
+  const pyCaseRepo = makeGitRepo(t, { "src/init.py": "x = 1\n" });
+  const pyCaseBase = git(pyCaseRepo, ["rev-parse", "HEAD"]);
+  writeFileSync(join(pyCaseRepo, "src/TEST_orders.py"), `${Array.from({ length: 401 }, (_, i) => `v_${i} = ${i}`).join("\n")}\n`, "utf8");
+  writeFileSync(join(pyCaseRepo, "src/test_helpers.py"), `${Array.from({ length: 50 }, (_, i) => `t_${i} = ${i}`).join("\n")}\n`, "utf8");
+  const pyCaseStats = computeDiffMoveStats({ repoRoot: pyCaseRepo, base: pyCaseBase, head: "WORKTREE" });
+  assert.equal(pyCaseStats.prodLinesChanged, 401, "src/TEST_orders.py must count as production like prepare-review-panel.mjs");
+  assert.equal(pyCaseStats.sizeBudget.withinStandardBudget, false);
+
+  // 2) Trailing-space edits on non-blank lines inside moved multiline literals are NOT hidden as moved
+  const tplRemoved = [{
+    file: "src/OldTemplate.js",
+    lines: [
+      { lineNumber: 1, raw: "export function renderRecord() {" },
+      { lineNumber: 2, raw: "  return [" },
+      { lineNumber: 3, raw: "    `header:fixed`," },
+      { lineNumber: 4, raw: "    `pad:abc   `," },
+      { lineNumber: 5, raw: "    `footer:done`," },
+      { lineNumber: 6, raw: "  ].join('\\n').toString();" },
+      { lineNumber: 7, raw: "}" },
+    ],
+  }];
+  const tplAdded = [{
+    file: "src/NewTemplate.js",
+    lines: [
+      { lineNumber: 1, raw: "  export function renderRecord() {\r" },
+      { lineNumber: 2, raw: "    return [\r" },
+      { lineNumber: 3, raw: "      `header:fixed`,\r" },
+      { lineNumber: 4, raw: "      `pad:abc`,\r" }, // trailing spaces inside literal mutated!
+      { lineNumber: 5, raw: "      `footer:done`,\r" },
+      { lineNumber: 6, raw: "    ].join('\\n').toString();\r" },
+      { lineNumber: 7, raw: "  }\r" },
+    ],
+  }];
+  const tplMatch = matchMovedBlocks(tplRemoved, tplAdded);
+  assert.equal(tplMatch.movedProdLines, 6, "3 lines above + 3 lines below match despite re-indent/CRLF; mutated line 4 must not match");
+  assert.equal(tplMatch.movedAddedLinesByFile.get("src/NewTemplate.js")?.has(4) ?? false, false);
+  assert.ok(tplMatch.nonMovedAddedRanges.some((r) => r.file === "src/NewTemplate.js" && r.kind === "edited-near-move" && r.startLine === 4 && r.endLine === 4));
+
+  // 3) Indexed whole-file fast path: 250 deleted + 250 added whole files match deterministically in linear time
+  const wholeDelSet = new Set(), wholeAddSet = new Set(), wholeRem = [], wholeAdd = [];
+  for (let i = 0; i < 248; i += 1) {
+    const df = `src/old_${String(i).padStart(3, "0")}.ts`, af = `src/new_${String(i).padStart(3, "0")}.ts`;
+    wholeDelSet.add(df); wholeAddSet.add(af);
+    wholeRem.push({ file: df, lines: [{ lineNumber: 1, raw: `export const oldOnly${i} = ${i};` }] });
+    wholeAdd.push({ file: af, lines: [{ lineNumber: 1, raw: `export const newOnly${i} = ${i};` }] });
+  }
+  wholeDelSet.add("src/z_del.ts");
+  wholeAddSet.add("src/b_dest.ts");
+  wholeAddSet.add("src/a_dest.ts");
+  const sharedBody = [{ lineNumber: 1, raw: "export const exactWhole = 42;" }, { lineNumber: 2, raw: "export const exactTwo = 43;" }];
+  wholeRem.push({ file: "src/z_del.ts", lines: sharedBody });
+  wholeAdd.push({ file: "src/b_dest.ts", lines: sharedBody }, { file: "src/a_dest.ts", lines: sharedBody });
+  const tWhole0 = performance.now();
+  const wholeRes = matchMovedBlocks(wholeRem, wholeAdd, { wholeDeletedFiles: wholeDelSet, wholeAddedFiles: wholeAddSet });
+  assert.ok(performance.now() - tWhole0 < 500, "indexed whole-file matching must stay fast");
+  assert.equal(wholeRes.movedProdLines, 2);
+  assert.equal(wholeRes.movedAddedLinesByFile.has("src/a_dest.ts"), true, "deterministic path order picks src/a_dest.ts first");
+
+  // 4) >4 identical 162-line periodic extractions (5 * 162 = 810 moved lines, 0 non-moved)
+  const makePeriodicBlock = (startLine) => Array.from({ length: 162 }, (_, k) => ({
+    lineNumber: startLine + k,
+    raw: k % 3 === 0 ? "  const stepA = input + 1;" : k % 3 === 1 ? "  const stepB = stepA * 2;" : "  acc.push(stepB);",
+  }));
+  const fiveBlocksRemoved = [{
+    file: "src/Monolith.ts",
+    lines: Array.from({ length: 5 }, (_, b) => [
+      ...makePeriodicBlock(b * 163 + 1),
+      { lineNumber: (b + 1) * 163, raw: `  const sep_${b} = ${b};` },
+    ]).flat(),
+  }];
+  const fiveBlocksAdded = Array.from({ length: 5 }, (_, b) => ({
+    file: `src/Slice${b}.ts`,
+    lines: makePeriodicBlock(1),
+  }));
+  const fiveMatch = matchMovedBlocks(fiveBlocksRemoved, fiveBlocksAdded);
+  assert.equal(fiveMatch.movedProdLines, 810, "all 5 identical 162-line extracted blocks (810 lines) must count as moved");
+
+  // 5) Untracked WORKTREE file with working-tree-encoding=UTF-16LE counts all 401 lines, and un-normalizable encoding fails closed
+  const wteRepo = makeGitRepo(t, {
+    ".gitattributes": "*.ps1 text working-tree-encoding=UTF-16LE\n",
+    "src/Base.ps1": Buffer.from("Write-Host 'alpha'\r\nWrite-Host 'beta'\r\nWrite-Host 'gamma'\r\nWrite-Host 'delta'\r\n", "utf16le"),
+  });
+  const wteBase = git(wteRepo, ["rev-parse", "HEAD"]);
+  const psLines = Array.from({ length: 401 }, (_, i) => `Write-Host "row-${i}"`).join("\r\n") + "\r\n";
+  writeFileSync(join(wteRepo, "src/Untracked.ps1"), Buffer.from(psLines, "utf16le"));
+  const wteStats = computeDiffMoveStats({ repoRoot: wteRepo, base: wteBase, head: "WORKTREE" });
+  assert.equal(wteStats.prodLinesChanged, 401, "untracked UTF-16LE file must count all 401 lines, not 1 binary line");
+  assert.equal(wteStats.sizeBudget.withinStandardBudget, false);
+
+  // Prohibiting BOM under UTF-16LE or unsupported working-tree-encoding throws unavailable instead of undercounting
+  writeFileSync(join(wteRepo, "src/Untracked.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("Write-Host 1\r\n", "utf16le")]));
+  assert.throws(
+    () => computeDiffMoveStats({ repoRoot: wteRepo, base: wteBase, head: "WORKTREE" }),
+    /unavailable/i,
+  );
+  writeFileSync(join(wteRepo, ".gitattributes"), "*.ps1 text working-tree-encoding=SHIFT_JIS\n", "utf8");
+  writeFileSync(join(wteRepo, "src/Untracked.ps1"), Buffer.from("Write-Host 1\r\n", "utf8"));
+  assert.throws(
+    () => computeDiffMoveStats({ repoRoot: wteRepo, base: wteBase, head: "WORKTREE" }),
+    /unavailable/i,
+  );
+});
+
+
 

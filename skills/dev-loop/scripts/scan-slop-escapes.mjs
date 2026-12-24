@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeDiffMoveStats, DIFF_DETERMINISTIC_ARGS, GIT_PATH_ARGS, unquoteGitPath } from "./diff-move-budget.mjs";
+import { computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, getWorkingTreeEncodings, GIT_PATH_ARGS, unquoteGitPath } from "./diff-move-budget.mjs";
 import { isProductionFile } from "./prepare-review-panel.mjs";
 const BLOAT_END = new WeakMap();
 
@@ -106,7 +106,8 @@ function readPostImageLines(realRepoRoot, head, relPath) {
     if (head !== "WORKTREE") return runGit(realRepoRoot, ["show", `${head}:${relPath}`]).split(/\r?\n/);
     const prefix = `${realRepoRoot}${sep}`, abs = resolve(realRepoRoot, relPath);
     if (!abs.startsWith(prefix) || !lstatSync(abs).isFile() || !realpathSync(abs).startsWith(prefix)) return null;
-    const buf = readFileSync(abs); return buf.includes(0) ? null : buf.toString("utf8").split(/\r?\n/);
+    const dec = decodeWorktreeBytes(readFileSync(abs), getWorkingTreeEncodings(realRepoRoot, [relPath]).get(relPath), relPath);
+    return dec.binary ? null : dec.text.split(/\r?\n/);
   } catch { return []; }
 }
 function parseUnifiedZeroDiff(diffText) {

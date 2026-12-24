@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:p
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { globToRegExp as packGlobToRegExp, loadProjectPack } from "./pack-loader.mjs";
-import { collectNumstat, computeDiffMoveStats, DIFF_DETERMINISTIC_ARGS, evaluateSizeBudget, GIT_PATH_ARGS } from "./diff-move-budget.mjs";
+import { collectNumstat, computeDiffMoveStats, decodeWorktreeBytes, DIFF_DETERMINISTIC_ARGS, evaluateSizeBudget, getWorkingTreeEncodings, GIT_PATH_ARGS } from "./diff-move-budget.mjs";
 import { isScannableCodeFile, scanSlopEscapes } from "./scan-slop-escapes.mjs";
 
 const MAX_PACKET_SLOP_FINDINGS = 20;
@@ -477,17 +477,16 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
   const resolveMergeBase = (sha) => { try { return runGit(realRepoRoot, ["merge-base", baseSha, sha]).trim() || baseSha; } catch { return baseSha; } };
   let [mergeBaseSha, resolvedHead, fileStats, diffHunkText, diffContextText] = [baseSha, head, new Map(), "", ""];
   const untrackedTextByPath = new Map();
-  const readWorktreeFile = (absPath) => { try { return lstatSync(absPath).isFile() ? readFileSync(absPath, "utf8") : null; } catch { return null; } };
+  const readWorktreeFile = (rel) => { try { const abs = join(realRepoRoot, rel); return lstatSync(abs).isFile() ? decodeWorktreeBytes(readFileSync(abs), getWorkingTreeEncodings(realRepoRoot, [rel]).get(rel), rel).text : null; } catch { return null; } };
 
   if (head === "WORKTREE") {
     mergeBaseSha = resolveMergeBase(currentHeadSha);
     fileStats = collectNumstat(realRepoRoot, [mergeBaseSha, "--"]);
     const rawCtx = runGit(realRepoRoot, [...GIT_PATH_ARGS, "diff", ...DIFF_DETERMINISTIC_ARGS, "--src-prefix=a/", "--dst-prefix=b/", "-U3", mergeBaseSha, "--"]);
-    diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: readWorktreeFile(join(realRepoRoot, rel)) }));
+    diffContextText = extractProdDiffSections(rawCtx, (rel) => ({ baseText: gitBlobOrNull(realRepoRoot, mergeBaseSha, rel), headText: readWorktreeFile(rel) }));
     const hash = createHash("sha256").update(`mergeBase:${mergeBaseSha}\n`).update(runGit(realRepoRoot, [...GIT_PATH_ARGS, "diff", "--binary", ...DIFF_DETERMINISTIC_ARGS, mergeBaseSha, "--"], "buffer"));
-    const extraHunks = [extractChangedHunkLines(rawCtx)];
-    const prodExtra = [];
-    for (const rel of runGit(realRepoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort()) {
+    const extraHunks = [extractChangedHunkLines(rawCtx)], prodExtra = [], untrackedPaths = runGit(realRepoRoot, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort(), wteMap = getWorkingTreeEncodings(realRepoRoot, untrackedPaths);
+    for (const rel of untrackedPaths) {
       const full = join(realRepoRoot, rel);
       let st;
       try { st = lstatSync(full); } catch { continue; }
@@ -497,11 +496,11 @@ export function prepareReviewPanel({ repoRoot, base, head = "HEAD", outDir = nul
         fileStats.set(rel, { added: 1, deleted: fileStats.get(rel)?.deleted ?? 0 });
         extraHunks.push(target); if (!isTestOrGeneratedFile(rel)) prodExtra.push(target);
       } else if (st.isFile() && existsSync(full) && isInsideOrEqual(realRepoRoot, realpathSync(full))) {
-        const bytes = readFileSync(full), bin = bytes.includes(0), utf8 = bin ? "" : bytes.toString("utf8");
+        const bytes = readFileSync(full), dec = decodeWorktreeBytes(bytes, wteMap.get(rel), rel);
         hash.update(`\0file:${rel}:${st.mode}\0`).update(bytes);
-        fileStats.set(rel, { added: bin ? 1 : utf8 === "" ? 0 : utf8.replace(/\r?\n$/, "").split(/\r?\n/).length, deleted: fileStats.get(rel)?.deleted ?? 0 });
-        untrackedTextByPath.set(rel, bin ? null : utf8);
-        if (!bin) { extraHunks.push(utf8); if (!isTestOrGeneratedFile(rel)) prodExtra.push(utf8); }
+        fileStats.set(rel, { added: dec.lineCount, deleted: fileStats.get(rel)?.deleted ?? 0 });
+        untrackedTextByPath.set(rel, dec.text);
+        if (!dec.binary) { extraHunks.push(dec.text); if (!isTestOrGeneratedFile(rel)) prodExtra.push(dec.text); }
       }
     }
     diffHunkText = extraHunks.filter(Boolean).join("\n");

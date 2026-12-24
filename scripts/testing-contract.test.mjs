@@ -1003,4 +1003,10 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   assert.match(changelog0536, /nonMovedAddedRanges/);
   assert.match(changelog0536, /medianNonMovedProdLines/);
   assert.match(changelog0536, /perPrMoveStats/);
+
+  // Pure Refactor in ### Risky areas under Budget mode uses passing characterization tests while keeping risky-area approvals and reviews
+  const budgetDoc = read("skills/dev-loop/references/budget-mode.md");
+  const budgetTdd = budgetDoc.split("## Slice-Batched TDD Contract")[1]?.split("## Non-Negotiable Safety Gates")[0] ?? "";
+  assert.match(budgetTdd, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
+  assert.match(guidance, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
 });

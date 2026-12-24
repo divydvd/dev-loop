@@ -32,7 +32,7 @@ Assert observable results, including error behavior and preserved behavior, not 
 Keep TDD: reproduce the fault or missing behavior before the implementation, then check the fix and regressions.
 For a `Refactor` task (zero behavior change), run or add characterization tests against the unmoved code to lock observable inputs, outputs, error paths, and caller contracts, and watch them pass before moving code rather than manufacturing artificial red-first failures; keep those tests green without changing assertions to hide drift.
 When Budget mode is active (`references/budget-mode.md`), select `3–6` `required` rows covering acceptance conditions, boundaries, and error/consumer paths, and record deferred low-impact permutations as `optional` (`budget-mode`) with a 1-line reason in `Optional limits`.
-Under Budget mode, non-risky features may use Slice-batched TDD (`1` cohesive slice per `1–3` related tasks): write all failing tests for the slice first and watch them fail before writing production code; bugs and `### Risky areas` keep strict single-fault reproduce-first TDD.
+Under Budget mode, non-risky features may use Slice-batched TDD (`1` cohesive slice per `1–3` related tasks): write all failing tests for the slice first and watch them fail before writing production code; bugs and behavior-changing `### Risky areas` work keep strict single-fault reproduce-first TDD, while a pure `Refactor` (including in `### Risky areas`) locks unmoved behavior with passing characterization tests first and keeps all risky-area approvals and reviews.
 
 ## Permanent project regression inventory
 The permanent inventory protects important existing flows across tasks.

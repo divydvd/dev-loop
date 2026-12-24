@@ -2974,6 +2974,25 @@ test("counts binary add/delete as 1 and modify as 2, handles '..' prefix paths i
   const packetText = readFileSync(join(manyOut, "single-reviewer-packet.md"), "utf8");
   assert.match(packetText, /additional range\(s\) omitted; inspect full `git diff`/);
   assert.doesNotMatch(packetText, /additional range\(s\) omitted; see `routing\.json`/);
+
+  // 4) Untracked 401-line UTF-16LE file via .gitattributes escalates to panel instead of counting as 1 binary line; invalid encoding fails closed
+  const utf16Repo = makeFixtureRepo(t, {
+    ".gitattributes": "*.ps1 text working-tree-encoding=UTF-16LE\n",
+  });
+  mkdirSync(join(utf16Repo.repoDir, "src"), { recursive: true });
+  const ps401 = `${Array.from({ length: 401 }, (_, i) => `Write-Host "item-${i}"`).join("\r\n")}\r\n`;
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.from(ps401, "utf16le"));
+  const utf16Run = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--budget-mode", "on", "--json"]);
+  assert.equal(utf16Run.status, 0, utf16Run.stderr);
+  const utf16Res = JSON.parse(utf16Run.stdout);
+  assert.equal(utf16Res.prodLinesChanged, 401, "untracked UTF-16LE file must count all 401 lines");
+  assert.equal(utf16Res.mode, "panel", "401-line untracked UTF-16LE file must escalate to panel even under --budget-mode on");
+
+  // Invalid BOM for UTF-16LE or unsupported working-tree-encoding reports worktree count unavailable (non-zero exit)
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ps401, "utf16le")]));
+  const badBomRun = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--json"]);
+  assert.notEqual(badBomRun.status, 0);
+  assert.match(badBomRun.stderr, /unavailable/i);
 });
 
 

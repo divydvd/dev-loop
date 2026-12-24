@@ -2092,8 +2092,8 @@ test("S-T6: review regressions — multi-digit sleep, verdict repo slug vs CLI, 
     const zeroRep = collectMetrics({
       repo: "org/app",
       prs: [
-        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "README.md", additions: 1, deletions: 0 }] },
-        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "README.md", additions: 1, deletions: 0 }] },
+        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "README.md", additions: 1, deletions: 0, changeType: "MODIFIED" }] },
+        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "README.md", additions: 1, deletions: 0, changeType: "MODIFIED" }] },
       ],
       sessionsDir: sessDir,
     });
@@ -2105,8 +2105,8 @@ test("S-T6: review regressions — multi-digit sleep, verdict repo slug vs CLI, 
     const testOnlyRep = collectMetrics({
       repo: "org/app",
       prs: [
-        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "scripts/foo.test.mjs", additions: 2, deletions: 0 }] },
-        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "scripts/bar.test.mjs", additions: 3, deletions: 0 }] },
+        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "scripts/foo.test.mjs", additions: 2, deletions: 0, changeType: "ADDED" }] },
+        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "scripts/bar.test.mjs", additions: 3, deletions: 0, changeType: "ADDED" }] },
       ],
       sessionsDir: sessDir,
     });
@@ -2995,6 +2995,89 @@ test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while pre
       { number: 111, prodLines: 2, movedProdLines: 0, nonMovedProdLines: 2 },
     ]);
     assert.ok(sj1Rep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
+
+    // Round-2 regressions:
+    // (a) Exact 0/0 rename from src/ -> docs/ keeps legacy prodLines = 0, computes nonMovedProdLines = 6 from local diff,
+    //     and without git checkout does NOT infer 0 when changeType is RENAMED or omitted.
+    // (b) >100-file PR (filesTruncated: true, prodLines = null) still computes movedProdLines & nonMovedProdLines when local git range resolves.
+    assert.equal(isProductionPath("src/TEST_orders.py"), true);
+    assert.equal(isProductionPath("src/test_orders.py"), false);
+
+    const r2Base = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/LegacyMovedToDocs.js"), Array.from({ length: 6 }, (_, i) => `export const legacy${i} = ${i};`).join("\n") + "\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed legacy file"]);
+    const seedSha = git(repoDir, ["rev-parse", "HEAD"]);
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    git(repoDir, ["mv", "src/LegacyMovedToDocs.js", "docs/LegacyMovedToDocs.js"]);
+    git(repoDir, ["commit", "-m", "rename src to docs"]);
+    const renameToDocsSha = git(repoDir, ["rev-parse", "HEAD"]);
+    void r2Base;
+
+    const r2Prs = [
+      {
+        number: 112,
+        title: "chore: move legacy file into docs",
+        createdAt: "2026-12-21T17:00:00Z",
+        mergedAt: "2026-12-21T17:05:00Z",
+        baseRefOid: seedSha,
+        headRefOid: renameToDocsSha,
+        mergeCommit: { oid: renameToDocsSha },
+        body: "",
+        files: [{ path: "docs/LegacyMovedToDocs.js", additions: 0, deletions: 0, changeType: "RENAMED" }],
+        commitsTotalCount: 1,
+        commits: [{ oid: renameToDocsSha, committedDate: "2026-12-21T17:01:00Z" }],
+      },
+      {
+        number: 113,
+        title: "refactor: >100-file truncated list with local git range",
+        createdAt: "2026-12-21T17:10:00Z",
+        mergedAt: "2026-12-21T17:15:00Z",
+        headRefOid: sha101,
+        mergeCommit: { oid: sha101 },
+        body: "",
+        filesTruncated: true,
+        files: [],
+        commitsTotalCount: 1,
+        commits: [{ oid: sha101, committedDate: "2026-12-21T17:11:00Z" }],
+      },
+    ];
+
+    const r2WithGit = collectMetrics({
+      repo: "org/app",
+      prs: r2Prs,
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(r2WithGit.perPrMoveStats, [
+      { number: 112, prodLines: 0, movedProdLines: 0, nonMovedProdLines: 6 },
+      { number: 113, prodLines: null, movedProdLines: 40, nonMovedProdLines: 10 },
+    ]);
+
+    const r2NoGit = collectMetrics({
+      repo: "org/app",
+      prs: [
+        r2Prs[0],
+        {
+          number: 114,
+          title: "docs: in-place README update",
+          createdAt: "2026-12-21T17:20:00Z",
+          mergedAt: "2026-12-21T17:25:00Z",
+          body: "",
+          files: [{ path: "README.md", additions: 2, deletions: 1, changeType: "MODIFIED" }],
+          commits: [],
+        },
+      ],
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(r2NoGit.perPrMoveStats, [
+      { number: 112, prodLines: 0, movedProdLines: null, nonMovedProdLines: null },
+      { number: 114, prodLines: 0, movedProdLines: 0, nonMovedProdLines: 0 },
+    ]);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
   }

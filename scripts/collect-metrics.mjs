@@ -22,7 +22,7 @@ export function isProductionPath(filePath) {
   if (/(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Podfile\.lock|gradle\.lockfile|lint-baseline[^/]*\.xml)$/i.test(p)) return false;
   if (/(?:^|\/)(?:schemas|generated|build|dist|__tests__|tests?|androidTest|fixtures)\//.test(p)) return false;
   if (/(?:\.|_)(?:test|spec)\.[a-z0-9]+$/i.test(p) || /(?:Test|Tests|Spec)\.(?:kt|java|swift|py|go|rs|ts|tsx|js|mjs|cjs)$/.test(p)) return false;
-  return !/(?:^|\/)test_[^/]+\.(?:py|rb)$/i.test(p);
+  return !/(?:^|\/)test_[^/]+\.(?:py|rb)$/.test(p);
 }
 
 export function productionLinesChanged(pr) {
@@ -616,13 +616,14 @@ export function collectMetrics({ repo = "", prs = [], prsTruncated = false, from
     const hp = hasN && total === 1 ? rev(`${hc}^1`) : "";
     return hp ? { mergeBaseSha: hp, head: hc } : { reason: "pr_range_unknown" };
   };
+  const NON_RENAME_TYPES = new Set(["ADDED", "DELETED", "MODIFIED", "CHANGED"]);
   for (const pr of windowPrs) {
     const routeNotes = [];
     const route = classifyRoute(pr, { checkoutDir, unknownOut: routeNotes }), prodLines = productionLinesChanged(pr), ev = verifyPrEvidence(pr, { repo, ledgerData, checkoutDir });
     let movedProdLines = null, nonMovedProdLines = null, moveFailureReason = "commits_missing";
-    if (!truncated && prodLines === 0 && Array.isArray(pr?.files) && !pr.files.some((f) => isProductionPath(f.path))) movedProdLines = nonMovedProdLines = 0;
-    else if (canCheckMoves && prodLines !== null) { const range = resolvePrMoveRange(pr); if (range.reason) moveFailureReason = range.reason; else try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, ...range, isProdFile: isProductionPath })); } catch {} }
-    if (!truncated && prodLines !== null && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : moveFailureReason);
+    if (!truncated && canCheckMoves) { const range = resolvePrMoveRange(pr); if (range.reason) moveFailureReason = range.reason; else try { ({ movedProdLines, nonMovedProdLines } = computeDiffMoveStats({ repoRoot: checkoutDir, ...range, isProdFile: isProductionPath })); } catch {} }
+    if (!truncated && nonMovedProdLines === null && !pr?.filesTruncated && Array.isArray(pr?.files) && pr.files.every((f) => !isProductionPath(f?.path) && NON_RENAME_TYPES.has(f?.changeType))) movedProdLines = nonMovedProdLines = 0;
+    if (!truncated && nonMovedProdLines === null) routeNotes.push(!checkoutDir || !existsSync(checkoutDir) ? "checkout_unavailable" : shallowCheckout ? "shallow_clone" : moveFailureReason);
     perPrMoveStats.push({ number: pr.number, prodLines, movedProdLines, nonMovedProdLines });
     if (ev.verified !== null) { verifiableCount += 1; if (ev.verified) verifiedCount += 1; }
     let firstPushGreen = null;
@@ -750,7 +751,7 @@ export function formatMarkdownReport(r) {
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |", ...phaseRows].join("\n");
 }
 
-const PR_GRAPHQL_QUERY = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title url body createdAt mergedAt updatedAt baseRefOid headRefOid mergeCommit{oid} files(first:100){pageInfo{hasNextPage} nodes{path additions deletions}} commits(last:50){totalCount nodes{commit{oid committedDate}}}}}}}";
+const PR_GRAPHQL_QUERY = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:50,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title url body createdAt mergedAt updatedAt baseRefOid headRefOid mergeCommit{oid} files(first:100){pageInfo{hasNextPage} nodes{path additions deletions changeType}} commits(last:50){totalCount nodes{commit{oid committedDate}}}}}}}";
 
 export function fetchMergedPrs(repo, { execFn = execFileSync, maxPages = 4, cutoffMs = -Infinity } = {}) {
   const [owner, name] = String(repo || "").split("/");
