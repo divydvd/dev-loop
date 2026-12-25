@@ -2618,6 +2618,72 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
   }
 });
 
+test("formatHtmlReport and --format html output self-contained escaped HTML and updated help text", async () => {
+  const { formatHtmlReport, runMetricsCli } = await import("./collect-metrics.mjs");
+  const helpOut = [];
+  assert.equal(runMetricsCli(["--help"], { stdout: (s) => helpOut.push(s) }), 0);
+  assert.match(helpOut.join("\n"), /--format markdown\|json\|html/);
+
+  const root = mkdtempSync(join(tmpdir(), "dev-loop-html-"));
+  try {
+    const prsPath = join(root, "prs.json");
+    writeFileSync(prsPath, JSON.stringify([]));
+    const htmlOut = [];
+    assert.equal(
+      runMetricsCli(
+        ["--repo", "org/<script>alert(1)</script>", "--prs-file", prsPath, "--format", "html", "--ledger-dir", join(root, "no-ledger"), "--sessions-dir", join(root, "no-sessions")],
+        { stdout: (s) => htmlOut.push(s) },
+      ),
+      0,
+    );
+    const html = htmlOut.join("\n");
+    assert.match(html, /^<!doctype html>/i);
+    assert.doesNotMatch(html, /https?:\/\//i);
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+    assert.match(html, /org\/&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    for (const label of ["Durable First-Pass Yield", "Code Survival", "Fix-up PRs", "First-Push Green Rate", "Verified Merges", "trivial", "small", "multi-task", "Model", "Build/test", "Poll", "Subagent", "Other I/O"]) {
+      assert.ok(html.includes(label), `expected HTML to include ${label}`);
+    }
+    assert.match(html, /width:0%/);
+    assert.match(html, /<span class="bar-val">n\/a<\/span>/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const emptyPhase = { sampleCount: 0, medianActiveSec: null, bucketMediansSec: null };
+  const populatedPhase = {
+    sampleCount: 3,
+    medianActiveSec: 35,
+    bucketMediansSec: { modelSec: 20, buildTestSec: 10, pollSec: 0, subagentSec: 5, ioOtherSec: null },
+  };
+  const emptyBucket = {
+    count: 0, uniqueSessions: 0, medianProdLines: null, medianNanoAiu: null,
+    meanModelCalls: null, medianDuplicateReadRate: null, medianActiveSec: null,
+    dominantBottleneck: null, dominantBottleneckShare: null, medianParallelism: null,
+    phaseTiming: { beforePr: emptyPhase, prOpen: emptyPhase, afterMerge: emptyPhase },
+  };
+  const richHtml = formatHtmlReport({
+    repo: "org/repo",
+    mergedPrCount: 3,
+    prsTruncated: false,
+    window: { maturityDays: 14 },
+    durability: { codeSurvival: { rate: 1, survivingLines: 10, addedLines: 10, status: "ok" }, fixupStatus: "ok", fixupPrCount: 0 },
+    verification: { rate: 1, verifiedCount: 3, status: "ok" },
+    autonomy: { firstPushGreenRate: 1, firstPushGreenCount: 3, commitInfoCount: 3, ownerRepeatMessages: 0, status: "ok", sharedSessions: [], unmatchedPrNumbers: [] },
+    durableFirstPassYield: { rate: 1, passedCount: 3, eligibleCount: 3, status: "ok" },
+    routeBuckets: {
+      trivial: { ...emptyBucket, count: 3, uniqueSessions: 2, phaseTiming: { beforePr: populatedPhase, prOpen: emptyPhase, afterMerge: emptyPhase } },
+      small: emptyBucket,
+      "multi-task": emptyBucket,
+    },
+  });
+  assert.match(richHtml, /Model<\/span><div class="bar-track"><div class="bar-fill" style="width:100%"><\/div><\/div><span class="bar-val">20\.0s<\/span>/);
+  assert.match(richHtml, /Build\/test<\/span><div class="bar-track"><div class="bar-fill" style="width:50%"><\/div><\/div><span class="bar-val">10\.0s<\/span>/);
+  assert.match(richHtml, /Poll<\/span><div class="bar-track"><div class="bar-fill" style="width:0%"><\/div><\/div><span class="bar-val">0\.0s<\/span>/);
+  assert.match(richHtml, /Subagent<\/span><div class="bar-track"><div class="bar-fill" style="width:25%"><\/div><\/div><span class="bar-val">5\.0s<\/span>/);
+  assert.match(richHtml, /Other I\/O<\/span><div class="bar-track"><div class="bar-fill" style="width:0%"><\/div><\/div><span class="bar-val">n\/a<\/span>/);
+});
+
 test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while preserving medianProdLines and Markdown columns", () => {
   const repoDir = initGitRepo();
   try {
