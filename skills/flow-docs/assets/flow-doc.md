@@ -12,6 +12,17 @@ Last verified: <YYYY-MM-DD>.
 1. <step> (`<file>`)
 2. <step> (`<file>`)
 
+## State diagram (multi-state flows)
+<!-- Include when 3+ user-visible states or 2+ interacting async actors have states or guards that drive pitfalls (<= 500 states; name states after what the user or caller observes, not private helper methods). Omit on linear flows. -->
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Pending: user submits
+  Pending --> Ready: check succeeds
+  Pending --> Error/Offline: network or guard fails
+  Error/Offline --> Pending: retry/backoff
+```
+
 ## Key files
 | File | Role |
 | --- | --- |

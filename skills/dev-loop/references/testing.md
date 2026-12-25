@@ -30,8 +30,9 @@ Record the happy-flow video once at the final Step 6 Verify pass at HEAD; do not
 Use the project's tools and commands. Do not install a tool or create a test service by default.
 Assert observable results, including error behavior and preserved behavior, not only mocked calls or successful exit codes.
 Keep TDD: reproduce the fault or missing behavior before the implementation, then check the fix and regressions.
+For a `Refactor` task (zero behavior change), run or add characterization tests against the unmoved code to lock observable inputs, outputs, error paths, and caller contracts, and watch them pass before moving code rather than manufacturing artificial red-first failures; keep those tests green without changing assertions to hide drift.
 When Budget mode is active (`references/budget-mode.md`), select `3–6` `required` rows covering acceptance conditions, boundaries, and error/consumer paths, and record deferred low-impact permutations as `optional` (`budget-mode`) with a 1-line reason in `Optional limits`.
-Under Budget mode, non-risky features may use Slice-batched TDD (`1` cohesive slice per `1–3` related tasks): write all failing tests for the slice first and watch them fail before writing production code; bugs and `### Risky areas` keep strict single-fault reproduce-first TDD.
+Under Budget mode, non-risky features may use Slice-batched TDD (`1` cohesive slice per `1–3` related tasks): write all failing tests for the slice first and watch them fail before writing production code; bugs and behavior-changing `### Risky areas` work keep strict single-fault reproduce-first TDD, while a pure `Refactor` (including in `### Risky areas`) locks unmoved behavior with passing characterization tests first and keeps all risky-area approvals and reviews.
 
 ## Permanent project regression inventory
 The permanent inventory protects important existing flows across tasks.
@@ -77,6 +78,18 @@ For stale or missing test references, find and verify a replacement or record th
 An old passing entry cannot establish current coverage. Required failed, blocked, unrun, or uncovered cases keep their normal readiness effect.
 Establishing a project's initial baseline is a project adoption task; this generic template does not supply its actual flows.
 
+## User-POV feature map and verification CLI
+When `AGENTS.md` configures `Feature map (optional)` (default `docs/testing/feature-map.md`, initialized from `assets/feature-map.md`), load it only when planning or verifying UI or user-visible flows (never at session startup; `+0` startup bytes). Add or update affected rows in the same PR when a UI flow, entry path, or selector changes.
+Each mapped feature records its `Feature ID & User goal` (linked to `regression-matrix.md` case IDs and `docs/flows/<flow>.md` when present), `Entry path (user POV)`, `Stable selectors`, `States to exercise`, `Verification CLI command`, `Required proof`, and `Known gotchas`.
+Drive UI checks through stable semantic selectors (`testTag`, `accessibilityIdentifier`, `accessibilityLabel`, `contentDescription`, or ARIA `role` + accessible name; test-only IDs do not replace an accessible label on interactive controls). Do not use brittle CSS class chains, `Nth-child` indices, or raw screen coordinates unless you document a temporary `Test tool feedback` gap.
+
+For projects with UI, device, browser, or server flows, expose or follow a lightweight, tool-agnostic **Verification CLI subcommand pattern** in the repo's existing runtime without requiring new dependencies:
+- `doctor`: preflight the environment, check single device or server readiness and unlocked state, and exit `2` on `BLOCKED` (`0` when ready, `1` on check failure). Note: `doctor` exits `2` on `BLOCKED` so callers separate missing prerequisites from product failures.
+- `launch`: build, install, or open the target under a safe identity check (package name, version, or bound local port and origin).
+- `drive <feature-id>`: exercise the feature from its user-POV entry path through stable selectors using synthetic data across required states (`empty`, `loading`, `happy path`, `error/offline`, `permission/incognito/locked` boundary, `undo/cancel`).
+- `evidence`: capture structured assertions and logs or reason codes (plus validated-screen screenshots and the final Step-6 happy-flow video for visible UI, browser, or device flows) in a folder outside the repo.
+- `cleanup`: restore test settings and synthetic data, release device or server grants, and stop only recorded child PIDs (`kill <pid>`) without deleting saved evidence and without name-based `pkill` or `killall`. After `doctor` passes, run `evidence` and `cleanup` unconditionally (`finally` or `trap`) even when `launch` or `drive` fails, while preserving the first non-zero exit code.
+
 ## Assess relevant categories
 Assess categories separately from case execution. Combine related categories when they share a reason.
 Give exclusions a reason; an excluded category is not a passed case.
@@ -92,9 +105,17 @@ Give exclusions a reason; an excluded category is not a passed case.
 | migration and compatibility | Do old data, saved state, and supported versions still work? |
 | performance | Does a requirement or concrete risk need a measured workload or limit? |
 
-Use property tests, fuzzing, mutation tests, or other advanced methods only for concrete risks with suitable existing tools.
+Use fuzzing, mutation tests, or external frameworks only for concrete risks with suitable existing tools; stateful lifecycle models run directly in the repo's existing test runner (see below).
 Do not add universal coverage thresholds or promise exhaustive coverage.
 Missing information is a coverage gap, not an exclusion justified by convenience.
+
+### Stateful models and statecharts
+When a substantive change modifies a **stateful lifecycle** (`editor buffer/selection/undo`, `sync/queue retries`, `quota/entitlement transitions`, `parser/serializer round-trips`, or `ledger/session state machines`), require one of these two records:
+1. A **stateful model/property test**: generate action sequences with a deterministic PRNG seed in the repo's existing test runner (or an already-installed property library) and check state invariants against a reference model after every action, without installing new packages by default. Absence of an external property library (such as `fast-check`) does not justify two static examples; a small seeded PRNG loop in the existing runner satisfies this requirement.
+2. An **explicit exclusion reason** in the saved test matrix explaining why fixed example cases suffice for the changed state space.
+
+When a spec, flow doc, or bug fix addresses a multi-state user flow (`3+` user-visible states or `2+` interacting async actors) where states or guards drive transitions or pitfalls, include a **user-POV Mermaid `stateDiagram-v2`** (`<= 500` states; name states after what the user or caller observes, not private helper methods; omit linear step sequences without branching).
+For a state-transition bug fix, record the **shortest counterexample transition path** in the test matrix or PR body and lock it with a regression test.
 
 ## Build and reassess
 Update affected cases and evidence when requirements, source, setup, or consumers change.

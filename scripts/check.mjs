@@ -614,7 +614,23 @@ function checkPackageJson() {
   }
 }
 
-export function checkRepo(repoRoot = defaultRoot) {
+function checkSafetyCanaries() {
+  const canaryScript = join(root, "scripts/run-canaries.mjs");
+  if (!existsSync(canaryScript)) { fault(canaryScript, "missing safety canary runner"); return; }
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
+  const res = spawnSync(process.execPath, [canaryScript, "--json"], { cwd: root, env, encoding: "utf8" });
+  if (res.error) { fault(canaryScript, `cannot execute safety canaries (${res.error.message})`); return; }
+  let parsed = null;
+  try { parsed = JSON.parse(res.stdout || ""); }
+  catch { fault(canaryScript, `invalid JSON output from safety canaries (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`); return; }
+  if (!Array.isArray(parsed?.canaries)) { fault(canaryScript, "safety canaries output missing 'canaries' array"); return; }
+  for (const c of parsed.canaries) if (!c?.ok) fault(canaryScript, `safety canary ${c?.id || "unknown"} failed: ${c?.detail || "unknown failure"}`);
+  if (res.status !== 0 && parsed.canaries.every((c) => c?.ok)) fault(canaryScript, `safety canaries exited with status ${res.status}`);
+}
+
+export function checkRepo(repoRoot = defaultRoot, { runSafetyCanaries = false } = {}) {
   const prevRoot = root;
   const prevFaults = faults;
   root = repoRoot;
@@ -627,6 +643,7 @@ export function checkRepo(repoRoot = defaultRoot) {
     checkRules(agentsBytes);
     checkHooks(agentsBytes);
     checkSkills();
+    if (runSafetyCanaries) checkSafetyCanaries();
     return faults;
   } finally {
     root = prevRoot;
@@ -636,15 +653,17 @@ export function checkRepo(repoRoot = defaultRoot) {
 
 function isMainModule() {
   if (!process.argv[1]) return false;
-  try {
-    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-  }
+  try { return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+}
+
+function shouldRunDefaultCanaries(repoDir) {
+  if (existsSync(join(repoDir, "scripts/run-canaries.mjs"))) return true;
+  try { return Boolean(JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))?.scripts?.canaries); } catch { return false; }
 }
 
 if (isMainModule()) {
-  const faults = checkRepo(defaultRoot);
+  const faults = checkRepo(defaultRoot, { runSafetyCanaries: shouldRunDefaultCanaries(defaultRoot) });
   if (faults.length > 0) {
     console.error(`check: ${faults.length} fault(s)`);
     for (const line of faults) console.error(`- ${line}`);

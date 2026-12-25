@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -14,18 +14,31 @@ import {
   detectFixups,
   fetchMergedPrs,
   formatMarkdownReport,
+  invokeForgeProvider,
   isProductionPath,
+  isShallowCheckout,
   mergeIntervals,
   parseSessionEvents,
+  runMetricsCli,
   verifyPrEvidence,
 } from "./collect-metrics.mjs";
+import { runDevLoopCli } from "./dev-loop-cli.mjs";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), `dev-loop-${prefix}-`));
 }
 
+function cleanChildEnv() {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) delete env[key];
+  }
+  return env;
+}
+
 function git(cwd, args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  return execFileSync("git", args, { cwd, env: cleanChildEnv(), encoding: "utf8" }).trim();
 }
 
 function initGitRepo() {
@@ -1198,6 +1211,626 @@ test("T12: trailing newline in view_range output does not mark endLine + 1 as al
   }
 });
 
+test("M1-T1: shallow clone refuses blame-backed survival and churn while preserving explicit_ref fixups and recording plan unreadability", () => {
+  const originDir = initGitRepo();
+  const shallowParent = makeTempDir("shallow-parent");
+  const shallowDir = join(shallowParent, "shallow");
+  try {
+    mkdirSync(join(originDir, "docs/superpowers/plans"), { recursive: true });
+    writeFileSync(
+      join(originDir, "docs/superpowers/plans/2026-10-20-multi.md"),
+      "# Plan\n### Task 1: A\n### Task 2: B\n### Task 3: C\n### Task 4: D\n",
+    );
+    writeFileSync(join(originDir, "src/feature.js"), "export const a = 1;\nexport const b = 2;\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "feat: mature (#10)"]);
+    const shaMature = git(originDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(originDir, "src/feature.js"), "export const a = 10;\nexport const b = 2;\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "fix: explicit fixup (#11)"]);
+    const sha11 = git(originDir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(originDir, "README.md"), "# Example v2\n");
+    git(originDir, ["add", "."]);
+    git(originDir, ["commit", "-m", "docs: post-window tip"]);
+    const shaHead = git(originDir, ["rev-parse", "HEAD"]);
+
+    execFileSync("git", ["clone", "--depth", "1", `file://${originDir}`, shallowDir], {
+      env: cleanChildEnv(),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    assert.equal(isShallowCheckout(originDir), false);
+    assert.equal(isShallowCheckout(shallowDir), true);
+
+    const prs = [
+      {
+        number: 10,
+        title: "feat: mature",
+        body: "",
+        mergedAt: "2026-10-28T10:00:00Z",
+        headRefOid: shaMature,
+        mergeCommit: { oid: shaMature },
+        files: [
+          { path: "docs/superpowers/plans/2026-10-20-multi.md", additions: 5, deletions: 0 },
+          { path: "src/feature.js", additions: 2, deletions: 0 },
+        ],
+      },
+      {
+        number: 11,
+        title: "fix: explicit fixup",
+        body: "Fixes #10",
+        mergedAt: "2026-11-10T10:00:00Z",
+        headRefOid: sha11,
+        mergeCommit: { oid: sha11 },
+        files: [
+          { path: "docs/superpowers/plans/2026-10-20-multi.md", additions: 1, deletions: 0 },
+          { path: "src/feature.js", additions: 1, deletions: 1 },
+        ],
+      },
+    ];
+
+    const survival = computeCodeSurvival([prs[0]], { checkoutDir: shallowDir, targetRef: shaHead });
+    assert.equal(survival.status, "shallow_clone");
+    assert.equal(survival.rate, null);
+    assert.equal(survival.coverage, "unavailable");
+    assert.deepEqual(survival.unknownBecause, ["shallow_clone"]);
+
+    const fixups = detectFixups(prs, { checkoutDir: shallowDir, windowDays: 14 });
+    assert.equal(fixups.status, "shallow_clone");
+    assert.equal(fixups.coverage, "partial");
+    assert.deepEqual(fixups.unknownBecause, ["shallow_clone"]);
+    assert.deepEqual(fixups.fixupPrNumbers, [11], "explicit_ref match still works on shallow clone");
+
+    const rep = collectMetrics({
+      repo: "org/app",
+      prs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: shallowDir,
+      targetRef: shaHead,
+    });
+    assert.equal(rep.durability.codeSurvival.status, "shallow_clone");
+    assert.equal(rep.durability.codeSurvival.coverage, "unavailable");
+    assert.equal(rep.durability.fixupStatus, "shallow_clone");
+    assert.equal(rep.durability.fixupPrCount, 1);
+    assert.equal(rep.durability.coverage, "partial");
+    assert.ok(rep.durability.unknownBecause.includes("shallow_clone"));
+    assert.ok(rep.routeBuckets.small.unknownBecause.includes("shallow_clone_plan_unreadable"));
+
+    // SJ-1: PR validated at parent commit sha11 with docs-only tip shaHead on shallow clone must NOT produce a false 0% complete verification
+    const ledgerDir = join(shallowParent, "ledger");
+    mkdirSync(ledgerDir, { recursive: true });
+    writeFileSync(
+      join(ledgerDir, "ledger.json"),
+      JSON.stringify({ units: { "org/app#12": { repo: "org/app", pr: 12, evidence: [{ kind: "validated", sha: sha11, text: "npm test pass" }] } } }),
+    );
+    const prAtShallowTip = {
+      number: 12,
+      title: "feat: tip with ancestor validation",
+      body: "",
+      mergedAt: "2026-11-11T10:00:00Z",
+      headRefOid: shaHead,
+      mergeCommit: { oid: shaHead },
+      files: [{ path: "src/feature.js", additions: 2, deletions: 0 }, { path: "README.md", additions: 1, deletions: 0 }],
+    };
+    const shallowEv = verifyPrEvidence(prAtShallowTip, { repo: "org/app", ledgerData: JSON.parse(readFileSync(join(ledgerDir, "ledger.json"), "utf8")), checkoutDir: shallowDir });
+    assert.equal(shallowEv.verified, null);
+    assert.equal(shallowEv.status, "shallow_clone");
+
+    const shallowVerifyRep = collectMetrics({
+      repo: "org/app",
+      prs: [prAtShallowTip],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: shallowDir,
+      ledgerDir,
+      targetRef: shaHead,
+    });
+    assert.equal(shallowVerifyRep.verification.status, "shallow_clone");
+    assert.equal(shallowVerifyRep.verification.rate, null);
+    assert.equal(shallowVerifyRep.verification.coverage, "unavailable");
+    assert.deepEqual(shallowVerifyRep.verification.unknownBecause, ["shallow_clone"]);
+    assert.equal(shallowVerifyRep.durableFirstPassYield.status, "shallow_clone");
+  } finally {
+    rmSync(originDir, { recursive: true, force: true });
+    rmSync(shallowParent, { recursive: true, force: true });
+  }
+});
+
+test("M1-T2: collectMetrics attaches additive coverage and unknownBecause across complete, partial, and unavailable inputs", () => {
+  const dir = initGitRepo();
+  const sessionsDir = makeTempDir("sessions-m1-t2");
+  try {
+    writeFileSync(join(dir, "src/feature.js"), "export const x = 1;\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "feat: mature (#1)"]);
+    const sha1 = git(dir, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(dir, "src/next.js"), "export const y = 2;\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "feat: in-window (#2)"]);
+    const sha2 = git(dir, ["rev-parse", "HEAD"]);
+
+    const sDir = join(sessionsDir, "s-1");
+    mkdirSync(sDir, { recursive: true });
+    writeFileSync(join(sDir, "workspace.yaml"), "id: s-1\nrepository: org/app\ncreated_at: 2026-11-10T08:00:00Z\n");
+    writeFileSync(
+      join(sDir, "events.jsonl"),
+      [
+        JSON.stringify({ timestamp: "2026-11-10T08:00:00Z", type: "assistant.turn_start", data: { turnId: "1" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "assistant.message", data: { content: "Opened https://github.com/org/app/pull/2" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "assistant.turn_end", data: { turnId: "1" } }),
+        JSON.stringify({ timestamp: "2026-11-10T08:00:10Z", type: "session.usage_checkpoint", data: { totalNanoAiu: 1000 } }),
+      ].join("\n") + "\n",
+    );
+
+    const ledgerPath = join(sessionsDir, "ledger.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        units: {
+          "org/app#2": {
+            repo: "org/app",
+            pr: 2,
+            evidence: [{ kind: "validated", sha: sha2, text: "npm test pass" }],
+          },
+        },
+        validations: [],
+      }),
+    );
+
+    const basePrs = [
+      {
+        number: 1,
+        title: "feat: mature",
+        body: "",
+        url: "https://github.com/org/app/pull/1",
+        createdAt: "2026-10-28T09:00:00Z",
+        mergedAt: "2026-10-28T10:00:00Z",
+        headRefOid: sha1,
+        mergeCommit: { oid: sha1 },
+        commits: [{ committedDate: "2026-10-28T08:55:00Z" }],
+        files: [{ path: "src/feature.js", additions: 1, deletions: 0 }],
+      },
+      {
+        number: 2,
+        title: "feat: in-window",
+        body: "",
+        url: "https://github.com/org/app/pull/2",
+        createdAt: "2026-11-10T09:00:00Z",
+        mergedAt: "2026-11-10T10:00:00Z",
+        headRefOid: sha2,
+        mergeCommit: { oid: sha2 },
+        commits: [{ committedDate: "2026-11-10T08:55:00Z" }],
+        files: [{ path: "src/next.js", additions: 1, deletions: 0 }],
+      },
+    ];
+
+    const completeRep = collectMetrics({
+      repo: "org/app",
+      prs: basePrs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.deepEqual(completeRep.coverageSummary, { coverage: "complete", unknownBecause: [] });
+    assert.equal(completeRep.durability.coverage, "complete");
+    assert.equal(completeRep.verification.coverage, "complete");
+    assert.equal(completeRep.autonomy.coverage, "complete");
+    assert.equal(completeRep.durableFirstPassYield.coverage, "complete");
+    assert.equal(completeRep.routeBuckets.small.coverage, "complete");
+    assert.match(formatMarkdownReport(completeRep), /\[coverage: complete\]/);
+
+    const partialPrs = [basePrs[0], { ...basePrs[1], filesTruncated: true }];
+    const partialRep = collectMetrics({
+      repo: "org/app",
+      prs: partialPrs,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(partialRep.coverageSummary.coverage, "partial");
+    assert.ok(partialRep.coverageSummary.unknownBecause.includes("files_truncated"));
+    assert.equal(partialRep.verification.coverage, "partial");
+    assert.match(formatMarkdownReport(partialRep), /\[coverage: partial — [^\]]*files_truncated[^\]]*\]/);
+
+    const unavailRep = collectMetrics({
+      repo: "org/app",
+      prs: basePrs,
+      prsTruncated: true,
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(unavailRep.coverageSummary.coverage, "unavailable");
+    assert.deepEqual(unavailRep.coverageSummary.unknownBecause, ["prs_truncated"]);
+    assert.match(formatMarkdownReport(unavailRep), /\[coverage: unavailable — prs_truncated\]/);
+
+    // CCR-1: Uniquely matched session lacking timestamps and usage checkpoints marks route bucket partial
+    const bareSessionsDir = makeTempDir("cov-bare-sessions");
+    try {
+      const bareSDir = join(bareSessionsDir, "s-bare");
+      mkdirSync(bareSDir, { recursive: true });
+      writeFileSync(join(bareSDir, "workspace.yaml"), "id: s-bare\nrepository: org/app\ncreated_at: 2026-11-10T08:00:00Z\n");
+      writeFileSync(join(bareSDir, "events.jsonl"), `${JSON.stringify({ type: "assistant.message", data: { content: "https://github.com/org/app/pull/2" } })}\n`);
+      const bareRep = collectMetrics({
+        repo: "org/app",
+        prs: basePrs,
+        from: "2026-11-06T00:00:00Z",
+        to: "2026-11-13T00:00:00Z",
+        checkoutDir: dir,
+        sessionsDir: bareSessionsDir,
+        ledgerDir: sessionsDir,
+        targetRef: sha2,
+      });
+      assert.equal(bareRep.routeBuckets.small.coverage, "partial");
+      assert.ok(bareRep.routeBuckets.small.unknownBecause.includes("timing_unavailable"));
+      assert.ok(bareRep.routeBuckets.small.unknownBecause.includes("usage_unavailable"));
+    } finally {
+      rmSync(bareSessionsDir, { recursive: true, force: true });
+    }
+
+    // CCR-2: Production PR with non-matching head SHA and no checkoutDir records checkout_unavailable instead of 0% complete
+    const noCheckoutUnresolved = collectMetrics({
+      repo: "org/app",
+      prs: [{ ...basePrs[1], headRefOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: null,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+    });
+    assert.equal(noCheckoutUnresolved.verification.status, "checkout_unavailable");
+    assert.equal(noCheckoutUnresolved.verification.rate, null);
+    assert.equal(noCheckoutUnresolved.verification.coverage, "unavailable");
+    assert.ok(noCheckoutUnresolved.verification.unknownBecause.includes("checkout_unavailable"));
+    assert.equal(noCheckoutUnresolved.durableFirstPassYield.status, "checkout_unavailable");
+
+    // CCR-3: Missing head commit locally propagates verification commits_missing into durableFirstPassYield coverage
+    const missingHeadRep = collectMetrics({
+      repo: "org/app",
+      prs: [{ ...basePrs[1], headRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(missingHeadRep.verification.coverage, "partial");
+    assert.ok(missingHeadRep.verification.unknownBecause.includes("commits_missing"));
+    assert.equal(missingHeadRep.durableFirstPassYield.coverage, "partial");
+    assert.ok(missingHeadRep.durableFirstPassYield.unknownBecause.includes("commits_missing"));
+
+    // CCR-R2-1: Empty commits[] or non-finite commit/createdAt dates stay out of commitInfoCount and mark autonomy commits_missing
+    const missingCommitMetaRep = collectMetrics({
+      repo: "org/app",
+      prs: [
+        basePrs[1],
+        { ...basePrs[1], number: 3, commits: [] },
+        { ...basePrs[1], number: 4, commits: [{ oid: sha2 }] },
+        { ...basePrs[1], number: 5, createdAt: "invalid-date", commits: [{ committedDate: "2026-11-10T08:55:00Z" }] },
+      ],
+      from: "2026-11-06T00:00:00Z",
+      to: "2026-11-13T00:00:00Z",
+      checkoutDir: dir,
+      sessionsDir,
+      ledgerDir: sessionsDir,
+      targetRef: sha2,
+    });
+    assert.equal(missingCommitMetaRep.autonomy.commitInfoCount, 1);
+    assert.equal(missingCommitMetaRep.autonomy.firstPushGreenCount, 1);
+    assert.equal(missingCommitMetaRep.autonomy.firstPushGreenRate, 1);
+    assert.equal(missingCommitMetaRep.autonomy.coverage, "partial");
+    assert.ok(missingCommitMetaRep.autonomy.unknownBecause.includes("commits_missing"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(sessionsDir, { recursive: true, force: true });
+  }
+});
+
+test("M1-T2b: non-shallow blobless partial clone marks diff/rename/blame failures as commits_missing while full-clone deleted files stay complete and explicit-ref fix-ups survive", () => {
+  const delOrigin = initGitRepo();
+  const bloblessParent = makeTempDir("cov-blobless");
+  const bloblessDir = join(bloblessParent, "clone");
+  try {
+    mkdirSync(join(delOrigin, "src"), { recursive: true });
+    writeFileSync(join(delOrigin, "src/gone.js"), "export const a = 1;\nexport const b = 2;\n");
+    git(delOrigin, ["add", "src/gone.js"]);
+    git(delOrigin, ["commit", "-m", "feat: add gone (#10)"]);
+    const shaDel1 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    rmSync(join(delOrigin, "src/gone.js"));
+    writeFileSync(join(delOrigin, "src/live.js"), "export const live = 1;\nexport const live2 = 2;\n");
+    git(delOrigin, ["add", "-A"]);
+    git(delOrigin, ["commit", "-m", "feat: replace gone with live (#11)"]);
+    const shaDel2 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(delOrigin, "src/live.js"), "export const live = 99;\nexport const live2 = 2;\n");
+    git(delOrigin, ["add", "src/live.js"]);
+    git(delOrigin, ["commit", "-m", "fix: patch live (#12)"]);
+    const shaDel3 = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    // Full clone: genuinely deleted src/gone.js must be status "ok", coverage "complete", 0/2 surviving
+    const fullDeletedSurvival = computeCodeSurvival(
+      [{ number: 10, mergedAt: "2026-10-20T10:00:00Z", headRefOid: shaDel1, mergeCommit: { oid: shaDel1 }, files: [{ path: "src/gone.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: delOrigin, targetRef: shaDel3 },
+    );
+    assert.equal(fullDeletedSurvival.status, "ok");
+    assert.equal(fullDeletedSurvival.coverage, "complete");
+    assert.deepEqual(fullDeletedSurvival.unknownBecause, []);
+    assert.equal(fullDeletedSurvival.addedLines, 2);
+    assert.equal(fullDeletedSurvival.survivingLines, 0);
+    assert.equal(fullDeletedSurvival.rate, 0);
+
+    // Non-shallow blobless clone: add a pure-addition commit shaAddOnly so its --numstat diff succeeds with only shaAddOnly:src/extra.js fetched,
+    // while targetRef shaDel3 blobs stay missing so downstream rename/blame guards are directly exercised!
+    writeFileSync(join(delOrigin, "src/extra.js"), "export const extra = 1;\nexport const extra2 = 2;\n");
+    git(delOrigin, ["add", "src/extra.js"]);
+    git(delOrigin, ["commit", "-m", "feat: add extra (#14)"]);
+    const shaAddOnly = git(delOrigin, ["rev-parse", "HEAD"]);
+    writeFileSync(join(delOrigin, "src/extra.js"), "export const extra = 10;\nexport const extra2 = 2;\n");
+    git(delOrigin, ["add", "src/extra.js"]);
+    git(delOrigin, ["commit", "-m", "fix: patch extra (#15)"]);
+    const shaTarget = git(delOrigin, ["rev-parse", "HEAD"]);
+
+    git(delOrigin, ["config", "uploadpack.allowFilter", "true"]);
+    execFileSync("git", ["clone", "--no-checkout", "--filter=blob:none", `file://${delOrigin}`, bloblessDir], { env: cleanChildEnv(), stdio: "ignore" });
+    git(bloblessDir, ["cat-file", "-p", `${shaAddOnly}:src/extra.js`]);
+    rmSync(delOrigin, { recursive: true, force: true });
+    assert.equal(isShallowCheckout(bloblessDir), false);
+    // Confirm --numstat diff on shaAddOnly^1..shaAddOnly succeeds in bloblessDir so downstream rename/blame guards are reached:
+    const numstatCheck = git(bloblessDir, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", `${shaAddOnly}^1`, shaAddOnly]);
+    assert.match(numstatCheck, /2\t0\tsrc\/extra\.js/);
+
+    // 1) Downstream rename/blame fails at targetRef shaTarget because shaTarget:src/extra.js blob is missing -> must NOT report complete 0% survival!
+    const bloblessBlameSurvival = computeCodeSurvival(
+      [{ number: 14, mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaAddOnly, mergeCommit: { oid: shaAddOnly }, files: [{ path: "src/extra.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: bloblessDir, targetRef: shaTarget },
+    );
+    assert.equal(bloblessBlameSurvival.status, "commit_missing");
+    assert.equal(bloblessBlameSurvival.coverage, "unavailable");
+    assert.deepEqual(bloblessBlameSurvival.unknownBecause, ["commits_missing"]);
+    assert.equal(bloblessBlameSurvival.rate, null);
+
+    // 2) Initial --numstat diff fails when mergeSha blobs (shaDel1) were never fetched -> also commit_missing
+    const bloblessDiffSurvival = computeCodeSurvival(
+      [{ number: 10, mergedAt: "2026-10-20T10:00:00Z", headRefOid: shaDel1, mergeCommit: { oid: shaDel1 }, files: [{ path: "src/gone.js", additions: 2, deletions: 0 }] }],
+      { checkoutDir: bloblessDir, targetRef: shaTarget },
+    );
+    assert.equal(bloblessDiffSurvival.status, "commit_missing");
+    assert.deepEqual(bloblessDiffSurvival.unknownBecause, ["commits_missing"]);
+
+    // 3) detectFixups retains explicit-reference fix-up (#13 -> #11) while flagging missing blobs on #12 (`diff -U0` / `blame -L` fails)
+    const bloblessFixups = detectFixups(
+      [
+        { number: 11, title: "feat: live", body: "", mergedAt: "2026-10-21T10:00:00Z", headRefOid: shaDel2, mergeCommit: { oid: shaDel2 }, files: [{ path: "src/live.js", additions: 2, deletions: 0 }] },
+        { number: 12, title: "fix: patch live", body: "", mergedAt: "2026-10-22T10:00:00Z", headRefOid: shaDel3, mergeCommit: { oid: shaDel3 }, files: [{ path: "src/live.js", additions: 1, deletions: 1 }] },
+        { number: 13, title: "fix: explicit ref", body: "Fixes #11", mergedAt: "2026-10-23T10:00:00Z", headRefOid: shaDel3, mergeCommit: { oid: shaDel3 }, files: [{ path: "README.md", additions: 1, deletions: 0 }] },
+      ],
+      { repo: "org/app", checkoutDir: bloblessDir },
+    );
+    assert.equal(bloblessFixups.status, "commit_missing");
+    assert.equal(bloblessFixups.coverage, "partial");
+    assert.deepEqual(bloblessFixups.unknownBecause, ["commits_missing"]);
+    assert.deepEqual(bloblessFixups.fixupPrNumbers, [13]);
+    assert.deepEqual(bloblessFixups.details, [{ fixupPr: 13, targetPr: 11, method: "explicit_ref" }]);
+  } finally {
+    rmSync(delOrigin, { recursive: true, force: true });
+    rmSync(bloblessParent, { recursive: true, force: true });
+  }
+});
+
+test("M1-T3 & M1-T4: --forge-provider executes external provider script safely via runMetricsCli and runDevLoopCli and rejects invalid flags", () => {
+  const dir = makeTempDir("forge-provider");
+  try {
+    const argvLogPath = join(dir, "argv.json");
+    const providerScript = join(dir, "mock-ado-provider.mjs");
+    writeFileSync(
+      providerScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+        "process.stdout.write(JSON.stringify({",
+        "  truncated: true,",
+        "  prs: [{",
+        '    number: 88,',
+        '    title: "feat: ado pr",',
+        '    body: "",',
+        '    url: "https://dev.azure.com/acme/app/_git/app/pullrequest/88",',
+        '    createdAt: "2026-12-03T09:00:00.000Z",',
+        '    mergedAt: "2026-12-03T10:00:00.000Z",',
+        '    headRefOid: "0123456789abcdef0123456789abcdef01234567",',
+        '    mergeCommit: { oid: "0123456789abcdef0123456789abcdef01234567" },',
+        '    files: [{ path: "README.md", additions: 2, deletions: 0 }],',
+        '    commits: [{ committedDate: "2026-12-03T08:55:00.000Z" }]',
+        "  }]",
+        "}));",
+      ].join("\n"),
+    );
+
+    const directOut = invokeForgeProvider(providerScript, {
+      repo: "acme/app",
+      fromIso: "2026-12-01T00:00:00.000Z",
+      toIso: "2026-12-08T00:00:00.000Z",
+      cutoffMs: Date.parse("2026-11-03T00:00:00.000Z"),
+      cwd: dir,
+    });
+    assert.equal(directOut.length, 1);
+    assert.equal(directOut.truncated, true);
+
+    const lines = [];
+    const errs = [];
+    const code = runDevLoopCli(
+      [
+        "metrics",
+        "--repo",
+        "acme/app",
+        "--from",
+        "2026-12-01T00:00:00.000Z",
+        "--to",
+        "2026-12-08T00:00:00.000Z",
+        "--forge-provider",
+        providerScript,
+        "--checkout",
+        join(dir, "no-git"),
+        "--sessions-dir",
+        join(dir, "no-sessions"),
+        "--ledger-dir",
+        join(dir, "no-ledger"),
+        "--format",
+        "json",
+      ],
+      { stdout: (l) => lines.push(l), stderr: (l) => errs.push(l) },
+    );
+    assert.equal(code, 0, `expected exit 0, got stderr: ${errs.join("\n")}`);
+    const receivedArgv = JSON.parse(readFileSync(argvLogPath, "utf8"));
+    assert.deepEqual(receivedArgv, [
+      "--op",
+      "merged-prs",
+      "--repo",
+      "acme/app",
+      "--from",
+      "2026-12-01T00:00:00.000Z",
+      "--to",
+      "2026-12-08T00:00:00.000Z",
+      "--cutoff",
+      "2026-11-03T00:00:00.000Z",
+    ]);
+    const parsedReport = JSON.parse(lines.join("\n"));
+    assert.equal(parsedReport.mergedPrCount, 1);
+    assert.equal(parsedReport.prsTruncated, true);
+    assert.equal(parsedReport.coverageSummary.coverage, "unavailable");
+
+    // Help advertises --forge-provider
+    const helpLines = [];
+    assert.equal(runMetricsCli(["--help"], { stdout: (l) => helpLines.push(l), stderr: () => {} }), 0);
+    assert.match(helpLines.join("\n"), /--forge-provider/);
+
+    // Reject --prs-file + --forge-provider together
+    const conflictErrs = [];
+    assert.equal(
+      runMetricsCli(["--prs-file", join(dir, "a.json"), "--forge-provider", providerScript], {
+        stdout: () => {},
+        stderr: (l) => conflictErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(conflictErrs.join("\n"), /dev-loop metrics error:/);
+
+    // Reject missing provider or flag-like provider path
+    for (const badPath of [join(dir, "does-not-exist.mjs"), "-malicious"]) {
+      const badErrs = [];
+      assert.equal(
+        runMetricsCli(["--repo", "acme/app", "--forge-provider", badPath], {
+          stdout: () => {},
+          stderr: (l) => badErrs.push(l),
+        }),
+        1,
+      );
+      assert.match(badErrs.join("\n"), /dev-loop metrics error:/);
+    }
+
+    // Reject malformed JSON output from provider
+    const brokenScript = join(dir, "broken.mjs");
+    writeFileSync(brokenScript, 'process.stdout.write("not-json");\n');
+    const brokenErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", brokenScript], {
+        stdout: () => {},
+        stderr: (l) => brokenErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(brokenErrs.join("\n"), /dev-loop metrics error:/);
+
+    // SJ-2: Redact secrets on stderr when --forge-provider fails
+    const dynPat = `ghp_${"X9y8Z7w6V5u4".repeat(3)}`;
+    const dynBearer = `Bearer ${"eyJhbGciOiJIUzI1NiJ9.secretpayload"}`;
+    const dynUrl = `https://svc:${"s3cr3tPass"}@ghe.internal/api`;
+    const secretScript = join(dir, "leaking-provider.mjs");
+    writeFileSync(
+      secretScript,
+      `process.stderr.write(${JSON.stringify(`auth failed: ${dynPat} | ${dynBearer} | ${dynUrl}`)}); process.exit(2);\n`,
+    );
+    const leakErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", secretScript], {
+        stdout: () => {},
+        stderr: (l) => leakErrs.push(l),
+      }),
+      1,
+    );
+    const leakText = leakErrs.join("\n");
+    assert.ok(!leakText.includes(dynPat), "PAT must be redacted from stderr");
+    assert.ok(!leakText.includes("eyJhbGciOiJIUzI1NiJ9"), "Bearer token must be redacted from stderr");
+    assert.ok(!leakText.includes("s3cr3tPass"), "URL credentials must be redacted from stderr");
+    assert.match(leakText, /\[REDACTED\]/);
+
+    // SJ-3: Reject directories (including .js-named directory) and resolve symlink target extension
+    const fakeJsDir = join(dir, "not-a-file.js");
+    mkdirSync(fakeJsDir, { recursive: true });
+    const dirErrs = [];
+    assert.equal(
+      runMetricsCli(["--repo", "acme/app", "--forge-provider", fakeJsDir], {
+        stdout: () => {},
+        stderr: (l) => dirErrs.push(l),
+      }),
+      1,
+    );
+    assert.match(dirErrs.join("\n"), /regular file/i);
+
+    const symlinkBin = join(dir, "ado-provider-link");
+    symlinkSync(providerScript, symlinkBin);
+    const symOut = invokeForgeProvider(symlinkBin, { repo: "acme/app", cwd: dir });
+    assert.equal(symOut.length, 1);
+
+    // SJ-5: Reject invalid --from and --from > --to
+    for (const badArgs of [
+      ["--repo", "acme/app", "--from", ""],
+      ["--repo", "acme/app", "--from", "not-a-date"],
+      ["--repo", "acme/app", "--from", "2026-12-10T00:00:00Z", "--to", "2026-12-01T00:00:00Z"],
+    ]) {
+      const fromErrs = [];
+      assert.equal(runMetricsCli(badArgs, { stdout: () => {}, stderr: (l) => fromErrs.push(l) }), 1);
+      assert.match(fromErrs.join("\n"), /dev-loop metrics error:/);
+    }
+
+    // SJ-7: Accept prsTruncated: true from --forge-provider and --prs-file
+    const prsTruncScript = join(dir, "prs-trunc-provider.mjs");
+    writeFileSync(prsTruncScript, 'process.stdout.write(JSON.stringify({ prsTruncated: true, prs: [] }));\n');
+    const prsTruncOut = invokeForgeProvider(prsTruncScript, { repo: "acme/app", cwd: dir });
+    assert.equal(prsTruncOut.truncated, true);
+
+    // CCR-4: Reject explicit empty --forge-provider "" / --forge-provider= and --prs-file ""
+    const emptyIsoFlags = ["--sessions-dir", join(dir, "no-sess"), "--ledger-dir", join(dir, "no-led")];
+    for (const emptyArgs of [
+      ["--forge-provider", "", ...emptyIsoFlags],
+      ["--forge-provider=", ...emptyIsoFlags],
+      ["--repo", "acme/app", "--forge-provider", "", ...emptyIsoFlags],
+      ["--prs-file", "", ...emptyIsoFlags],
+    ]) {
+      const emptyErrs = [];
+      assert.equal(runMetricsCli(emptyArgs, { stdout: () => {}, stderr: (l) => emptyErrs.push(l) }), 1);
+      assert.match(emptyErrs.join("\n"), /dev-loop metrics error:/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("S-T1: mergeIntervals merges unsorted, overlapping, and touching intervals while ignoring invalid pairs", () => {
   assert.deepEqual(
     mergeIntervals([
@@ -1459,13 +2092,25 @@ test("S-T6: review regressions — multi-digit sleep, verdict repo slug vs CLI, 
     const zeroRep = collectMetrics({
       repo: "org/app",
       prs: [
-        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "README.md", additions: 1, deletions: 0 }] },
-        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "README.md", additions: 1, deletions: 0 }] },
+        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "README.md", additions: 1, deletions: 0, changeType: "MODIFIED" }] },
+        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "README.md", additions: 1, deletions: 0, changeType: "MODIFIED" }] },
       ],
       sessionsDir: sessDir,
     });
     assert.equal(zeroRep.routeBuckets.trivial.medianActiveSec, 5);
     assert.equal(zeroRep.routeBuckets.trivial.bucketMediansSec.modelSec, 5, "0s session must be retained in bucketMediansSec");
+    assert.equal(zeroRep.routeBuckets.trivial.medianNonMovedProdLines, 0);
+    assert.equal(zeroRep.perPrMoveStats[0].nonMovedProdLines, 0);
+    assert.equal(zeroRep.perPrMoveStats[0].movedProdLines, 0);
+    const testOnlyRep = collectMetrics({
+      repo: "org/app",
+      prs: [
+        { number: 1, url: "https://github.com/org/app/pull/1", mergedAt: "2026-11-14T10:00:00Z", files: [{ path: "scripts/foo.test.mjs", additions: 2, deletions: 0, changeType: "ADDED" }] },
+        { number: 2, url: "https://github.com/org/app/pull/2", mergedAt: "2026-11-14T10:05:00Z", files: [{ path: "scripts/bar.test.mjs", additions: 3, deletions: 0, changeType: "ADDED" }] },
+      ],
+      sessionsDir: sessDir,
+    });
+    assert.equal(testOnlyRep.routeBuckets.trivial.medianNonMovedProdLines, 0);
 
     // 5. Copilot Round-1 regressions:
     // (a) assistant.message omitting data.turnId still closes sole numbered open turn ("1")
@@ -1974,7 +2619,7 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
 });
 
 test("formatHtmlReport and --format html output self-contained escaped HTML and updated help text", async () => {
-  const { runMetricsCli } = await import("./collect-metrics.mjs");
+  const { formatHtmlReport, runMetricsCli } = await import("./collect-metrics.mjs");
   const helpOut = [];
   assert.equal(runMetricsCli(["--help"], { stdout: (s) => helpOut.push(s) }), 0);
   assert.match(helpOut.join("\n"), /--format markdown\|json\|html/);
@@ -1999,8 +2644,508 @@ test("formatHtmlReport and --format html output self-contained escaped HTML and 
     for (const label of ["Durable First-Pass Yield", "Code Survival", "Fix-up PRs", "First-Push Green Rate", "Verified Merges", "trivial", "small", "multi-task", "Model", "Build/test", "Poll", "Subagent", "Other I/O"]) {
       assert.ok(html.includes(label), `expected HTML to include ${label}`);
     }
+    assert.match(html, /width:0%/);
+    assert.match(html, /<span class="bar-val">n\/a<\/span>/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+
+  const emptyPhase = { sampleCount: 0, medianActiveSec: null, bucketMediansSec: null };
+  const populatedPhase = {
+    sampleCount: 3,
+    medianActiveSec: 35,
+    bucketMediansSec: { modelSec: 20, buildTestSec: 10, pollSec: 0, subagentSec: 5, ioOtherSec: null },
+  };
+  const emptyBucket = {
+    count: 0, uniqueSessions: 0, medianProdLines: null, medianNanoAiu: null,
+    meanModelCalls: null, medianDuplicateReadRate: null, medianActiveSec: null,
+    dominantBottleneck: null, dominantBottleneckShare: null, medianParallelism: null,
+    phaseTiming: { beforePr: emptyPhase, prOpen: emptyPhase, afterMerge: emptyPhase },
+  };
+  const richHtml = formatHtmlReport({
+    repo: "org/repo",
+    mergedPrCount: 3,
+    prsTruncated: false,
+    window: { maturityDays: 14 },
+    durability: { codeSurvival: { rate: 1, survivingLines: 10, addedLines: 10, status: "ok" }, fixupStatus: "ok", fixupPrCount: 0 },
+    verification: { rate: 1, verifiedCount: 3, status: "ok" },
+    autonomy: { firstPushGreenRate: 1, firstPushGreenCount: 3, commitInfoCount: 3, ownerRepeatMessages: 0, status: "ok", sharedSessions: [], unmatchedPrNumbers: [] },
+    durableFirstPassYield: { rate: 1, passedCount: 3, eligibleCount: 3, status: "ok" },
+    routeBuckets: {
+      trivial: { ...emptyBucket, count: 3, uniqueSessions: 2, phaseTiming: { beforePr: populatedPhase, prOpen: emptyPhase, afterMerge: emptyPhase } },
+      small: emptyBucket,
+      "multi-task": emptyBucket,
+    },
+  });
+  assert.match(richHtml, /Model<\/span><div class="bar-track"><div class="bar-fill" style="width:100%"><\/div><\/div><span class="bar-val">20\.0s<\/span>/);
+  assert.match(richHtml, /Build\/test<\/span><div class="bar-track"><div class="bar-fill" style="width:50%"><\/div><\/div><span class="bar-val">10\.0s<\/span>/);
+  assert.match(richHtml, /Poll<\/span><div class="bar-track"><div class="bar-fill" style="width:0%"><\/div><\/div><span class="bar-val">0\.0s<\/span>/);
+  assert.match(richHtml, /Subagent<\/span><div class="bar-track"><div class="bar-fill" style="width:25%"><\/div><\/div><span class="bar-val">5\.0s<\/span>/);
+  assert.match(richHtml, /Other I\/O<\/span><div class="bar-track"><div class="bar-fill" style="width:0%"><\/div><\/div><span class="bar-val">n\/a<\/span>/);
+});
+
+test("reports move-adjusted perPrMoveStats and medianNonMovedProdLines while preserving medianProdLines and Markdown columns", () => {
+  const repoDir = initGitRepo();
+  try {
+    const movedBody = Array.from({ length: 40 }, (_, i) => `export const orderRule${i} = ${i * 5 + 1};`);
+    writeFileSync(
+      join(repoDir, "src/OrderCoordinator.js"),
+      ["export const keepCoordinator = true;", ...movedBody, ""].join("\n"),
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed coordinator"]);
+
+    // PR #101: move 40 lines to src/OrderRules.js + 10 glue lines in src/OrderCoordinator.js (raw prodLines = 90, moved = 40, nonMoved = 10)
+    const glueLines = Array.from({ length: 10 }, (_, i) => `export const delegateOrderRule${i} = () => ${i};`);
+    writeFileSync(
+      join(repoDir, "src/OrderCoordinator.js"),
+      ["export const keepCoordinator = true;", ...glueLines, ""].join("\n"),
+    );
+    writeFileSync(join(repoDir, "src/OrderRules.js"), [...movedBody, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "refactor: extract order rules"]);
+    const sha101 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // PR #102: add 30 net-new lines in src/NewFeature.js (raw prodLines = 30, moved = 0, nonMoved = 30)
+    const netNewLines = Array.from({ length: 30 }, (_, i) => `export const featureFlag${i} = ${i + 1};`);
+    writeFileSync(join(repoDir, "src/NewFeature.js"), [...netNewLines, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: add feature flags"]);
+    const sha102 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const prs = [
+      {
+        number: 101,
+        title: "refactor: extract order rules",
+        mergedAt: "2026-12-20T10:00:00Z",
+        createdAt: "2026-12-20T09:00:00Z",
+        mergeCommit: { oid: sha101 },
+        headRefOid: sha101,
+        body: "",
+        files: [
+          { path: "src/OrderCoordinator.js", additions: 10, deletions: 40 },
+          { path: "src/OrderRules.js", additions: 40, deletions: 0 },
+        ],
+        commits: [{ committedDate: "2026-12-20T08:55:00Z" }],
+      },
+      {
+        number: 102,
+        title: "feat: add feature flags",
+        mergedAt: "2026-12-21T10:00:00Z",
+        createdAt: "2026-12-21T09:00:00Z",
+        mergeCommit: { oid: sha102 },
+        headRefOid: sha102,
+        body: "",
+        files: [{ path: "src/NewFeature.js", additions: 30, deletions: 0 }],
+        commits: [{ committedDate: "2026-12-21T08:55:00Z" }],
+      },
+    ];
+
+    const withGit = collectMetrics({
+      repo: "owner/repo",
+      prs,
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.equal(withGit.medianProdLines, 60);
+    assert.equal(withGit.medianNonMovedProdLines, 20);
+    assert.equal(withGit.routeBuckets.small.medianProdLines, 60);
+    assert.equal(withGit.routeBuckets.small.medianNonMovedProdLines, 20);
+    assert.deepEqual(withGit.perPrMoveStats, [
+      { number: 101, prodLines: 90, movedProdLines: 40, nonMovedProdLines: 10 },
+      { number: 102, prodLines: 30, movedProdLines: 0, nonMovedProdLines: 30 },
+    ]);
+
+    const md = formatMarkdownReport(withGit);
+    assert.match(md, /\| Task route \| PRs \| Unique sessions \| Median prod lines \| Median `totalNanoAiu` \|/);
+
+    const withoutGit = collectMetrics({
+      repo: "owner/repo",
+      prs,
+      checkoutDir: null,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.equal(withoutGit.medianProdLines, 60);
+    assert.equal(withoutGit.medianNonMovedProdLines, null);
+    assert.equal(withoutGit.routeBuckets.small.medianNonMovedProdLines, null);
+    assert.equal(withoutGit.routeBuckets.small.coverage, "partial");
+    assert.ok(withoutGit.routeBuckets.small.unknownBecause.includes("checkout_unavailable"));
+    assert.deepEqual(withoutGit.perPrMoveStats, [
+      { number: 101, prodLines: 90, movedProdLines: null, nonMovedProdLines: null },
+      { number: 102, prodLines: 30, movedProdLines: null, nonMovedProdLines: null },
+    ]);
+
+    // >120 prodLines refactor without plan still routes to multi-task, and shallow clone records shallow_clone
+    const bigMoveLines = Array.from({ length: 70 }, (_, i) => `  const bigStep${i} = ${i};`);
+    writeFileSync(join(repoDir, "src/BigLegacy.js"), ["export function big() {", ...bigMoveLines, "}", ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed big legacy"]);
+    git(repoDir, ["checkout", "-b", "refactor/big-move"]);
+    writeFileSync(join(repoDir, "src/BigLegacy.js"), "export { big } from './BigExtracted.js';\n");
+    writeFileSync(join(repoDir, "src/BigExtracted.js"), ["export function big() {", ...bigMoveLines, "}", ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "extract BigExtracted"]);
+    const bigHeadSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["checkout", "main"]);
+    git(repoDir, ["merge", "--no-ff", "refactor/big-move", "-m", "Merge big move"]);
+    const bigMergeSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const shallowDir = makeTempDir("shallow-move-metrics");
+    try {
+      git(shallowDir, ["clone", "--depth", "1", `file://${repoDir}`, "repo"]);
+      const shallowRepo = join(shallowDir, "repo");
+      const shallowRep = collectMetrics({
+        repo: "owner/repo",
+        prs: [{
+          number: 103,
+          title: "refactor: extract BigExtracted",
+          state: "MERGED",
+          createdAt: "2026-12-21T11:00:00Z",
+          mergedAt: "2026-12-21T12:00:00Z",
+          headRefOid: bigHeadSha,
+          mergeCommit: { oid: bigMergeSha },
+          body: "",
+          files: [
+            { path: "src/BigLegacy.js", additions: 1, deletions: 72 },
+            { path: "src/BigExtracted.js", additions: 72, deletions: 0 },
+          ],
+          commits: [{ committedDate: "2026-12-21T10:55:00Z" }],
+        }],
+        checkoutDir: shallowRepo,
+        from: "2026-12-19T00:00:00Z",
+        to: "2026-12-22T00:00:00Z",
+        nowMs: Date.parse("2026-12-22T00:00:00Z"),
+      });
+      assert.equal(shallowRep.routeBuckets["multi-task"].count, 1);
+      assert.equal(shallowRep.routeBuckets["multi-task"].coverage, "partial");
+      assert.ok(shallowRep.routeBuckets["multi-task"].unknownBecause.includes("shallow_clone"));
+    } finally {
+      rmSync(shallowDir, { recursive: true, force: true });
+    }
+
+    // Pure file rename (GitHub files API reports additions: 0, deletions: 0) still computes movedProdLines via --no-renames
+    writeFileSync(join(repoDir, "src/RenameSource.js"), "export const r1 = 1;\nexport const r2 = 2;\nexport const r3 = 3;\nexport const r4 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed rename source"]);
+    const preRenameSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["mv", "src/RenameSource.js", "src/RenameDest.js"]);
+    git(repoDir, ["commit", "-m", "refactor: pure file rename"]);
+    const renameSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Multi-commit rebase-merge (2 linear commits on main, mergeCommit = tip) diffs across all 2 commits, not just tip^1..tip
+    writeFileSync(join(repoDir, "src/RebasePart1.js"), "export const p1 = 1;\nexport const p2 = 2;\nexport const p3 = 3;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: rebase commit 1"]);
+    const rbCommit1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/RebasePart2.js"), "export const q1 = 10;\nexport const q2 = 20;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: rebase commit 2"]);
+    const rbCommit2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const renameAndRebaseRep = collectMetrics({
+      repo: "owner/repo",
+      prs: [
+        {
+          number: 104,
+          title: "refactor: pure file rename",
+          createdAt: "2026-12-21T13:00:00Z",
+          mergedAt: "2026-12-21T13:10:00Z",
+          baseRefOid: preRenameSha,
+          headRefOid: renameSha,
+          mergeCommit: { oid: renameSha },
+          body: "",
+          files: [{ path: "src/RenameDest.js", additions: 0, deletions: 0 }],
+          commits: [{ oid: renameSha, committedDate: "2026-12-21T13:05:00Z" }],
+        },
+        {
+          number: 105,
+          title: "feat: two-commit rebase merge",
+          createdAt: "2026-12-21T14:00:00Z",
+          mergedAt: "2026-12-21T14:10:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+            { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+          ],
+        },
+        {
+          number: 106,
+          title: "feat: multi-commit PR without mergeCommit uses baseRefOid",
+          createdAt: "2026-12-21T14:20:00Z",
+          mergedAt: "2026-12-21T14:30:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: null,
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+            { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+          ],
+        },
+      ],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(renameAndRebaseRep.perPrMoveStats, [
+      { number: 104, prodLines: 0, movedProdLines: 4, nonMovedProdLines: 0 },
+      { number: 105, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+      { number: 106, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+    ]);
+
+    // Ambiguous multi-commit headRefOid fallback without baseRefOid marks pr_range_unknown and nulls nonMovedProdLines instead of diffing only tip^1..tip
+    const unknownRangeRep = collectMetrics({
+      repo: "owner/repo",
+      prs: [{
+        number: 107,
+        title: "feat: multi-commit PR without mergeCommit or baseRefOid",
+        createdAt: "2026-12-21T15:00:00Z",
+        mergedAt: "2026-12-21T15:10:00Z",
+        headRefOid: rbCommit2,
+        mergeCommit: null,
+        body: "",
+        files: [
+          { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+          { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+        ],
+        commits: [
+          { oid: rbCommit1, committedDate: "2026-12-21T14:02:00Z" },
+          { oid: rbCommit2, committedDate: "2026-12-21T14:05:00Z" },
+        ],
+      }],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(unknownRangeRep.perPrMoveStats, [
+      { number: 107, prodLines: 5, movedProdLines: null, nonMovedProdLines: null },
+    ]);
+    assert.equal(unknownRangeRep.medianNonMovedProdLines, null);
+    assert.ok(unknownRangeRep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
+
+    // SJ-1 regressions:
+    // (1) 2-commit PR squash-merged after 1 unrelated main commit where baseRefOid === m~2 must diff m^1..m, not m~2..m
+    const unrelatedMoved = Array.from({ length: 15 }, (_, i) => `export const mainMove${i} = ${i * 3};`);
+    writeFileSync(join(repoDir, "src/MainLegacy.js"), [...unrelatedMoved, ""].join("\n"));
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed main legacy"]);
+    const squashBaseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    git(repoDir, ["checkout", "-b", "feat/two-commit-squash"]);
+    writeFileSync(join(repoDir, "src/SquashA.js"), "export const sa1 = 1;\nexport const sa2 = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "squash branch commit 1"]);
+    const sqBranch1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/SquashB.js"), "export const sb1 = 3;\nexport const sb2 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "squash branch commit 2"]);
+    const sqBranch2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Meanwhile on main: 1 unrelated commit moves 15 lines from MainLegacy.js -> MainExtracted.js
+    git(repoDir, ["checkout", "main"]);
+    rmSync(join(repoDir, "src/MainLegacy.js"));
+    writeFileSync(join(repoDir, "src/MainExtracted.js"), [...unrelatedMoved, ""].join("\n"));
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: unrelated main move"]);
+
+    // Squash-merge the 2-commit PR onto main as 1 commit (so squashMergeSha~2 === squashBaseSha!)
+    writeFileSync(join(repoDir, "src/SquashA.js"), "export const sa1 = 1;\nexport const sa2 = 2;\n");
+    writeFileSync(join(repoDir, "src/SquashB.js"), "export const sb1 = 3;\nexport const sb2 = 4;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: two-commit squash (#108)"]);
+    const squashMergeSha = git(repoDir, ["rev-parse", "HEAD"]);
+    assert.equal(git(repoDir, ["rev-parse", `${squashMergeSha}~2`]), squashBaseSha);
+
+    git(repoDir, ["commit", "--allow-empty", "-m", "chore: empty first commit"]);
+    const ffEmpty1 = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/UpperCaseOid.js"), "export const u1 = 1;\nexport const u2 = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat: second commit with uppercase abbreviated OIDs (#111)"]);
+    const ffUpper2 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const sj1Rep = collectMetrics({
+      repo: "owner/repo",
+      prs: [
+        {
+          // (1) Squash merge after 1 main commit where baseRefOid === m~2 (40-char lowercase): must NOT sweep unrelated main move!
+          number: 108,
+          title: "feat: two-commit squash",
+          createdAt: "2026-12-21T16:00:00Z",
+          mergedAt: "2026-12-21T16:10:00Z",
+          baseRefOid: squashBaseSha,
+          headRefOid: sqBranch2,
+          mergeCommit: { oid: squashMergeSha },
+          body: "",
+          files: [
+            { path: "src/SquashA.js", additions: 2, deletions: 0 },
+            { path: "src/SquashB.js", additions: 2, deletions: 0 },
+          ],
+          commits: [
+            { oid: sqBranch1, committedDate: "2026-12-21T15:50:00Z" },
+            { oid: sqBranch2, committedDate: "2026-12-21T15:55:00Z" },
+          ],
+        },
+        {
+          // (2a) Multi-commit linear PR with commits: null + baseRefOid resolves full 2-commit range via matchesPrFiles
+          number: 109,
+          title: "feat: forge-provider linear PR with null commits and baseRefOid",
+          createdAt: "2026-12-21T16:20:00Z",
+          mergedAt: "2026-12-21T16:30:00Z",
+          baseRefOid: renameSha,
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: null,
+        },
+        {
+          // (2b) Multi-commit linear PR with commits: [] and no baseRefOid reports pr_range_unknown instead of diffing m^1..m
+          number: 110,
+          title: "feat: linear PR with empty commits and no baseRefOid",
+          createdAt: "2026-12-21T16:40:00Z",
+          mergedAt: "2026-12-21T16:50:00Z",
+          headRefOid: rbCommit2,
+          mergeCommit: { oid: rbCommit2 },
+          body: "",
+          files: [
+            { path: "src/RebasePart1.js", additions: 3, deletions: 0 },
+            { path: "src/RebasePart2.js", additions: 2, deletions: 0 },
+          ],
+          commits: [],
+        },
+        {
+          // (3) Abbreviated uppercase SHA_RE OIDs on a 2-commit FF PR where commit 1 is empty (so m1 and mn both match files; only canonical OID ancestry resolves!)
+          number: 111,
+          title: "feat: uppercase abbreviated OIDs on 2-commit FF merge",
+          createdAt: "2026-12-21T16:52:00Z",
+          mergedAt: "2026-12-21T16:55:00Z",
+          headRefOid: ffUpper2.slice(0, 10).toUpperCase(),
+          mergeCommit: { oid: ffUpper2.slice(0, 10).toUpperCase() },
+          body: "",
+          files: [{ path: "src/UpperCaseOid.js", additions: 2, deletions: 0 }],
+          commits: [
+            { oid: ffEmpty1.slice(0, 10).toUpperCase(), committedDate: "2026-12-21T16:53:00Z" },
+            { oid: ffUpper2.slice(0, 10).toUpperCase(), committedDate: "2026-12-21T16:54:00Z" },
+          ],
+        },
+      ],
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(sj1Rep.perPrMoveStats, [
+      { number: 108, prodLines: 4, movedProdLines: 0, nonMovedProdLines: 4 },
+      { number: 109, prodLines: 5, movedProdLines: 0, nonMovedProdLines: 5 },
+      { number: 110, prodLines: 5, movedProdLines: null, nonMovedProdLines: null },
+      { number: 111, prodLines: 2, movedProdLines: 0, nonMovedProdLines: 2 },
+    ]);
+    assert.ok(sj1Rep.routeBuckets.small.unknownBecause.includes("pr_range_unknown"));
+
+    // Round-2 regressions:
+    // (a) Exact 0/0 rename from src/ -> docs/ keeps legacy prodLines = 0, computes nonMovedProdLines = 6 from local diff,
+    //     and without git checkout does NOT infer 0 when changeType is RENAMED or omitted.
+    // (b) >100-file PR (filesTruncated: true, prodLines = null) still computes movedProdLines & nonMovedProdLines when local git range resolves.
+    assert.equal(isProductionPath("src/TEST_orders.py"), true);
+    assert.equal(isProductionPath("src/test_orders.py"), false);
+
+    const r2Base = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src/LegacyMovedToDocs.js"), Array.from({ length: 6 }, (_, i) => `export const legacy${i} = ${i};`).join("\n") + "\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed legacy file"]);
+    const seedSha = git(repoDir, ["rev-parse", "HEAD"]);
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    git(repoDir, ["mv", "src/LegacyMovedToDocs.js", "docs/LegacyMovedToDocs.js"]);
+    git(repoDir, ["commit", "-m", "rename src to docs"]);
+    const renameToDocsSha = git(repoDir, ["rev-parse", "HEAD"]);
+    void r2Base;
+
+    const r2Prs = [
+      {
+        number: 112,
+        title: "chore: move legacy file into docs",
+        createdAt: "2026-12-21T17:00:00Z",
+        mergedAt: "2026-12-21T17:05:00Z",
+        baseRefOid: seedSha,
+        headRefOid: renameToDocsSha,
+        mergeCommit: { oid: renameToDocsSha },
+        body: "",
+        files: [{ path: "docs/LegacyMovedToDocs.js", additions: 0, deletions: 0, changeType: "RENAMED" }],
+        commitsTotalCount: 1,
+        commits: [{ oid: renameToDocsSha, committedDate: "2026-12-21T17:01:00Z" }],
+      },
+      {
+        number: 113,
+        title: "refactor: >100-file truncated list with local git range",
+        createdAt: "2026-12-21T17:10:00Z",
+        mergedAt: "2026-12-21T17:15:00Z",
+        headRefOid: sha101,
+        mergeCommit: { oid: sha101 },
+        body: "",
+        filesTruncated: true,
+        files: [],
+        commitsTotalCount: 1,
+        commits: [{ oid: sha101, committedDate: "2026-12-21T17:11:00Z" }],
+      },
+    ];
+
+    const r2WithGit = collectMetrics({
+      repo: "org/app",
+      prs: r2Prs,
+      checkoutDir: repoDir,
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(r2WithGit.perPrMoveStats, [
+      { number: 112, prodLines: 0, movedProdLines: 0, nonMovedProdLines: 6 },
+      { number: 113, prodLines: null, movedProdLines: 40, nonMovedProdLines: 10 },
+    ]);
+
+    const r2NoGit = collectMetrics({
+      repo: "org/app",
+      prs: [
+        r2Prs[0],
+        {
+          number: 114,
+          title: "docs: in-place README update",
+          createdAt: "2026-12-21T17:20:00Z",
+          mergedAt: "2026-12-21T17:25:00Z",
+          body: "",
+          files: [{ path: "README.md", additions: 2, deletions: 1, changeType: "MODIFIED" }],
+          commits: [],
+        },
+      ],
+      from: "2026-12-19T00:00:00Z",
+      to: "2026-12-22T00:00:00Z",
+      nowMs: Date.parse("2026-12-22T00:00:00Z"),
+    });
+    assert.deepEqual(r2NoGit.perPrMoveStats, [
+      { number: 112, prodLines: 0, movedProdLines: null, nonMovedProdLines: null },
+      { number: 114, prodLines: 0, movedProdLines: 0, nonMovedProdLines: 0 },
+    ]);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });
 

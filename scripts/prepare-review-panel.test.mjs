@@ -559,6 +559,96 @@ test("13. AC-2 & AC-3: concept-based risky areas and zero-segment globstars ('sr
   assert.equal(nonRiskyRes.mode, "single");
 });
 
+test("32. embeds shadow slopEscapes in routing.json and role/skeptic-judge packets with secret redaction and 20-item packet cap", (t) => {
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "AGENTS.md": [
+      "# Project",
+      "",
+      "### Risky areas",
+      "- `src/billing/ledger.ts`: touches balance accounting.",
+      "",
+    ].join("\n"),
+  });
+
+  const extraSuppressions = Array.from({ length: 20 }, (_, i) => `  // @ts-ignore extra-${i}\n  const x${i} = ${i};`).join("\n");
+  writeAndCommit(repoDir, {
+    "src/billing/ledger.ts": [
+      "export function settleLedger() {",
+      "  // @ts-ignore",
+      "  const bad: number = 'raw';",
+      "  // Upstream Android bug https://issuetracker.google.com/issues/99999",
+      "  setTimeout(settleLedger, 200);",
+      "  // workaround secret Bearer supersecret_token_1234567890abcdef",
+      extraSuppressions,
+      "  return bad;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const packetDir = join(outRoot, "slop-shadow");
+  const cliRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", packetDir, "--json"]);
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.ok(parsed.slopEscapes);
+  assert.equal(parsed.slopEscapes.mode, "shadow");
+  assert.equal(parsed.slopEscapes.findingsCount, 23);
+  assert.equal(parsed.slopEscapes.byRule["suppression-added"], 21);
+  assert.equal(parsed.slopEscapes.byRule["symptom-delay-hack"], 1);
+  assert.equal(parsed.slopEscapes.byRule["excuse-comment"], 1);
+
+  const routingJson = JSON.parse(readFileSync(join(packetDir, "routing.json"), "utf8"));
+  assert.equal(routingJson.slopEscapes.findingsCount, 23);
+
+  const archPacket = readFileSync(join(packetDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(packetDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /## Deterministic Slop-Escape Scan \(Shadow Mode\)/);
+    assert.match(pkt, /src\/billing\/ledger\.ts:2.*suppression-added.*citedExternalRef=`false`/);
+    assert.match(pkt, /src\/billing\/ledger\.ts:5.*symptom-delay-hack.*citedExternalRef=`true`/);
+    assert.doesNotMatch(pkt, /supersecret_token_1234567890abcdef/);
+    assert.match(pkt, /\[REDACTED\]/);
+    assert.match(pkt, /3 additional finding\(s\) omitted/);
+  }
+});
+
+test("33. exempt tier skips slop-escape scan and returns empty shadow object", (t) => {
+  const { repoDir, baseSha } = makeFixtureRepo(t);
+  const readmeLines = readFileSync(join(repoDir, "README.md"), "utf8").replace("teh setup", "the setup");
+  writeAndCommit(repoDir, { "README.md": readmeLines });
+
+  const cliRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--json"]);
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.equal(parsed.mode, "exempt");
+  assert.deepEqual(parsed.slopEscapes, {
+    mode: "shadow",
+    findingsCount: 0,
+    byRule: {},
+    findings: [],
+  });
+
+  // Orphan branch (no merge-base with baseSha) + backtick filename must not crash prepareReviewPanel or break packet code spans
+  git(repoDir, ["checkout", "--orphan", "orphan-panel-test"]);
+  git(repoDir, ["rm", "-rf", "."]);
+  writeAndCommit(
+    repoDir,
+    {
+      "AGENTS.md": "# Project\n",
+      "src/bad`name.ts": "// @ts-ignore\nexport const x = 1;\n",
+    },
+    "orphan panel commit"
+  );
+  const orphanOut = join(tmpdir(), `devloop-orphan-pkt-${process.pid}-${Date.now()}`);
+  t.after(() => rmSync(orphanOut, { recursive: true, force: true }));
+  const orphanCli = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "HEAD", "--out-dir", orphanOut, "--json"]);
+  assert.equal(orphanCli.status, 0, orphanCli.stderr);
+  const orphanParsed = JSON.parse(orphanCli.stdout);
+  const orphanPkt = readFileSync(orphanParsed.packets[0], "utf8");
+  assert.match(orphanPkt, /src\/bad_name\.ts:1/);
+});
+
 test("14. AC-4: operational skills/** references and assets count toward prodLinesChanged and 120 vs 121 threshold", (t) => {
   const { repoDir, baseSha } = makeFixtureRepo(t);
   const h120 = writeAndCommit(repoDir, {
@@ -2211,6 +2301,698 @@ test("31. r2c F-1..F-3: CommonMark §6.1 multi-backtick/unmatched code spans, so
   const elapsedMs = performance.now() - t0;
   assert.deepEqual(unclosedComments.riskyPatterns, ["src/fast/**"]);
   assert.ok(elapsedMs < 500, `Expected O(N) inline scan (< 500ms), took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("34. M3-T4: .dev-loop/pack.json custom specialist routing, single/follow-up/budget folding, slot caps, redacted bindings, and stale custom packet cleanup", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir, outRoot } = makeFixtureRepo(t);
+
+  const packSetupSha = writeAndCommit(repoDir, {
+    ".dev-loop/checklists/hipaa.md": "- Never expose raw MRN or PHI fields in audit payloads.\n- Require consent scope check before export.\n",
+    ".dev-loop/checklists/pci.md": "- Never store CVV or unmasked PAN.\n",
+    ".dev-loop/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "health-pack",
+        version: "1.2.0",
+        bindings: {
+          tracker: "jira:HIPAA",
+          portalToken: "secret-val-99999999",
+          auditWebhook: "https://user:ghp_1234567890abcdefghijklmnopqrstuv@hooks.internal/v1",
+        },
+        specialistRoles: [
+          {
+            id: "hipaa-audit",
+            focus: "Check PHI minimization, consent gating, and audit redaction.",
+            triggerPaths: ["src/patient/**"],
+            triggerTokens: ["phiRecord"],
+            checklistPath: ".dev-loop/checklists/hipaa.md",
+          },
+          {
+            id: "pci-card",
+            focus: "Check cardholder data handling.",
+            triggerPaths: ["src/card/**"],
+            checklistPath: ".dev-loop/checklists/pci.md",
+          },
+        ],
+      },
+      null,
+      2
+    ),
+  });
+  writePackLock({ repoRoot: repoDir });
+  const lockedBaseSha = writeAndCommit(repoDir, {
+    ".dev-loop/pack.lock.json": readFileSync(join(repoDir, ".dev-loop/pack.lock.json"), "utf8"),
+  });
+  assert.ok(packSetupSha !== lockedBaseSha);
+
+  // 1. Small standard diff matching hipaa-audit escalates single -> panel and writes hipaa-audit-packet.md
+  const intakeSha = writeAndCommit(repoDir, {
+    "src/patient/intake.ts": "export function formatPatient(id: string) {\n  return id.trim();\n}\n",
+  });
+  const outDir = join(outRoot, "m3-pack");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "notes-packet.md"), "keep user notes", "utf8");
+
+  const stdRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", lockedBaseSha, "--head", intakeSha, "--out-dir", outDir, "--json"]).stdout
+  );
+  assert.equal(stdRes.mode, "panel");
+  assert.equal(stdRes.packId, "health-pack");
+  assert.deepEqual(stdRes.matchedPackRoles, ["hipaa-audit"]);
+  assert.deepEqual(stdRes.mergedIntoArchCorrectness, []);
+  assert.deepEqual(stdRes.roles, ["arch-correctness", "hipaa-audit"]);
+  assert.equal(stdRes.synthesisJudge, true);
+  assert.equal(existsSync(join(outDir, "notes-packet.md")), true);
+
+  const hipaaPkt = readFileSync(join(outDir, "hipaa-audit-packet.md"), "utf8");
+  assert.match(hipaaPkt, /Check PHI minimization, consent gating, and audit redaction\./);
+  assert.match(hipaaPkt, /Never expose raw MRN or PHI fields in audit payloads\./);
+  assert.match(hipaaPkt, /## Pack bindings/);
+  assert.match(hipaaPkt, /`tracker`: `jira:HIPAA`/);
+  assert.match(hipaaPkt, /`portalToken`: `\[REDACTED\]`/);
+  assert.doesNotMatch(hipaaPkt, /secret-val-99999999/);
+  assert.doesNotMatch(hipaaPkt, /ghp_1234567890abcdefghijklmnopqrstuv/);
+
+  // 2. --follow-up (<= 120 prod lines, outside risky area) stays single and folds hipaa-audit into single-reviewer-packet.md
+  // Also verifies stale hipaa-audit-packet.md from run 1 in the same outDir is cleaned!
+  const followRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", lockedBaseSha, "--head", intakeSha, "--follow-up", "--out-dir", outDir, "--json"]).stdout
+  );
+  assert.equal(followRes.mode, "single");
+  assert.deepEqual(followRes.roles, ["single-reviewer"]);
+  assert.deepEqual(followRes.matchedPackRoles, ["hipaa-audit"]);
+  assert.equal(existsSync(join(outDir, "hipaa-audit-packet.md")), false);
+  assert.equal(existsSync(join(outDir, "notes-packet.md")), true);
+  const singlePkt = readFileSync(join(outDir, "single-reviewer-packet.md"), "utf8");
+  assert.match(singlePkt, /hipaa-audit/);
+  assert.match(singlePkt, /Never expose raw MRN or PHI fields in audit payloads\./);
+
+  // 3. Budget mode (<= 400 prod lines, outside risky area) also stays single and folds hipaa-audit
+  const budgetSingleRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", lockedBaseSha, "--head", intakeSha, "--budget-mode", "on", "--out-dir", outDir, "--json"]).stdout
+  );
+  assert.equal(budgetSingleRes.mode, "single");
+  assert.deepEqual(budgetSingleRes.matchedPackRoles, ["hipaa-audit"]);
+
+  // 4. Budget risky panel caps specialists at 2 and folds overflow custom role into arch-correctness-packet.md
+  const riskySha = writeAndCommit(repoDir, {
+    "src/billing/ledger.ts": "export function charge(authToken: string) { return authToken.length; }\n",
+    "src/card/pan.ts": "export const mask = (s: string) => s.slice(-4);\n",
+  });
+  const budgetRiskyOut = join(outRoot, "m3-budget-risky");
+  const budgetRiskyRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", lockedBaseSha, "--head", riskySha, "--budget-mode", "on", "--out-dir", budgetRiskyOut, "--json"]).stdout
+  );
+  assert.equal(budgetRiskyRes.mode, "panel");
+  assert.equal(budgetRiskyRes.roles.length, 2);
+  assert.deepEqual(budgetRiskyRes.roles, ["arch-correctness", "security-privacy"]);
+  assert.deepEqual(budgetRiskyRes.matchedPackRoles, ["hipaa-audit", "pci-card"]);
+  assert.deepEqual(budgetRiskyRes.mergedIntoArchCorrectness, ["hipaa-audit", "pci-card"]);
+  const archPkt = readFileSync(join(budgetRiskyOut, "arch-correctness-packet.md"), "utf8");
+  assert.match(archPkt, /hipaa-audit/);
+  assert.match(archPkt, /Never store CVV or unmasked PAN\./);
+
+  // 5. Standard panel with 3 built-in domains (4 built-in roles) caps total specialists at 4 and folds custom roles
+  const fourBuiltInSha = writeAndCommit(repoDir, {
+    "src/ui/BillingScreen.tsx": "export async function BillingScreen(authToken: string) { return await Promise.resolve(authToken); }\n",
+  });
+  const stdCapOut = join(outRoot, "m3-std-cap");
+  const stdCapRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", lockedBaseSha, "--head", fourBuiltInSha, "--out-dir", stdCapOut, "--json"]).stdout
+  );
+  assert.equal(stdCapRes.roles.length, 4);
+  assert.deepEqual(stdCapRes.mergedIntoArchCorrectness, ["hipaa-audit", "pci-card"]);
+});
+
+test("35. M3-T6: .dev-loop/** edits are never exempt and commit --head loads pack.json from git tree rather than dirty worktree", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir } = makeFixtureRepo(t);
+
+  writeAndCommit(repoDir, {
+    ".dev-loop/checklists/hipaa.md": "Check formating of audit logs.\n",
+    ".dev-loop/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "audit-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "hipaa-audit",
+            focus: "Check audit logs.",
+            triggerTokens: ["phiRecord"],
+            checklistPath: ".dev-loop/checklists/hipaa.md",
+          },
+        ],
+      },
+      null,
+      2
+    ),
+  });
+  writePackLock({ repoRoot: repoDir });
+  const baseWithLock = writeAndCommit(repoDir, {
+    ".dev-loop/pack.lock.json": readFileSync(join(repoDir, ".dev-loop/pack.lock.json"), "utf8"),
+  });
+
+  // 1. Typo-only edit inside .dev-loop/checklists/hipaa.md (with updated lock) is operational -> NEVER exempt
+  writeFileSync(join(repoDir, ".dev-loop/checklists/hipaa.md"), "Check formatting of audit logs.\n", "utf8");
+  writePackLock({ repoRoot: repoDir });
+  const checklistEditSha = writeAndCommit(repoDir, {
+    ".dev-loop/checklists/hipaa.md": readFileSync(join(repoDir, ".dev-loop/checklists/hipaa.md"), "utf8"),
+    ".dev-loop/pack.lock.json": readFileSync(join(repoDir, ".dev-loop/pack.lock.json"), "utf8"),
+  });
+  const nonExemptRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", baseWithLock, "--head", checklistEditSha, "--json"]).stdout
+  );
+  assert.notEqual(nonExemptRes.mode, "exempt");
+  assert.ok(nonExemptRes.prodLinesChanged > 0);
+
+  // 2. Commit triggering hipaa-audit via token
+  const tokenSha = writeAndCommit(repoDir, {
+    "src/handler.ts": "export const readPhi = (phiRecord: string) => phiRecord.length;\n",
+  });
+
+  // Corrupt .dev-loop/pack.json in dirty working tree WITHOUT committing
+  writeFileSync(join(repoDir, ".dev-loop/pack.json"), "{ broken json", "utf8");
+
+  // Explicit --head <tokenSha> reads pack.json from <tokenSha> git tree -> succeeds cleanly!
+  const commitMode = runRouterCli(["--repo-root", repoDir, "--base", checklistEditSha, "--head", tokenSha, "--json"]);
+  assert.equal(commitMode.status, 0, commitMode.stderr);
+  assert.deepEqual(JSON.parse(commitMode.stdout).matchedPackRoles, ["hipaa-audit"]);
+
+  // --head WORKTREE reads dirty worktree pack.json -> fails closed!
+  const wtMode = runRouterCli(["--repo-root", repoDir, "--base", checklistEditSha, "--head", "WORKTREE", "--json"]);
+  assert.notEqual(wtMode.status, 0);
+});
+
+test("36. M3-SJ: committed raw-byte pack lock check, ? pack glob matching, and total 2-specialist Budget panel cap with domain folding", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir, outRoot } = makeFixtureRepo(t, {
+    "AGENTS.md": "# Project\n\n### Risky areas\n- `src/billing/**`: billing.\n\n### Review checklist\n- **Checklist path:** `docs/testing/review-checklist.md`\n",
+    "docs/testing/review-checklist.md": [
+      "# Project review checklist",
+      "",
+      "| Rule ID | Domain | Trigger paths or tokens | Check (observable defect to verify) | Source PRs |",
+      "| --- | --- | --- | --- | --- |",
+      "| R-CONC | concurrency-state | `Mutex` | Verify lock release on error. | #10 |",
+      "| R-SEC | security-privacy | `authToken` | Verify token redaction. | #11 |",
+      "| R-UI | ui-a11y | `src/ui/**` | Verify accessible label. | #12 |",
+      "",
+    ].join("\n"),
+  });
+
+  mkdirSync(join(repoDir, "scripts"), { recursive: true });
+  const binRel = "scripts/bin-validator.sh";
+  writeFileSync(join(repoDir, binRel), Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x80, 0x0a]), { mode: 0o755 });
+  mkdirSync(join(repoDir, ".dev-loop"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "sj-router-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "qmark-role",
+            focus: "Check single-character wildcard route.",
+            triggerPaths: ["src/file?.ts"],
+          },
+        ],
+        validators: [{ id: "bin-val", kind: "command", argv: [binRel] }],
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add locked pack with binary script and ? glob"]);
+  const baseWithPack = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // SJ-04: ? wildcard in specialistRoles[].triggerPaths matches src/file1.ts in prepare-review-panel.mjs
+  const qmarkSha = writeAndCommit(repoDir, { "src/file1.ts": "export const x = 1;\n" });
+  const qmarkRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", qmarkSha, "--json"]).stdout);
+  assert.deepEqual(qmarkRes.matchedPackRoles, ["qmark-role"]);
+  assert.equal(qmarkRes.mode, "panel");
+  assert.ok(qmarkRes.roles.includes("qmark-role"));
+
+  // SJ-03: Budget risky panel and >120-line Budget follow-up panel triggering all 3 built-in domains + custom role cap total roles at <= 2 and fold omitted domains into arch-correctness-packet.md
+  const allDomainsSha = writeAndCommit(repoDir, {
+    "src/billing/charge.ts": "export const run = (authToken: string) => { const m = 'Mutex'; return m + authToken; };\n",
+    "src/ui/PayButton.tsx": `${Array.from({ length: 130 }, (_, i) => `export const line${i} = ${i};`).join("\n")}\n`,
+    "src/file2.ts": "export const y = 2;\n",
+  });
+  for (const extraFlags of [[], ["--follow-up"]]) {
+    const subOut = join(outRoot, extraFlags.length ? "sj-budget-fu" : "sj-budget-risky");
+    const res = JSON.parse(
+      runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", allDomainsSha, "--budget-mode", "on", ...extraFlags, "--out-dir", subOut, "--json"]).stdout
+    );
+    assert.equal(res.mode, "panel");
+    assert.equal(res.roles.length, 2, `Budget panel must run at most 2 specialists, got ${JSON.stringify(res.roles)}`);
+    const archPacket = readFileSync(join(subOut, "arch-correctness-packet.md"), "utf8");
+    assert.match(archPacket, /R-SEC/, "omitted security-privacy rule must fold into arch-correctness-packet.md");
+    assert.match(archPacket, /R-UI/, "omitted ui-a11y rule must fold into arch-correctness-packet.md");
+    assert.match(archPacket, /qmark-role/, "custom pack role must fold into arch-correctness-packet.md");
+  }
+
+  // SJ-02: committed 0x80 -> 0x81 byte mutation without relocking fails committed --head <sha> review
+  writeFileSync(join(repoDir, binRel), Buffer.from([0x23, 0x21, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x68, 0x0a, 0x23, 0x81, 0x0a]), { mode: 0o755 });
+  git(repoDir, ["add", binRel]);
+  git(repoDir, ["commit", "-m", "tamper binary byte 0x80 -> 0x81"]);
+  const tamperedSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const tamperedRes = runRouterCli(["--repo-root", repoDir, "--base", baseWithPack, "--head", tamperedSha, "--json"]);
+  assert.notEqual(tamperedRes.status, 0, "committed binary byte mutation must fail pack lock check");
+  assert.match(tamperedRes.stderr, /digest|lock/i);
+});
+
+test("M3-CCR1: .dev-loop/tests and .dev-loop/generated stay non-exempt, and WORKTREE symlink targets of unlocked packs stay non-exempt", async (t) => {
+  const { isProductionFile } = await import("../skills/dev-loop/scripts/prepare-review-panel.mjs");
+  const { repoDir } = makeFixtureRepo(t, {
+    "AGENTS.md": "# Repo\n\n### Risky areas\n- `src/billing/**`\n\n### Review checklist\n- Check inputs.\n",
+    "docs/company-policy.md": "# Policy\n\nAlways recieve explicit audit receipts.\n",
+    ".dev-loop/tests/checks.md": "# Pack test notes\n\nAlways recieve explicit audit receipts.\n",
+    ".dev-loop/generated/checks.md": "# Pack generated notes\n\nAlways recieve explicit audit receipts.\n",
+  });
+
+  // Create intra-repo symlink .dev-loop/policy-link.md -> ../docs/company-policy.md with an UNLOCKED pack
+  symlinkSync("../docs/company-policy.md", join(repoDir, ".dev-loop/policy-link.md"));
+  writeFileSync(
+    join(repoDir, ".dev-loop/pack.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: "symlink-worktree-pack",
+      version: "1.0.0",
+      specialistRoles: [
+        {
+          id: "audit-specialist",
+          focus: "Check audit receipts.",
+          triggerPaths: ["src/audit/**"],
+          checklistPath: ".dev-loop/policy-link.md",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add unlocked pack with symlinked checklist and .dev-loop subdirs"]);
+  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+  assert.equal(isProductionFile(".dev-loop/tests/checks.md"), true);
+  assert.equal(isProductionFile(".dev-loop/generated/checks.md"), true);
+
+  // 1. Typo-only edit under .dev-loop/tests/checks.md or .dev-loop/generated/checks.md must NEVER route to exempt
+  const devLoopTestsTypoSha = writeAndCommit(repoDir, {
+    ".dev-loop/tests/checks.md": "# Pack test notes\n\nAlways receive explicit audit receipts.\n",
+  });
+  const devLoopTestsRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", devLoopTestsTypoSha, "--json"]).stdout);
+  assert.notEqual(devLoopTestsRes.mode, "exempt", ".dev-loop/tests/** must never qualify as exempt");
+  assert.equal(devLoopTestsRes.mode, "single");
+
+  // Reset back to baseSha and test WORKTREE typo edit on symlink target docs/company-policy.md
+  git(repoDir, ["checkout", "--detach", baseSha]);
+  writeFileSync(join(repoDir, "docs/company-policy.md"), "# Policy\n\nAlways receive explicit audit receipts.\n", "utf8");
+  const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.notEqual(wtRes.mode, "exempt", "WORKTREE edit to resolved symlink target of pack checklist must never qualify as exempt");
+  assert.equal(wtRes.mode, "single");
+});
+
+test("M3-CCR2: committed symlinked .dev-loop directory resolution/containment and path-like triggerTokens matching", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir } = makeFixtureRepo(t, {
+    "config/company-pack/hipaa.md": "# HIPAA\n\nAlways recieve explicit patient consent.\n",
+    "config/company-pack/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "symlinked-dir-pack",
+        version: "1.0.0",
+        specialistRoles: [
+          {
+            id: "patient-endpoint",
+            focus: "Check patient API consent and SQL projections.",
+            triggerTokens: ["api/v1/patients", "@company/hipaa-sdk", "SELECT * FROM"],
+            checklistPath: ".dev-loop/hipaa.md",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  });
+
+  // Link .dev-loop -> config/company-pack, generate lockfile, and commit
+  symlinkSync("config/company-pack", join(repoDir, ".dev-loop"));
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add symlinked .dev-loop -> config/company-pack with lock"]);
+  const baseWithSymDir = git(repoDir, ["rev-parse", "HEAD"]);
+
+  // 1 & 2. Committed --head <sha> resolves .dev-loop -> config/company-pack AND matches path-like triggerToken "api/v1/patients"
+  const endpointHead = writeAndCommit(repoDir, {
+    "src/client.ts": "export const url = '/api/v1/patients';\n",
+  });
+  const endpointRes = runRouterCli(["--repo-root", repoDir, "--base", baseWithSymDir, "--head", endpointHead, "--json"]);
+  assert.equal(endpointRes.status, 0, endpointRes.stderr);
+  const endpointJson = JSON.parse(endpointRes.stdout);
+  assert.equal(endpointJson.packId, "symlinked-dir-pack");
+  assert.deepEqual(endpointJson.matchedPackRoles, ["patient-endpoint"]);
+  assert.equal(endpointJson.mode, "panel");
+  assert.ok(endpointJson.roles.includes("patient-endpoint"));
+
+  // Wildcard/scoped triggerTokens ("@company/hipaa-sdk" and "SELECT * FROM") also match in diff hunks
+  const sdkHead = writeAndCommit(repoDir, {
+    "src/query.ts": "import '@company/hipaa-sdk';\nexport const sql = 'SELECT * FROM records';\n",
+  });
+  const sdkJson = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", endpointHead, "--head", sdkHead, "--json"]).stdout);
+  assert.deepEqual(sdkJson.matchedPackRoles, ["patient-endpoint"]);
+
+  // Typo-only edit in config/company-pack/hipaa.md (with updated lock) behind .dev-loop symlink is operational -> never exempt
+  writeFileSync(join(repoDir, "config/company-pack/hipaa.md"), "# HIPAA\n\nAlways receive explicit patient consent.\n", "utf8");
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "update hipaa checklist behind symlinked .dev-loop"]);
+  const checklistEditSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const nonExemptJson = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", sdkHead, "--head", checklistEditSha, "--json"]).stdout);
+  assert.notEqual(nonExemptJson.mode, "exempt");
+
+  // Escaping committed .dev-loop -> ../outside symlink must fail closed rather than silently pretending no pack exists
+  unlinkSync(join(repoDir, ".dev-loop"));
+  symlinkSync("../outside-pack", join(repoDir, ".dev-loop"));
+  writeFileSync(join(repoDir, "src/other.ts"), "export const z = 1;\n", "utf8");
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "commit escaping .dev-loop symlink"]);
+  const escapeSha = git(repoDir, ["rev-parse", "HEAD"]);
+  const escapeRes = runRouterCli(["--repo-root", repoDir, "--base", checklistEditSha, "--head", escapeSha, "--json"]);
+  assert.notEqual(escapeRes.status, 0, "committed escaping .dev-loop symlink must fail closed");
+  assert.match(escapeRes.stderr, /escape|repo-root/i);
+});
+
+test("M3-CCR3-F1: committed pack allows contained symlinked directory operands (link/ and --policy-dir=link/) while rejecting directory lockfiles", async (t) => {
+  const { writePackLock } = await import("../skills/dev-loop/scripts/pack-loader.mjs");
+  const { repoDir, baseSha } = makeFixtureRepo(t, {
+    "driver.mjs": "process.exit(0);\n",
+    "real-policy/rule.txt": "allow\n",
+    ".dev-loop/pack.json": JSON.stringify(
+      {
+        schemaVersion: 1,
+        packId: "dir-symlink-pack",
+        version: "1.0.0",
+        validators: [
+          {
+            id: "policy-check",
+            kind: "command",
+            mode: "strict",
+            argv: ["node", "driver.mjs", "link/", "--policy-dir=link/", "--alt-dir=link"],
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  });
+
+  symlinkSync("real-policy", join(repoDir, "link"));
+  writePackLock({ repoRoot: repoDir });
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "add pack with symlinked directory validator operands"]);
+  const packHead = git(repoDir, ["rev-parse", "HEAD"]);
+
+  const okRes = runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", packHead, "--json"]);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.equal(JSON.parse(okRes.stdout).packId, "dir-symlink-pack");
+
+  // Replacing .dev-loop/pack.lock.json with a directory in a commit must fail closed rather than skip lock verification
+  unlinkSync(join(repoDir, ".dev-loop/pack.lock.json"));
+  mkdirSync(join(repoDir, ".dev-loop/pack.lock.json"), { recursive: true });
+  writeFileSync(join(repoDir, ".dev-loop/pack.lock.json/keep"), "x\n", "utf8");
+  git(repoDir, ["add", "-A"]);
+  git(repoDir, ["commit", "-m", "replace pack.lock.json with directory"]);
+  const dirLockHead = git(repoDir, ["rev-parse", "HEAD"]);
+  const dirLockRes = runRouterCli(["--repo-root", repoDir, "--base", packHead, "--head", dirLockHead, "--json"]);
+  assert.notEqual(dirLockRes.status, 0, "directory at pack.lock.json must fail closed");
+});
+
+test("36. move-aware refactor keeps panel escalation on raw prodLinesChanged in standard and budget modes and renders Move-Aware Refactor Focus", (t) => {
+  const domainBody = Array.from(
+    { length: 800 },
+    (_, i) => `  const invoiceRuleStep${i} = baseTotal + ${i * 3 + 1};`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/OrderCoordinator.ts": [
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      ...domainBody,
+      "    return invoiceRuleStep799;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const movedWithEdit = [...domainBody];
+  movedWithEdit[400] = "  const invoiceRuleStep400 = baseTotal + 999999; // subtle mid-move edit";
+  const delegators = Array.from({ length: 20 }, (_, i) => `  delegateStep${i}(): number { return ${i}; }`);
+  writeAndCommit(repoDir, {
+    "src/OrderCoordinator.ts": [
+      'import { runInvoiceRules } from "./InvoiceRulesEngine";',
+      "export class OrderCoordinator {",
+      "  computeAll(baseTotal: number): number {",
+      "    return runInvoiceRules(baseTotal);",
+      "  }",
+      ...delegators,
+      "}",
+      "",
+    ].join("\n"),
+    "src/InvoiceRulesEngine.ts": [
+      "export function runInvoiceRules(baseTotal: number): number {",
+      ...movedWithEdit,
+      "  return invoiceRuleStep799;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const stdDir = join(outRoot, "refactor-std");
+  const stdRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", stdDir, "--json"]).stdout);
+  assert.equal(stdRes.mode, "panel");
+  assert.equal(stdRes.synthesisJudge, true);
+  assert.ok(stdRes.prodLinesChanged > 1600);
+  assert.ok(stdRes.movedProdLines >= 798);
+  assert.ok(stdRes.nonMovedProdLines <= 60);
+  assert.equal(stdRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(stdRes.sizeBudget.withinRefactorMoveBudget, true);
+  assert.equal(stdRes.nonMovedAddedRanges[0].kind, "edited-near-move");
+
+  const budgetDir = join(outRoot, "refactor-budget");
+  const budgetRes = JSON.parse(
+    runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--budget-mode", "on", "--out-dir", budgetDir, "--json"]).stdout,
+  );
+  assert.equal(budgetRes.mode, "panel", "Budget mode must still escalate >400 raw prodLinesChanged refactors to panel");
+  assert.equal(budgetRes.synthesisJudge, true);
+
+  const archPacket = readFileSync(join(stdDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(stdDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /## Move-Aware Refactor Focus/);
+    assert.match(pkt, /edited-near-move/);
+    assert.match(pkt, /src\/InvoiceRulesEngine\.ts:402/);
+  }
+});
+
+test("37. sorts movedFromBase=false slop findings ahead of movedFromBase=true legacy hits inside the 20-item packet cap", (t) => {
+  const legacySuppressions = Array.from(
+    { length: 35 },
+    (_, i) => `  // @ts-ignore legacy-hit-${i}\n  const legacyVal${i}: number = rawInput[${i}];`,
+  );
+  const { repoDir, outRoot, baseSha } = makeFixtureRepo(t, {
+    "src/LegacyBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  return legacyVal34;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  writeAndCommit(repoDir, {
+    "src/LegacyBatchProcessor.ts": [
+      'export { processBatch } from "./ExtractedBatchProcessor";',
+      "",
+    ].join("\n"),
+    "src/ExtractedBatchProcessor.ts": [
+      "export function processBatch(rawInput: any[]): number {",
+      ...legacySuppressions,
+      "  // @ts-ignore brand-new-unmoved-escape",
+      "  const brandNewVal: number = rawInput[99];",
+      "  return legacyVal34 + brandNewVal;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+
+  const packetDir = join(outRoot, "slop-move-cap");
+  const res = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--out-dir", packetDir, "--json"]).stdout);
+  assert.equal(res.slopEscapes.findingsCount, 36);
+  assert.equal(res.slopEscapes.findings[0].movedFromBase, false);
+  assert.match(res.slopEscapes.findings[0].snippet, /brand-new-unmoved-escape/);
+
+  const archPacket = readFileSync(join(packetDir, "arch-correctness-packet.md"), "utf8");
+  const judgePacket = readFileSync(join(packetDir, "skeptic-judge-packet.md"), "utf8");
+  for (const pkt of [archPacket, judgePacket]) {
+    assert.match(pkt, /brand-new-unmoved-escape.*movedFromBase=`false`|movedFromBase=`false`.*brand-new-unmoved-escape/);
+    assert.match(pkt, /16 additional finding\(s\) omitted/);
+  }
+});
+
+test("38. synchronizes binary/symlink prodLinesChanged with sizeBudget and prevents operational Markdown examples from masking slop findings", (t) => {
+  const docSnippet = [
+    "export function sampleExample(x: any): number {",
+    "  // @ts-ignore operational-doc-example",
+    "  const coerced: number = x;",
+    "  return coerced + 1;",
+    "}",
+  ];
+  const { repoDir, baseSha } = makeFixtureRepo(t, {
+    "assets/logo.bin": "\u0000\u0001\u0002\u0003",
+    "skills/dev-loop/SKILL.md": ["# Skill", ...docSnippet, ""].join("\n"),
+  });
+
+  writeFileSync(join(repoDir, "assets/logo.bin"), Buffer.from([0x00, 0x09, 0x08, 0x07]));
+  const paddingLines = Array.from({ length: 393 }, (_, i) => `export const linePad${i} = ${i};`);
+  writeAndCommit(repoDir, {
+    "skills/dev-loop/SKILL.md": "# Skill\n",
+    "src/app.ts": [...docSnippet, ...paddingLines, ""].join("\n"),
+  });
+
+  const commitRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--json"]).stdout);
+  assert.equal(commitRes.prodLinesChanged, commitRes.nonMovedProdLines + 2 * commitRes.movedProdLines);
+  assert.ok(commitRes.prodLinesChanged > 400);
+  assert.equal(commitRes.sizeBudget.withinStandardBudget, false);
+  assert.equal(commitRes.sizeBudget.withinBudget, false);
+  assert.equal(commitRes.slopEscapes.findingsCount, 1);
+  assert.equal(commitRes.slopEscapes.findings[0].movedFromBase, false);
+
+  symlinkSync("app.ts", join(repoDir, "src/app-link.ts"));
+  const wtRes = JSON.parse(runRouterCli(["--repo-root", repoDir, "--base", baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(wtRes.prodLinesChanged, wtRes.nonMovedProdLines + 2 * wtRes.movedProdLines);
+
+  // SJ-3 & SJ-6: WORKTREE git-mv + untracked facade + untracked binary + outside file symlink + textconv bypass guard
+  const outsideDir = mkdtempSync(join(tmpdir(), "router-outside-"));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  writeFileSync(join(outsideDir, "plain.ts"), "export const authToken = 'secret';\n", "utf8");
+
+  const mvRepo = makeFixtureRepo(t, {
+    "src/OldFacade.ts": [
+      "export function runItemCalc(input: string): boolean {",
+      "  const trimmed = input.trim();",
+      "  const valid = trimmed.length > 3;",
+      "  return valid;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+  git(mvRepo.repoDir, ["mv", "src/OldFacade.ts", "src/NewFacade.ts"]);
+  writeFileSync(join(mvRepo.repoDir, "src/OldFacade.ts"), "export { runItemCalc } from './NewFacade';\n", "utf8");
+  writeFileSync(join(mvRepo.repoDir, "src/icon.bin"), Buffer.from([0x00, 0x0a, 0x0a, 0x0a, 0xff]));
+  symlinkSync(join(outsideDir, "plain.ts"), join(mvRepo.repoDir, "src/escaped-file.ts"));
+  writeFileSync(join(mvRepo.repoDir, ".gitattributes"), "*.ts diff=spoof\n", "utf8");
+  git(mvRepo.repoDir, ["config", "diff.spoof.textconv", "true"]);
+
+  const mvOut = join(mvRepo.outRoot, "wt-mv-packets");
+  const mvRes = JSON.parse(
+    runRouterCli(["--repo-root", mvRepo.repoDir, "--base", mvRepo.baseSha, "--head", "WORKTREE", "--out-dir", mvOut, "--json"]).stdout,
+  );
+  assert.equal(mvRes.prodLinesChanged, mvRes.nonMovedProdLines + 2 * mvRes.movedProdLines);
+  assert.equal(mvRes.movedProdLines, 5);
+  assert.equal(mvRes.triggeredDomains.includes("security-privacy"), false, "outside symlinked file must not leak trigger tokens");
+
+  // F-1 & F-3: 0-byte tracked deletion + >400-line untracked replacement, and NUL-appended Markdown must not be exempt
+  const edgeRepo = makeFixtureRepo(t, {
+    "src/EmptyStub.ts": "",
+    "docs/guide.md": "# Guide\n\nHello world.\n",
+  });
+  git(edgeRepo.repoDir, ["rm", "src/EmptyStub.ts"]);
+  mkdirSync(join(edgeRepo.repoDir, "src"), { recursive: true });
+  writeFileSync(
+    join(edgeRepo.repoDir, "src/EmptyStub.ts"),
+    Array.from({ length: 405 }, (_, idx) => `export const stubLine${idx} = ${idx};`).join("\n") + "\n",
+    "utf8",
+  );
+  const stubRes = JSON.parse(runRouterCli(["--repo-root", edgeRepo.repoDir, "--base", edgeRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(stubRes.prodLinesChanged, stubRes.nonMovedProdLines + 2 * stubRes.movedProdLines);
+  assert.equal(stubRes.sizeBudget.withinBudget, false);
+
+  const mdNulRepo = makeFixtureRepo(t, { "docs/guide.md": "# Guide\n\nHello world.\n" });
+  git(mdNulRepo.repoDir, ["rm", "docs/guide.md"]);
+  mkdirSync(join(mdNulRepo.repoDir, "docs"), { recursive: true });
+  writeFileSync(join(mdNulRepo.repoDir, "docs/guide.md"), Buffer.from("# Guide\n\nHello world.\n\u0000\u0001", "utf8"));
+  const mdNulRes = JSON.parse(runRouterCli(["--repo-root", mdNulRepo.repoDir, "--base", mdNulRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.notEqual(mdNulRes.mode, "exempt");
+});
+
+test("counts binary add/delete as 1 and modify as 2, handles '..' prefix paths inside repo, and points omitted move-range note to git diff", (t) => {
+  // 1) Binary A=1, D=1, M=2
+  const binRepo = makeFixtureRepo(t, {
+    "src/del.bin": Buffer.from([0x00, 0x01]),
+    "src/mod.bin": Buffer.from([0x00, 0x02]),
+  });
+  git(binRepo.repoDir, ["rm", "src/del.bin"]);
+  writeFileSync(join(binRepo.repoDir, "src/add.bin"), Buffer.from([0x00, 0x03]));
+  writeFileSync(join(binRepo.repoDir, "src/mod.bin"), Buffer.from([0x00, 0x04]));
+  git(binRepo.repoDir, ["add", "-A"]);
+  git(binRepo.repoDir, ["commit", "-m", "binary add+del+mod"]);
+  const binRes = JSON.parse(runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--json"]).stdout);
+  assert.equal(binRes.prodLinesChanged, 4, "add(1) + del(1) + mod(2) = 4");
+  assert.equal(binRes.nonMovedProdLines, 4);
+
+  // 2) Path starting with '..' inside repo: '--out-dir <repo>/..out' must be rejected as inside repo, and untracked '..staging.ts' must be counted
+  const dotDotInsideOut = join(binRepo.repoDir, "..out");
+  const badOutRun = runRouterCli(["--repo-root", binRepo.repoDir, "--base", binRepo.baseSha, "--head", "HEAD", "--out-dir", dotDotInsideOut, "--json"]);
+  assert.notEqual(badOutRun.status, 0, "--out-dir <repo>/..out is inside repoRoot and must be rejected");
+  assert.match(badOutRun.stderr, /--out-dir must resolve outside --repo-root/);
+
+  const dotFileRepo = makeFixtureRepo(t, { "src/a.ts": "export const a = 1;\n" });
+  writeFileSync(join(dotFileRepo.repoDir, "..staging.ts"), "export const s1 = 1;\nexport const s2 = 2;\n", "utf8");
+  const dotFileRes = JSON.parse(runRouterCli(["--repo-root", dotFileRepo.repoDir, "--base", dotFileRepo.baseSha, "--head", "WORKTREE", "--json"]).stdout);
+  assert.equal(dotFileRes.prodLinesChanged, 2, "untracked '..staging.ts' inside repo must be counted");
+
+  // 3) >25 non-moved added ranges in packet.md directs reviewer to full git diff, not routing.json
+  const manyHunksSrc = Array.from({ length: 60 }, (_, i) => `export const base${i} = ${i};`).join("\n") + "\n";
+  const manyHunksRepo = makeFixtureRepo(t, {
+    "src/ManyHunks.ts": manyHunksSrc,
+    "src/MoveBlock.ts": "export function mv() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}\n",
+  });
+  const editedMany = Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? `export const base${i} = ${i};\nexport const added${i} = ${i};` : `export const base${i} = ${i};`)).join("\n") + "\n";
+  writeFileSync(join(manyHunksRepo.repoDir, "src/ManyHunks.ts"), editedMany, "utf8");
+  git(manyHunksRepo.repoDir, ["mv", "src/MoveBlock.ts", "src/MovedBlock.ts"]);
+  git(manyHunksRepo.repoDir, ["add", "-A"]);
+  git(manyHunksRepo.repoDir, ["commit", "-m", "30 non-moved hunks plus move"]);
+  const manyOut = join(manyHunksRepo.outRoot, "many-hunks-out");
+  const manyRun = runRouterCli(["--repo-root", manyHunksRepo.repoDir, "--base", manyHunksRepo.baseSha, "--head", "HEAD", "--out-dir", manyOut, "--json"]);
+  assert.equal(manyRun.status, 0, manyRun.stderr);
+  const packetText = readFileSync(join(manyOut, "single-reviewer-packet.md"), "utf8");
+  assert.match(packetText, /additional range\(s\) omitted; inspect full `git diff`/);
+  assert.doesNotMatch(packetText, /additional range\(s\) omitted; see `routing\.json`/);
+
+  // 4) Untracked 401-line UTF-16LE file via .gitattributes escalates to panel instead of counting as 1 binary line; invalid encoding fails closed
+  const utf16Repo = makeFixtureRepo(t, {
+    ".gitattributes": "*.ps1 text working-tree-encoding=UTF-16LE\n",
+  });
+  mkdirSync(join(utf16Repo.repoDir, "src"), { recursive: true });
+  const ps401 = `${Array.from({ length: 401 }, (_, i) => `Write-Host "item-${i}"`).join("\r\n")}\r\n`;
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.from(ps401, "utf16le"));
+  const utf16Run = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--budget-mode", "on", "--json"]);
+  assert.equal(utf16Run.status, 0, utf16Run.stderr);
+  const utf16Res = JSON.parse(utf16Run.stdout);
+  assert.equal(utf16Res.prodLinesChanged, 401, "untracked UTF-16LE file must count all 401 lines");
+  assert.equal(utf16Res.mode, "panel", "401-line untracked UTF-16LE file must escalate to panel even under --budget-mode on");
+
+  // Invalid BOM for UTF-16LE or unsupported working-tree-encoding reports worktree count unavailable (non-zero exit)
+  writeFileSync(join(utf16Repo.repoDir, "src/Deploy.ps1"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ps401, "utf16le")]));
+  const badBomRun = runRouterCli(["--repo-root", utf16Repo.repoDir, "--base", utf16Repo.baseSha, "--head", "WORKTREE", "--json"]);
+  assert.notEqual(badBomRun.status, 0);
+  assert.match(badBomRun.stderr, /unavailable/i);
 });
 
 

@@ -220,6 +220,7 @@ test("ignores ## Dev-loop profile inside fenced code blocks and HTML comments, s
     );
     assert.ok(merged.startsWith("# Existing Guide\n"));
     assert.match(merged, /\n## Dev-loop profile\n/);
+    assert.match(merged, /- \*\*Feature map \(optional\):\*\* <`docs\/testing\/feature-map\.md`/);
   });
 
   withTempDir("dev-loop-init-oversized-", (dir) => {
