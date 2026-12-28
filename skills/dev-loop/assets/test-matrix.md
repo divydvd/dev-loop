@@ -17,7 +17,7 @@ Keep relevance separate from case execution. Group categories with the same reas
 
 ## Compact cases
 Each acceptance condition and important risk needs a case or explicit gap.
-Reuse existing tests. Group inputs only when each expected result remains clear.
+Reuse existing tests. Group inputs only when each expected result remains clear. Commit planned `not run` / `none` rows before Step 6 `Verify`, and record final `HEAD` results and tested identities in `assets/pr-body.md`, `work_ledger_record`, and the untracked execution ledger without a post-Verify SHA-chase commit.
 
 | Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

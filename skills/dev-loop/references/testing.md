@@ -19,7 +19,7 @@ Questions and harmless spelling or formatting changes remain exempt.
 3. Mark acceptance checks, project-tier checks, and important safety checks as required.
 4. Record useful additional checks as optional, with a reason and the remaining risk.
 5. Reuse existing tests that prove the expected result. Add or extend tests only for missing coverage.
-6. Save the matrix before implementation. A list of commands alone is not a test plan.
+6. Save and commit the planned matrix (`not run` / `none`) before implementation and before Step 6 `Verify`; never create a post-Verify SHA-chase commit in `docs/superpowers/plans/`. A list of commands alone is not a test plan.
 
 Each case records an ID, requirement or risk, required/optional decision, setup/input, expected result, method, and test location.
 Record status, evidence, and tested identity separately from planned work.
@@ -185,7 +185,8 @@ Test-matrix waivers apply only to test cases; they never waive feature-design or
 Test-matrix waivers also never authorize protected Git history operations (`rebase`, `amend`, `force-push`, `push to main`), typed merge or deploy approvals, or personal-data, secret, and uninspectable-media upload blocks on happy-flow videos and screenshots.
 Never report a waived case as passed or claim that all required checks passed when a waiver is active.
 
-For each result, record the command or reproducible scenario, actual result, evidence location, and tested identity.
+Run `node <dev-loop-skill-dir>/scripts/pre-push-check.mjs --base <base-ref> --route <feature|bug|refactor|trivial>` (`scripts/pre-push-check.mjs`) at clean `HEAD` before pushing; for a `Bug` change, pass `--test-cmd "<cmd>"` to prove `Revert-to-Red` (changed tests fail on unpatched `<base-ref>` in an isolated temporary worktree).
+For each result, record the command or reproducible scenario, actual result, evidence location, and tested identity in `assets/pr-body.md` (`## Evidence` and `## Test coverage`), `work_ledger_record` when available, and the untracked execution ledger — never via a post-Verify SHA-chase commit in `docs/superpowers/plans/`.
 The identity includes the commit or exact source snapshot and relevant environment, device, build, or artifact.
 Use portable repository paths or published evidence links in the PR, not machine-specific session paths.
 Map the final acceptance conditions to case IDs, record `Owner waivers`, and report unresolved risks.

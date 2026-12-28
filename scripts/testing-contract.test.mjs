@@ -1010,3 +1010,44 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   assert.match(budgetTdd, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
   assert.match(guidance, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
 });
+
+test("M1-T6: SKILL.md, testing.md, host guides, templates, and check.yml wire pre-push-check.mjs, Revert-to-Red, and zero SHA-chase commits", () => {
+  const verifySection = skill.split("## 6. Verify")[1]?.split("## 7. Ship")[0] ?? "";
+  const shipSection = skill.split("## 7. Ship")[1]?.split("## After an authorized merge")[0] ?? "";
+  const planCases = guidance.split("## Plan the cases")[1]?.split("## User-POV feature map")[0] ?? "";
+  const verifyReport = guidance.split("## Verify and report")[1]?.split("## Conclusion")[0] ?? "";
+
+  assert.match(verifySection, /scripts\/pre-push-check\.mjs/);
+  assert.match(verifySection, /Revert-to-Red/i);
+  assert.match(verifySection, /--route\s+bug[\s\S]*--test-cmd|--test-cmd[\s\S]*Revert-to-Red/i);
+  assert.match(verifySection, /SHA-chase|post-Verify.*commit|commit.*before.*Verify/i);
+
+  assert.match(shipSection, /scripts\/pre-push-check\.mjs/);
+  assert.match(shipSection, /SHA-chase/i);
+
+  assert.match(planCases, /before.*Verify|SHA-chase/i);
+  assert.match(verifyReport, /scripts\/pre-push-check\.mjs/);
+  assert.match(verifyReport, /Revert-to-Red/i);
+  assert.match(verifyReport, /SHA-chase/i);
+
+  for (const hostPath of [
+    "skills/dev-loop/references/hosts/README.md",
+    "skills/dev-loop/references/hosts/claude.md",
+    "skills/dev-loop/references/hosts/gemini.md",
+  ]) {
+    const hostDoc = read(hostPath);
+    assert.doesNotMatch(
+      hostDoc,
+      /in the committed plan or execution ledger/i,
+      `${hostPath} must not instruct post-Verify SHA edits to the committed plan`,
+    );
+    assert.match(hostDoc, /SHA-chase|pre-push-check\.mjs/i, `${hostPath} must guard against post-Verify SHA-chase commits`);
+  }
+
+  assert.match(acceptance, /SHA-chase|assets\/pr-body\.md/i);
+  assert.match(matrix, /SHA-chase|assets\/pr-body\.md/i);
+
+  const workflow = read(".github/workflows/check.yml");
+  assert.match(workflow, /node --test scripts\/pre-push-check\.test\.mjs/);
+});
+
