@@ -6,11 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { joinSession } from "@github/copilot-sdk/extension";
 import { Ledger, ensureUnit, activeApprovals } from "./lib/store.mjs";
-import { decide, DEFAULT_CONFIG, TAG, exitCodeOf, gradleOutcome } from "./lib/policy.mjs";
+import { decide, DEFAULT_CONFIG, TAG, RISKY_COMMAND_RE, exitCodeOf, gradleOutcome, applyReviewPost } from "./lib/policy.mjs";
 import { makeLookups } from "./lib/gh.mjs";
 import { cleanOwnerTextInfo, planOwnerMessage, applyPlan, hasWork, addPending } from "./lib/grants.mjs";
 import { prRefs } from "./lib/approvals.mjs";
-import { formatUnit, recordEvidence, EVIDENCE_KINDS, short, findUnit } from "./lib/units.mjs";
+import { formatUnit, recordEvidence, EVIDENCE_KINDS, short, findUnit, sameSha } from "./lib/units.mjs";
 import { directGuardText, parseGuardCommand, applyGuardCommand, guardStatus, GLOBAL_PAUSE_TEXT } from "./lib/guard-switches.mjs";
 import { resolveDataDir, loadPreferences } from "./lib/preferences.mjs";
 import { parseOwnerAwayIntent, planOutageResume, claimOutageDispatch, markOutagePromptSent, revertOutagePromptSend, recordOwnerAwayMessage, reconcileAwayHistory, recordOutageProgress } from "./lib/outage-resume.mjs";
@@ -29,12 +29,12 @@ const RULES = `${TAG} Guards are ON. They block these actions:
 - Merge without the owner's typed approval in chat ("merge #N"). The approval is valid only for the PR head commit at that time. ask_user answers and agent messages do not count.
 - Force push, rebase, amend, and push to main. Add new commits instead.
 - Deploys and config changes without typed approval ("deploy firebase", "push the build on playstore").
-- A second Copilot review request for the same head commit, or more than ${config.reviewCap} rounds per PR ("review again #N" allows 1 more).
+- A second Copilot review request for the same head commit, or more than ${config.reviewCap} rounds per PR via @copilot request or git push to an open PR ("review again #N" allows 1 more).
 - Gradle runs share one lane across sessions. A passing test or lint run is cached per clean commit.
 Owner controls: "guards status" shows supported temporary pauses. Each change needs a separate direct confirmation. A pause is not action approval.
 When a guard preview appears, show its exact "guard confirm ..." line to the owner in your normal reply. Do not change, shorten, invent, or reuse it, and do not ask for it with ask_user.
 A denied call tells you what to do next. Use work_ledger_get for PR status and work_ledger_record to save evidence (exact SHA required).`;
-const RULES_SHORT = `${TAG} Guards are ON: merges and deploys need the owner's typed approval; no force push, rebase, amend, or push to main; 1 Copilot review per head commit. A denied call tells you what to do next.`;
+const RULES_SHORT = `${TAG} Guards are ON: merges and deploys need the owner's typed approval; no force push, rebase, amend, or push to main; 1 Copilot review per head commit and at most ${config.reviewCap} review rounds per open PR on git push or @copilot request. A denied call tells you what to do next.`;
 
 let session = null;
 let cwdNow = process.cwd();
@@ -64,7 +64,7 @@ async function repoFor(cwd) {
   if (!repoCache.has(cwd)) repoCache.set(cwd, await lookups.remoteRepo(cwd).catch(() => null));
   return repoCache.get(cwd) || config.defaultRepo;
 }
-const RISKY = /\bpr\s+merge\b|\/merge\b|mergePullRequest|enablePullRequestAutoMerge|\bpush\b[^\n]*(\s-f\b|--force|\s\+)|\brebase\b|--amend\b|\bworkflow\s+run\b|\/dispatches\b|pending_deployments|\b(variable|secret)\s+(set|delete)\b|\bdeploy\b|\bpublish\w*\b/i;
+const RISKY = RISKY_COMMAND_RE;
 const mySessionId = () => session?.sessionId || null;
 const log = (msg, level) => { try { void session?.log(msg, level ? { level } : undefined); } catch { /* timeline is best effort */ } };
 
@@ -191,14 +191,13 @@ async function postToolUse(input) {
   const code = exitCodeOf(text);
   const at = new Date().toISOString();
   for (const p of posts) {
-    if (p.kind === "review" && (code === null || code === 0)) {
-      ledger.update((d) => {
-        const u = findUnit(d, p.repo, p.pr) || ensureUnit(d, p.repo, p.pr);
-        u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
-        u.updatedAt = at;
-        const g = d.approvals.find((a) => a.id === p.grantId);
-        if (g) g.usedAt = at;
-      });
+    if (p.kind === "review" || p.kind === "review-push" || p.kind === "review-upgrade") {
+      if (code === null || code === 0) {
+        ledger.update((d) => applyReviewPost(d, p, code, at));
+      } else if (p.kind === "review-push" && p.sha && p.remoteSha && !sameSha(p.sha, p.remoteSha)) {
+        const h = await lookups.prHead(p.repo, p.pr);
+        if (h?.sha && sameSha(h.sha, p.sha)) ledger.update((d) => applyReviewPost(d, p, 0, at));
+      }
     } else if (p.kind === "merge" && (code === null || code === 0)) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);

@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { classify, deployTargetForWorkflow } from "./classify.mjs";
 import { parseGithubRemoteUrl } from "./gh.mjs";
 import { commandsOf, basename, shQuote } from "./shell.mjs";
-import { activeApprovals } from "./store.mjs";
+import { activeApprovals, ensureUnit } from "./store.mjs";
 import { sameSha, sameRepo, short, findUnit, passingRuns } from "./units.mjs";
 import { effectiveGuardState, GLOBAL_PAUSE_GUARDS } from "./guard-switches.mjs";
 import { configuredMavenScopes, localScopeId, localScopeProblem, localSourceProblem } from "./local-maven.mjs";
@@ -14,6 +14,7 @@ import { configuredMavenScopes, localScopeId, localScopeProblem, localSourceProb
 export const TAG = "[work-ledger]";
 const LOCKF = "/usr/bin/lockf";
 const ASK = "Ask the owner to type it in chat. ask_user answers and agent messages do not count.";
+export const RISKY_COMMAND_RE = /\bpr\s+merge\b|\/merge\b|mergePullRequest|enablePullRequestAutoMerge|\bgit\b[^\n]*\bpush\b|\bpush\b[^\n]*(\s-f\b|--force|\s\+)|\brebase\b|--amend\b|\bworkflow\s+run\b|\/dispatches\b|pending_deployments|\b(variable|secret)\s+(set|delete)\b|\bdeploy\b|\bpublish\w*\b/i;
 
 export const DEFAULT_CONFIG = {
   defaultRepo: null,
@@ -437,7 +438,7 @@ async function onPushBranch(f, ctx, res) {
     ctx.claimedGrantIds.add(grant.id);
     const pushedSha = (dir && await deps.lookups.gitHead?.(dir)) || info.sha;
     ctx.pushRoundGrants.set(prKey, { grantId: grant.id, sha: pushedSha, rounds, reviewShared: false });
-    res.post.push({ kind: "review-push", repo: r, pr, sha: pushedSha, grantId: grant.id });
+    res.post.push({ kind: "review-push", repo: r, pr, sha: pushedSha, remoteSha: info.sha, grantId: grant.id });
   }
   return res;
 }
@@ -621,4 +622,33 @@ export function gradleOutcome(text) {
   if (/BUILD FAILED|FAILURE: Build failed/.test(s)) return 1;
   if (/BUILD SUCCESSFUL/.test(s)) return 0;
   return null;
+}
+
+export function applyReviewPost(data, p, code, at = new Date().toISOString()) {
+  if (code !== null && code !== 0) return false;
+  if (p.kind === "review") {
+    const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
+    u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
+    u.updatedAt = at;
+    const g = p.grantId ? data.approvals.find((a) => a.id === p.grantId) : null;
+    if (g) g.usedAt = at;
+    return true;
+  }
+  if (p.kind === "review-push") {
+    const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
+    u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId, via: "push", requested: false });
+    u.updatedAt = at;
+    const g = p.grantId ? data.approvals.find((a) => a.id === p.grantId) : null;
+    if (g) g.usedAt = at;
+    return true;
+  }
+  if (p.kind === "review-upgrade") {
+    const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
+    const hit = u.reviews.findLast((x) => x.via === "push" && sameSha(x.sha, p.sha) && !x.requested);
+    if (hit) hit.requested = true;
+    else u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
+    u.updatedAt = at;
+    return true;
+  }
+  return false;
 }

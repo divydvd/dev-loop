@@ -90,7 +90,8 @@ process.exit(1);
 });
 
 import { emptyLedger } from "./lib/store.mjs";
-import { decide, DEFAULT_CONFIG } from "./lib/policy.mjs";
+import * as policyMod from "./lib/policy.mjs";
+const { decide, DEFAULT_CONFIG } = policyMod;
 
 const NOW = Date.parse("2026-12-28T12:00:00Z");
 
@@ -218,7 +219,7 @@ test("one review-again grant covers one push plus at most one explicit @copilot 
   const chained = await f.call("git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot");
   assert.equal(chained.deny, null);
   assert.deepEqual(chained.post, [
-    { kind: "review-push", repo: "example/project", pr: 42, sha: "4".repeat(40), grantId: "g1" },
+    { kind: "review-push", repo: "example/project", pr: 42, sha: "4".repeat(40), remoteSha: "3".repeat(40), grantId: "g1" },
     { kind: "review-upgrade", repo: "example/project", pr: 42, sha: "4".repeat(40) },
   ]);
 
@@ -394,5 +395,195 @@ test("review-cap edge cases: onReview counts GitHub auto-reviews, port/ssh.githu
   const dupWithTwoGrants = await fTwo.call("git push origin feat && git push origin feat");
   assert.ok(dupWithTwoGrants.deny, "second push in same command must be denied even with two grants");
 });
+
+test("M2-T5: applyReviewPost and RISKY_COMMAND_RE preserve grants on failed push, consume on exit 0, and fail closed on git push", () => {
+  assert.equal(typeof policyMod.applyReviewPost, "function", "expected applyReviewPost export");
+  assert.ok(policyMod.RISKY_COMMAND_RE instanceof RegExp, "expected RISKY_COMMAND_RE export");
+
+  for (const riskyText of [
+    'bash {"command":"git push origin feat"}',
+    'bash {"command":"git -C /tmp/repo push"}',
+    'write_bash {"input":"git push\\n"}',
+  ]) {
+    assert.match(riskyText, policyMod.RISKY_COMMAND_RE);
+  }
+
+  const data = emptyLedger();
+  data.approvals.push({
+    id: "g1",
+    kind: "review",
+    repo: "example/project",
+    pr: 42,
+    at: "2026-12-28T11:00:00Z",
+    expiresAt: "2026-12-29T11:00:00Z",
+    sessionId: "s1",
+  });
+  const sha = "4".repeat(40);
+  const at = "2026-12-28T12:00:00Z";
+
+  // Failed git push (exit code 128) keeps grant unconsumed and records no review
+  assert.equal(
+    policyMod.applyReviewPost(data, { kind: "review-push", repo: "example/project", pr: 42, sha, grantId: "g1", sessionId: "s1" }, 128, at),
+    false,
+  );
+  assert.equal(data.approvals[0].usedAt, undefined);
+  assert.equal(data.units["example/project#42"], undefined);
+
+  // Successful git push (exit code 0) consumes grant and records via: "push", requested: false
+  assert.equal(
+    policyMod.applyReviewPost(data, { kind: "review-push", repo: "example/project", pr: 42, sha, grantId: "g1", sessionId: "s1" }, 0, at),
+    true,
+  );
+  assert.equal(data.approvals[0].usedAt, at);
+  assert.deepEqual(data.units["example/project#42"].reviews, [
+    { sha, at, sessionId: "s1", via: "push", requested: false },
+  ]);
+
+  // Failed review-upgrade (exit code 1) leaves requested: false
+  assert.equal(
+    policyMod.applyReviewPost(data, { kind: "review-upgrade", repo: "example/project", pr: 42, sha, sessionId: "s1" }, 1, at),
+    false,
+  );
+  assert.equal(data.units["example/project#42"].reviews[0].requested, false);
+
+  // Successful review-upgrade (exit code 0) flips requested: true without adding a duplicate entry
+  const at2 = "2026-12-28T12:01:00Z";
+  assert.equal(
+    policyMod.applyReviewPost(data, { kind: "review-upgrade", repo: "example/project", pr: 42, sha, sessionId: "s1" }, 0, at2),
+    true,
+  );
+  assert.equal(data.units["example/project#42"].reviews.length, 1);
+  assert.equal(data.units["example/project#42"].reviews[0].requested, true);
+});
+
+test("M2-T5: real extension.mjs preToolUse/postToolUse preserves grant on exit 128, consumes on exit 0, and catches partial compound push", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-ext-push-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const repoDir = path.join(dir, "repo");
+  const homeDir = path.join(dir, "home");
+  const binDir = path.join(dir, "bin");
+  const ledgerDir = path.join(dir, "ledger");
+  const stateFile = path.join(dir, "remote-head.txt");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") cleanEnv[k] = v;
+  }
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["-C", repoDir, "init", "--quiet", "--template=", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "round4\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r4"], { env: gitEnv });
+  const localSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  const prevSha = "3".repeat(40);
+  fs.writeFileSync(stateFile, prevSha);
+
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const head = fs.readFileSync(${JSON.stringify(stateFile)}, "utf8").trim();
+console.log(JSON.stringify({
+  number: 42,
+  headRefOid: head,
+  state: "OPEN",
+  headRefName: "feat",
+  reviews: [
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } },
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "2".repeat(40) } },
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "3".repeat(40) } },
+  ],
+}));
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(dir, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+await import(${JSON.stringify(pathToFileURL(path.join(root, "extension.mjs")).href)});
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const ledgerFile = path.join(process.env.WORK_LEDGER_DIR, "ledger.json");
+const read = () => JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+const pre = (command) => options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const post = (command, exitCode) => options.hooks.onPostToolUse({ toolName: "bash", toolArgs: { command }, toolResult: { textResultForLlm: \`<shellId: 1 completed with exit code \${exitCode}>\` } });
+
+// Initialize firstUserId so subsequent owner messages are accepted
+const ctx0 = (await options.hooks.onSessionStart({ workingDirectory: process.cwd() })).additionalContext;
+assert.match(ctx0, /git push/i, "RULES should mention git push review cap");
+callbacks.get("user.message")({ id: "init", data: { content: "start" } });
+await pre("true");
+
+// Without grant at round 3, git push is denied
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny");
+
+// Owner grants one extra round
+callbacks.get("user.message")({ id: "m2", data: { content: "review again #42" } });
+await pre("true");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1);
+
+// 1. Failed push (exit 128) keeps grant unconsumed
+assert.equal(await pre("git push origin feat"), undefined);
+await post("git push origin feat", 128);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "failed push must keep grant unused");
+
+// 2. Retry push + explicit review succeeds on exit 0 and consumes grant
+const cmd = "git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot";
+assert.equal(await pre(cmd), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, ${JSON.stringify(localSha)});
+await post(cmd, 0);
+const afterOk = read();
+assert.equal(afterOk.approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "exit 0 must consume grant");
+assert.equal(afterOk.units["example/project#42"].reviews.at(-1).requested, true);
+
+// 3. Next push without grant is denied
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny");
+
+// 4. Compound push && false where git push actually advanced remote head still consumes grant
+fs.writeFileSync(${JSON.stringify(stateFile)}, ${JSON.stringify(prevSha)});
+callbacks.get("user.message")({ id: "m3", data: { content: "review again #42" } });
+await pre("true");
+assert.equal(await pre("git push origin feat && false"), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, ${JSON.stringify(localSha)});
+await post("git push origin feat && false", 1);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "partial compound where push landed must consume grant");
+console.log("extension push lifecycle passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: {
+        ...gitEnv,
+        PATH: `${binDir}:${cleanEnv.PATH || ""}`,
+        WORK_LEDGER_GH: fakeGh,
+        WORK_LEDGER_DIR: ledgerDir,
+        TEST_SESSION_ID: "ext-push-s1",
+        COPILOT_HOME: path.join(homeDir, ".copilot"),
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /extension push lifecycle passed/);
+});
+
 
 
