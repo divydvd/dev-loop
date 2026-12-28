@@ -273,6 +273,44 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("pushd -P /tmp; git push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("cd /tmp | true && git push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("if false; then cd /tmp; fi; git push origin feat")[0]?.ambiguousRepo, true);
+
+  // SJ5: branch/ref mutations, background &, negation/line-continuation/echo/nested masking, and env -P/-S/-i
+  assert.equal(pushBranch("git checkout feat-capped && git push")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git switch feat-capped && git push origin HEAD")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git checkout -- a.txt && git push origin feat")[0]?.ambiguousRef, false);
+  assert.equal(pushBranch("git checkout -- a.txt && git push origin feat")[0]?.refMoved, false);
+  assert.equal(pushBranch("git reset --hard HEAD~1 && git push origin feat")[0]?.refMoved, true);
+  assert.equal(pushBranch("git reset --hard HEAD~1 && git push origin feat")[0]?.pendingCommit, false);
+  assert.equal(pushBranch("git branch -f feat HEAD~1 && git push origin feat")[0]?.refMoved, true);
+  assert.equal(pushBranch("git reset HEAD && git push origin feat")[0]?.refMoved, false);
+
+  assert.equal(classify("git push origin feat &", { cwd: "/repo" }).hasBackground, true);
+  assert.equal(classify("nohup git push origin feat >/dev/null 2>&1 &", { cwd: "/repo" }).hasBackground, true);
+  assert.equal(classify("bash -c 'git push origin feat &'", { cwd: "/repo" }).hasBackground, true);
+  assert.equal(classify("echo $(git push origin feat &)", { cwd: "/repo" }).hasBackground, true);
+  assert.equal(classify("git push origin feat 2>&1 && echo ok", { cwd: "/repo" }).hasBackground, false);
+  assert.equal(classify("cat <<'EOF'\nfix A & B\nEOF\ngit push origin feat", { cwd: "/repo" }).hasBackground, false);
+
+  const negChain = classify("! git push origin feat && gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings;
+  assert.notEqual(negChain[0]?.andChain, negChain[1]?.andChain);
+  assert.equal(negChain[0]?.masked, true);
+  assert.equal(classify("! gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings[0]?.masked, true);
+
+  const contChain = classify('echo "git push origin feat" || true; git push origin feat \\\r\n && gh pr edit 42 --add-reviewer @copilot', { cwd: "/repo" }).findings;
+  assert.ok(contChain[0]?.andChain && contChain[0]?.andChain === contChain[1]?.andChain);
+  assert.equal(contChain[1]?.masked, false);
+  assert.equal(classify('(git push origin feat && gh pr edit 42 --add-reviewer @copilot) 2>&1', { cwd: "/repo" }).findings[1]?.masked, false);
+  assert.equal(classify('bash -c "gh pr edit 42 --add-reviewer \\"@copilot\\" || true"', { cwd: "/repo" }).findings[0]?.masked, true);
+  assert.equal(classify('bash -c "gh pr edit 42 --add-reviewer @copilot" || true', { cwd: "/repo" }).findings[0]?.masked, true);
+
+  assert.equal(pushBranch("env -P /usr/bin -C /other git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("env --altpath /usr/bin -C /other git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch('env -S "-C /other git push origin feat"')[0]?.ambiguousRepo, true);
+  assert.equal(classify('env -S "-i git push origin main --force"', { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"), true);
+  assert.deepEqual(pushBranch("env -S 'git\\_push\\_origin\\_feat'")[0]?.branches, ["feat"]);
+  assert.equal(pushBranch("env -i git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("env - git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("env --ignore-environment git push origin feat")[0]?.ambiguousRepo, true);
 });
 
 

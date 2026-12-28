@@ -87,8 +87,11 @@ function gitFindings(argv, ctx, out) {
   }
   const sub = argv[i];
   const args = argv.slice(i + 1);
-  const base = { cwd, raw: ctx.raw, unknownRepo };
+  const base = { cwd, raw: ctx.raw, unknownRepo, ...(ctx.andChain ? { andChain: ctx.andChain } : {}), masked: Boolean(ctx.masked) };
   if (sub === "push") return pushFindings(args, base, out, ctx);
+  if (sub === "switch" || sub === "checkout") { const dd = args.indexOf("--"); if (!(sub === "checkout" && dd >= 0 && !args.slice(0, dd).some((a) => /^-(b|B|-orphan|-detach|d)$/.test(a))) && !args.some((a) => a === "-h" || a === "--help")) { ctx.onBranchSwitch?.(); ctx.onRefMove?.(); } return; }
+  if (sub === "reset") { if ((args.includes("--") ? args.slice(0, args.indexOf("--")) : args).some((a) => /^--(hard|soft|keep|merge)$/.test(a) || (!a.startsWith("-") && a !== "HEAD" && a !== "@"))) ctx.onRefMove?.(); return; }
+  if (sub === "branch") { if (args.some((a) => /^-(m|M|-move)$/.test(a))) { ctx.onBranchSwitch?.(); ctx.onRefMove?.(); } else if (args.some((a) => /^-(f|-force|c|C|-copy|d|D|-delete)$/.test(a)) || args.filter((a) => !a.startsWith("-")).length >= 2) ctx.onRefMove?.(); return; }
   if (sub === "rebase") {
     if (!args.some((a) => a === "--abort" || a === "--quit" || a === "--show-current-patch")) out.push({ rule: "rebase", ...base, detail: "git rebase" });
     return;
@@ -100,12 +103,12 @@ function gitFindings(argv, ctx, out) {
       else if (a === "--no-rebase" || a === "--rebase=false" || a === "--ff-only") rebase = false;
     }
     if (rebase) out.push({ rule: "rebase", ...base, detail: "git pull --rebase" });
-    ctx.onCommit?.();
-    return;
+    ctx.onCommit?.(); return;
   }
-  if (sub === "config" || sub === "remote" || sub === "init" || sub === "clone") {
-    const r = args.filter((a) => a !== "-v" && a !== "--verbose"), ro = (sub === "remote" && (!r.length || r[0] === "get-url" || r[0] === "show")) || (sub === "config" && (args[0] === "list" || args[0] === "get" || (args.some((a) => /^(-l|--list|--get(?:-(?:all|regexp|urlmatch))?)$/.test(a)) && !args.some((a) => /^(-e|--edit|--add|--replace-all|--unset(?:-all)?|--(?:rename|remove)-section)$/.test(a)))));
-    if (!ro) ctx.onRepoMutate?.(); return;
+  if (/^(config|remote|init|clone)$/.test(sub)) {
+    const r = args.filter((a) => a !== "-v" && a !== "--verbose");
+    if (!((sub === "remote" && (!r.length || r[0] === "get-url" || r[0] === "show")) || (sub === "config" && (args[0] === "list" || args[0] === "get" || (args.some((a) => /^(-l|--list|--get(?:-(?:all|regexp|urlmatch))?)$/.test(a)) && !args.some((a) => /^(-e|--edit|--add|--replace-all|--unset(?:-all)?|--(?:rename|remove)-section)$/.test(a))))))) ctx.onRepoMutate?.();
+    return;
   }
   if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert" || sub === "am") {
     if (!args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")))) ctx.onCommit?.();
@@ -115,9 +118,7 @@ function gitFindings(argv, ctx, out) {
   if (sub === "filter-branch" || sub === "filter-repo") out.push({ rule: "rebase", ...base, detail: `history rewrite (git ${sub})` });
 }
 
-const PUSH_OPTS = ["verbose", "quiet", "repo", "all", "branches", "mirror", "delete", "tags", "dry-run", "porcelain", "force", "force-with-lease", "force-if-includes", "recurse-submodules", "thin", "receive-pack", "exec", "upload-pack", "set-upstream", "progress", "prune", "verify", "follow-tags", "signed", "atomic", "push-option", "ipv4", "ipv6"];
-const PUSH_VAL_OPTS = new Set(["repo", "receive-pack", "exec", "upload-pack", "push-option", "recurse-submodules"]);
-
+const PUSH_OPTS = ["verbose", "quiet", "repo", "all", "branches", "mirror", "delete", "tags", "dry-run", "porcelain", "force", "force-with-lease", "force-if-includes", "recurse-submodules", "thin", "receive-pack", "exec", "upload-pack", "set-upstream", "progress", "prune", "verify", "follow-tags", "signed", "atomic", "push-option", "ipv4", "ipv6"], PUSH_VAL_OPTS = new Set(["repo", "receive-pack", "exec", "upload-pack", "push-option", "recurse-submodules"]);
 function pushFindings(args, base, out, ctx) {
   let fOpt = false, fLease = false, fInc = false, rForce = false, allOpt = false, mirOpt = false, del = false, onlyTags = false, dry = false, hasRepoFlag = false, unknownOpt = false;
   const pos = [];
@@ -125,12 +126,10 @@ function pushFindings(args, base, out, ctx) {
     const a = args[k];
     if (a === "--" || a === "--end-of-options") { pos.push(...args.slice(k + 1)); break; }
     if (a.startsWith("--")) {
-      const [name] = splitOnce(a), neg = name.startsWith("--no-"), stem = name.slice(neg ? 5 : 2);
-      const matches = PUSH_OPTS.includes(stem) ? [stem] : (stem ? PUSH_OPTS.filter((o) => o.startsWith(stem)) : []), opt = matches.length === 1 ? matches[0] : null;
+      const [name] = splitOnce(a), neg = name.startsWith("--no-"), stem = name.slice(neg ? 5 : 2), ms = PUSH_OPTS.includes(stem) ? [stem] : (stem ? PUSH_OPTS.filter((o) => o.startsWith(stem)) : []), opt = ms.length === 1 ? ms[0] : null;
       if (!opt) { unknownOpt = true; if (neg) dry = del = onlyTags = false; continue; }
-      if (opt === "repo") hasRepoFlag = !neg; else if (opt === "force") fOpt = !neg; else if (opt === "force-with-lease") fLease = !neg;
-      else if (opt === "force-if-includes") fInc = !neg; else if (opt === "all" || opt === "branches") allOpt = !neg; else if (opt === "mirror") mirOpt = !neg;
-      else if (opt === "delete") del = !neg; else if (opt === "tags") onlyTags = !neg; else if (opt === "dry-run") dry = !neg;
+      if (opt === "repo") hasRepoFlag = !neg; else if (opt === "force") fOpt = !neg; else if (opt === "force-with-lease") fLease = !neg; else if (opt === "force-if-includes") fInc = !neg;
+      else if (opt === "all" || opt === "branches") allOpt = !neg; else if (opt === "mirror") mirOpt = !neg; else if (opt === "delete") del = !neg; else if (opt === "tags") onlyTags = !neg; else if (opt === "dry-run") dry = !neg;
       if (!neg && !a.includes("=") && PUSH_VAL_OPTS.has(opt)) k++;
       continue;
     }
@@ -159,8 +158,9 @@ function pushFindings(args, base, out, ctx) {
   }
   if (fOpt || fLease || fInc || rForce) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
-  if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null });
-  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo, ambiguousRef });
+  if (ctx?.branchSwitched && needsCurrentBranch) ambiguousRef = true;
+  if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null, branchSwitched: Boolean(ctx?.branchSwitched) });
+  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), refMoved: Boolean(ctx?.refMoved), branchSwitched: Boolean(ctx?.branchSwitched), needsCurrentBranch, ambiguousRepo, ambiguousRef });
 }
 
 const PR_EDIT_VALUE = new Set(["--add-reviewer", "--remove-reviewer", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee", "--add-project", "--remove-project", "--attach", "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-m", "--milestone"]);
@@ -183,7 +183,7 @@ function ghFindings(argv, ctx, out, opts) {
     if (/^-R[\w./:-]+$/.test(a)) { repo = a.slice(2); continue; }
     rest.push(a);
   }
-  const base = { cwd: ctx.cwd, raw: ctx.raw, repo: normRepo(repo), unknownRepo: !!repo && !/^(?:[\w.-]+\/[\w.-]+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?)$/.test(repo) };
+  const base = { cwd: ctx.cwd, raw: ctx.raw, repo: normRepo(repo), unknownRepo: !!repo && !/^(?:[\w.-]+\/[\w.-]+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?)$/.test(repo), ...(ctx.andChain ? { andChain: ctx.andChain } : {}), masked: Boolean(ctx.masked) };
   const [group, sub, ...args] = rest;
   if (group === "pr" && sub === "merge") {
     let prRef = null, matchHead = null;
@@ -404,34 +404,57 @@ function otherFindings(w0, argv, ctx, out) {
   }
 }
 
-const ENV_NAME_RE = /^(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|SSH|SSH_COMMAND|PROXY_COMMAND|CONFIG\w*)|HOME|XDG_CONFIG_HOME)(?:=|$)/;
-function parseCmds(src, depth = 0, inhEnv = false) {
+const ENV_NAME_RE = /^(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|SSH|SSH_COMMAND|PROXY_COMMAND|CONFIG\w*)|HOME|XDG_CONFIG_HOME)(?:=|$)/, BG_RE = /(?<![&><;|])&(?!&|>)/, MASK_OP_RE = /[|;\n]|(?<![&><;|])&(?!&|>)/, unescEnvS = (x) => String(x || "").replace(/\\([_stn])/g, (_, ch) => (ch === "n" ? "\n" : " "));
+let chainSeq = 0;
+function closeP(s, i) { for (let d = 1; i < s.length; i++) { const c = s[i]; if (c === "\\") i++; else if (c === "'") { const j = s.indexOf("'", i + 1); i = j < 0 ? s.length : j; } else if (c === '"') { for (i++; i < s.length && s[i] !== '"'; i++) if (s[i] === "\\") i++; } else if (c === "(") d++; else if (c === ")" && !--d) return i; } return s.length; }
+function maskShell(s, subs = []) {
+  let m = "", i = 0, n = s.length; const sp = (k) => " ".repeat(Math.max(0, k)), hdocs = [];
+  while (i < n) {
+    const c = s[i];
+    if (c === "\n" && hdocs.length) { let j = i + 1; for (const h of hdocs) while (j < n) { const e = s.indexOf("\n", j), ln = s.slice(j, e < 0 ? n : e); if ((h.strip ? ln.replace(/^\t+/, "") : ln) === h.delim) { j = e < 0 ? n : e; break; } j = e < 0 ? n : e + 1; } hdocs.length = 0; m += sp(j - i); i = j; continue; }
+    if (c === "<" && s[i + 1] === "<" && s[i + 2] !== "<") { const strip = s[i + 2] === "-"; let j = i + (strip ? 3 : 2), d = ""; while (j < n && (s[j] === " " || s[j] === "\t")) j++; const w0 = j; while (j < n && !/[\s;|&()<>]/.test(s[j])) { if (s[j] === "\\") { d += s[j + 1] || ""; j += 2; } else if (s[j] === "'" || s[j] === '"') { const q = s[j++], k = s.indexOf(q, j); d += s.slice(j, k < 0 ? n : k); j = k < 0 ? n : k + 1; } else d += s[j++]; } if (d) hdocs.push({ delim: d, strip }); m += s.slice(i, w0) + sp(j - w0); i = j; continue; }
+    if (c === "\\") { m += sp(Math.min(2, n - i)); i += 2; } else if (c === "'") { const j = s.indexOf("'", i + 1), e = j < 0 ? n : j + 1; m += sp(e - i); i = e; }
+    else if (c === "$" && s[i + 1] === "'") { let j = i + 2; while (j < n && s[j] !== "'") j += s[j] === "\\" ? 2 : 1; const e = Math.min(n, j + 1); m += sp(e - i); i = e; }
+    else if (c === '"') { let j = i + 1; while (j < n && s[j] !== '"') { if (s[j] === "\\") j += 2; else if (s[j] === "$" && s[j + 1] === "(" && s[j + 2] !== "(") { const k = closeP(s, j + 2); subs.push(s.slice(j + 2, k)); j = k + 1; } else if (s[j] === "`") { let k = j + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; subs.push(s.slice(j + 1, k)); j = k + 1; } else j++; } const e = Math.min(n, j + 1); m += sp(e - i); i = e; }
+    else if ((c === "$" || c === "<" || c === ">") && s[i + 1] === "(" && s[i + 2] !== "(") { const k = closeP(s, i + 2), e = Math.min(n, k + 1); subs.push(s.slice(i + 2, k)); m += sp(e - i); i = e; }
+    else if (c === "$" && s[i + 1] === "{") { let d = 1, j = i + 2; while (j < n && d) { if (s[j] === "\\") j++; else if (s[j] === "{") d++; else if (s[j] === "}") d--; j++; } const e = Math.min(n, j); m += sp(e - i); i = e; }
+    else if (c === "`") { let k = i + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; const e = Math.min(n, k + 1); subs.push(s.slice(i + 1, k)); m += sp(e - i); i = e; }
+    else if (c === "#" && (!i || /[\s;&|()]/.test(s[i - 1]))) { const j = s.indexOf("\n", i), e = j < 0 ? n : j; m += sp(e - i); i = e; }
+    else { m += c; i++; }
+  }
+  return m;
+}
+const hasBg = (s, d = 0) => { if (d > 5) return false; const subs = [], m = maskShell(s, subs); return BG_RE.test(m) || subs.some((x) => hasBg(x, d + 1)); };
+function parseCmds(src, depth = 0, inhEnv = false, inhMask = false, st = { bg: false }) {
   const out = []; if (depth > 4) return out;
-  for (const c of splitCommands(src, depth)) {
+  const subs = [], m = maskShell(src, subs); if (BG_RE.test(m) || subs.some((x) => hasBg(x, 1))) st.bg = true;
+  let cur = 0, runId = ++chainSeq, prevNeg = false;
+  for (const c of splitCommands(src, 0)) {
+    const p = !c.nested && c.raw ? src.indexOf(c.raw, cur) : -1; let end = cur;
+    if (!c.nested && c.raw) { if (p >= 0) { if (cur > 0 && (prevNeg || /[()|;\n]|(?<![&><;|])&(?!&|>)/.test(m.slice(cur, p)))) runId = ++chainSeq; end = p + c.raw.length; cur = end; } else runId = ++chainSeq; }
     const a = c.argv.slice(), extra = []; let envRepo = inhEnv;
-    for (let i = 0; i < a.length; i++) {
+    for (let j = 0, i = 0; i < a.length; i++) {
       if (basename(a[i]) !== "env") continue;
       const pre = unwrap(a.slice(0, i)); if (pre.argv.length || pre.inline.length) break;
-      for (let j = i + 1; j < a.length; j++) {
-        const t = a[j];
-        if (t === "-C" || t === "--chdir" || /^-[i0v-]+C$/.test(t)) { a[j] = "-C"; envRepo = true; j++; }
-        else if (/^--chdir=|^-[i0v-]*C.+/.test(t)) envRepo = true;
-        else if (t === "-u" || t === "--unset" || /^-[i0v-]+u$/.test(t)) { a[j] = "-u"; if (ENV_NAME_RE.test(a[j + 1] || "")) envRepo = true; j++; }
-        else if (/^(?:--unset=|-[i0v-]*u)(.+)/.test(t)) { if (ENV_NAME_RE.test(t.replace(/^(?:--unset=|-[i0v-]*u)/, ""))) envRepo = true; }
-        else if (/^-[i0v-]+P$/.test(t)) { a[j] = "-P"; j++; }
-        else if (t === "-S" || t === "--split-string" || /^-[i0v-]+S$/.test(t)) { extra.push(a.slice(j + 1).join(" ")); a.length = i; break; }
-        else if (/^(?:--split-string=|-[i0v-]*S)(.+)$/s.test(t)) { extra.push([t.replace(/^(?:--split-string=|-[i0v-]*S)/, ""), ...a.slice(j + 1)].join(" ")); a.length = i; break; }
-        else if (t.startsWith("-")) continue;
-        else if (/^[A-Za-z_]\w*=/.test(t)) { if (ENV_NAME_RE.test(t)) envRepo = true; } else break;
+      for (j = i + 1; j < a.length; j++) {
+        const t = a[j]; if (t === "--") { a.splice(j, 1); break; }
+        if (t === "-" || t === "--ignore-environment" || (/^-[i0v-]+/.test(t) && !t.startsWith("--") && t.includes("i"))) envRepo = true;
+        if (t === "-C" || t === "--chdir" || /^-[i0v-]+C$/.test(t)) { a[j] = "-C"; envRepo = true; j++; } else if (/^--chdir=|^-[i0v-]*C.+/.test(t)) envRepo = true;
+        else if (t === "-u" || t === "--unset" || /^-[i0v-]+u$/.test(t)) { a[j] = "-u"; if (ENV_NAME_RE.test(a[j + 1] || "")) envRepo = true; j++; } else if (/^(?:--unset=|-[i0v-]*u)(.+)/.test(t)) { if (ENV_NAME_RE.test(t.replace(/^(?:--unset=|-[i0v-]*u)/, ""))) envRepo = true; }
+        else if (t === "-P" || t === "--altpath" || /^-[i0v-]*P$/.test(t)) { a[j] = "-P"; j++; }
+        else if (t === "-S" || t === "--split-string" || /^-[i0v-]+S$/.test(t)) { extra.push(["env", unescEnvS(a[j + 1]), ...a.slice(j + 2)].join(" ")); a.length = i; break; }
+        else if (/^(?:--split-string=|-[i0v-]*S)(.+)$/s.test(t)) { extra.push(["env", unescEnvS(t.replace(/^(?:--split-string=|-[i0v-]*S)/, "")), ...a.slice(j + 1)].join(" ")); a.length = i; break; }
+        else if (!t.startsWith("-")) { if (/^[A-Za-z_]\w*=/.test(t)) { if (ENV_NAME_RE.test(t)) envRepo = true; } else break; }
       }
     }
-    const { argv, inline } = unwrap(a), wLen = inline.length ? a.length : a.length - argv.length;
+    const { argv, inline } = unwrap(a), wLen = inline.length ? a.length : a.length - argv.length, negated = (inline.length || extra.length ? c.argv : c.argv.slice(0, Math.max(0, c.argv.length - argv.length))).includes("!");
+    if (!c.nested) { if (negated) runId = ++chainSeq; prevNeg = negated; }
+    const masked = inhMask || negated || c.nested || (p >= 0 && MASK_OP_RE.test(m.slice(end).trimEnd())), andChain = !c.nested && !negated ? runId : 0;
     if (a.slice(0, wLen).some((w) => ENV_NAME_RE.test(w))) envRepo = true;
     const shellEnv = (!argv.length && !inline.length && !extra.length && c.argv.some((w) => ENV_NAME_RE.test(w))) || (/^(export|unset)$/.test(basename(argv[0])) && argv.slice(1).some((w) => ENV_NAME_RE.test(w)));
-    if (argv.length || shellEnv) out.push({ argv, redirects: c.redirects, raw: c.raw, heredoc: c.heredoc, nested: c.nested || depth > 0, wrapped: argv[0] !== c.argv[0], envRepo, shellEnv });
-    else if (c.redirects.length) out.push({ argv: [], redirects: c.redirects, raw: c.raw, heredoc: c.heredoc, nested: c.nested || depth > 0, envRepo });
+    if (argv.length || shellEnv || c.redirects.length) out.push({ argv: argv.length || shellEnv ? argv : [], redirects: c.redirects, raw: c.raw, heredoc: c.heredoc, nested: c.nested || depth > 0, ...(argv.length || shellEnv ? { wrapped: argv[0] !== c.argv[0], shellEnv } : {}), envRepo, andChain, masked });
     if (c.heredoc && /^(bash|sh|zsh|dash|ksh)$/.test(basename(argv[0])) && !/^(bash|sh|zsh|dash|ksh)$/.test(basename(unwrap(c.argv).argv[0]))) extra.push(c.heredoc);
-    for (const code of [...inline, ...extra]) for (const r of parseCmds(code, depth + 1, envRepo)) out.push({ ...r, nested: true });
+    for (const code of [...inline, ...extra]) for (const r of parseCmds(code, depth + 1, envRepo, masked, st)) out.push({ ...r, nested: true });
   }
   return out;
 }
@@ -441,26 +464,25 @@ function parseCmds(src, depth = 0, inhEnv = false) {
  * opts: { cwd, deployWorkflows }
  */
 export function classify(command, opts = {}) {
-  const full = String(command ?? ""), src = full.replace(/\\\r\n/g, ""), cmds = parseCmds(src), findings = [];
-  let cwd = opts.cwd || null, pendingCommit = false, repoMutated = false;
-  const unq = src.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, ""), hasCd = cmds.some((x) => /^(cd|pushd|popd)$/.test(basename(x.argv[0])));
-  const unknownRepo = cmds.some((x) => basename(x.argv[0]) === "popd" || ((x.nested || x.wrapped) && /^(cd|pushd)$/.test(basename(x.argv[0])))) || (hasCd && (/[|;\n]|(?:^|[^$\\])\(|(?<!&)&(?!&)/.test(unq)));
-  for (const c of cmds) if (c.nested && basename(c.argv[0]) === "git") gitFindings(c.argv, { onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } }, []);
+  const full = String(command ?? ""), src = full.replace(/\\\r\n/g, "\\\n"), st = { bg: false }, cmds = parseCmds(src, 0, false, false, st);
+  const findings = [];
+  let cwd = opts.cwd || null;
+  let pendingCommit = false, repoMutated = false, branchSwitched = false, refMoved = false;
+  const unknownRepo = cmds.some((x) => basename(x.argv[0]) === "popd" || ((x.nested || x.wrapped) && /^(cd|pushd)$/.test(basename(x.argv[0])))) || (cmds.some((x) => /^(cd|pushd|popd)$/.test(basename(x.argv[0]))) && (/[|;\n]|(?:^|[^$\\])\(/.test(maskShell(src)) || st.bg));
+  const mutCbs = { onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; }, onBranchSwitch: () => { branchSwitched = true; }, onRefMove: () => { refMoved = true; } };
+  for (const c of cmds) if (c.nested && basename(c.argv[0]) === "git") gitFindings(c.argv, mutCbs, []);
   const o = { deployWorkflows: opts.deployWorkflows || DEFAULT_DEPLOY_WORKFLOWS };
   for (const c of cmds) {
     if (c.shellEnv) repoMutated = true;
     const argv = c.argv;
     if (!argv.length) continue;
     const w0 = basename(argv[0]);
-    if (w0 === "cd" || w0 === "pushd") {
-      if (!c.nested) { let j = 1; while (w0 === "cd" && j < argv.length && /^-[LP]+$/.test(argv[j])) j++; const dd = argv[j] === "--" && ++j; cwd = (w0 === "pushd" && (j >= argv.length || (!dd && /^[+-]\d+$/.test(argv[j])))) || (!dd && argv[j]?.startsWith("-") && argv[j] !== "-") ? null : resolveCd(cwd, argv[j]); }
-      continue;
-    }
-    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated || Boolean(c.envRepo), pendingCommit, onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } };
+    if (w0 === "cd" || w0 === "pushd") { if (!c.nested) { let j = 1; while (w0 === "cd" && j < argv.length && /^-[LP]+$/.test(argv[j])) j++; const dd = argv[j] === "--" && ++j; cwd = (w0 === "pushd" && (j >= argv.length || (!dd && /^[+-]\d+$/.test(argv[j])))) || (!dd && argv[j]?.startsWith("-") && argv[j] !== "-") ? null : resolveCd(cwd, argv[j]); } continue; }
+    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated || Boolean(c.envRepo), pendingCommit, branchSwitched, refMoved, andChain: c.andChain, masked: c.masked, ...mutCbs };
     if (w0 === "git") gitFindings(argv, ctx, findings);
     else if (w0 === "gh") ghFindings(argv, ctx, findings, o);
     else if (w0 === "gradlew" || w0 === "gradle") gradleFindings(argv, ctx, findings);
     else otherFindings(w0, argv, ctx, findings);
   }
-  return { findings, commands: cmds };
+  return { findings, commands: cmds, hasBackground: st.bg };
 }

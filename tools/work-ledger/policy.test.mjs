@@ -1380,6 +1380,172 @@ console.log("sj4 lifecycle passed");
   assert.match(run.stdout, /sj4 lifecycle passed/);
 });
 
+test("SJ5: concurrent preToolUse below cap, masked/failed settlement, stop_bash failure cleanup, background &, negation, and branch/ref switches", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") cleanEnv[k] = v;
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj5-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const s1 = "1".repeat(40), s2 = "2".repeat(40);
+  const mkPolicyDeps = (rounds = 2, grants = []) => ({
+    data: { version: 1, updatedAt: null, approvals: [...grants], pending: [], validations: [], units: {} },
+    lookups: {
+      scopeRepo: async () => "example/project",
+      remoteRepo: async () => "example/project",
+      pushRemote: async () => "origin",
+      gitBranch: async () => "other-branch",
+      gitRev: async () => s1,
+      gitHead: async () => s1,
+      gitDirty: async () => false,
+      prPushState: async (_r, branch) => (branch === "feat" ? { status: "ok", pr: { repo: "example/project", pr: 42, number: 42, sha: s1, state: "OPEN", branch: "feat", copilotRounds: rounds, copilotReviews: [{ sha: s2 }] } } : { status: "none", pr: null }),
+      prHead: async () => ({ repo: "example/project", pr: 42, sha: s1, state: "OPEN", copilotRounds: rounds, copilotReviews: [{ sha: s2 }], copilotRequested: false, copilotReviewTotal: rounds }),
+    },
+    config: { ...DEFAULT_CONFIG },
+    now: Date.now(),
+    protectedDirs: [],
+    lockFile: path.join(tmp, "g.lock"),
+  });
+
+  // AC-1: in-command branch switch denies implicit push, and git reset --hard clears pre-resolved pushedSha
+  assert.match((await decide({ toolName: "bash", args: { command: "git checkout feat && git push" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(3))).deny || "", /exact destination branch/i);
+  const resetCap = await decide({ toolName: "bash", args: { command: "git reset --hard HEAD~1 && git push origin feat" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(3, [{ id: "g1", kind: "review", repo: "example/project", pr: 42, at: new Date().toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString(), usedAt: null }]));
+  assert.equal(resetCap.deny, null);
+  assert.equal(resetCap.post[0]?.sha, null, "git reset --hard before push must not freeze stale pre-reset SHA");
+
+  // SP-6: background & in sync mode is denied on push-branch and review-request
+  assert.match((await decide({ toolName: "bash", args: { command: "git push origin feat &" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(1))).deny || "", /synchronously/i);
+  assert.match((await decide({ toolName: "bash", args: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot &" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(1))).deny || "", /synchronously/i);
+
+  // AC-2 & CS-4: negated '! git push && gh pr edit' does NOT share push round; line-continued push after quoted echo DOES share
+  assert.match((await decide({ toolName: "bash", args: { command: "! git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(2))).deny || "", /3 Copilot review rounds/i);
+  assert.equal((await decide({ toolName: "bash", args: { command: 'echo "git push origin feat" || true; git push origin feat \\\r\n && gh pr edit 42 -R example/project --add-reviewer @copilot' }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(2))).deny, null);
+
+  // Runtime driver for CS-3, AC-3, CS-1, and CS-2
+  const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger"), binDir = path.join(tmp, "bin");
+  fs.mkdirSync(repoDir, { recursive: true }); fs.mkdirSync(homeDir, { recursive: true }); fs.mkdirSync(ledgerDir, { recursive: true }); fs.mkdirSync(binDir, { recursive: true });
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  execFileSync("git", ["init", "--quiet", "-b", "feat"], { cwd: repoDir, env: gitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd: repoDir, env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "v1\n");
+  execFileSync("git", ["add", "a.txt"], { cwd: repoDir, env: gitEnv });
+  execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "c1"], { cwd: repoDir, env: gitEnv });
+  const c1Sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, env: gitEnv, encoding: "utf8" }).trim();
+
+  const ghStateFile = path.join(tmp, "gh-state.json");
+  fs.writeFileSync(ghStateFile, JSON.stringify({ head: c1Sha, rounds: 1, requested: false, total: 1, failHead: false, delayMs: 0 }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(fakeGh, `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(ghStateFile)}, "utf8"));
+const args = process.argv.slice(2);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  if (st.delayMs > 0) await wait(st.delayMs);
+  if (args[0] === "pr" && args[1] === "view") {
+    if (st.failHead && args[2] === "42") process.exit(1);
+    const revs = Array.from({ length: st.rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer" }, state: "COMMENTED", commit: { oid: String(i + 1).repeat(40) } }));
+    const reqs = st.requested ? [{ login: "copilot-pull-request-reviewer" }] : [];
+    const totalRevs = st.total > st.rounds ? [...revs, ...Array.from({ length: st.total - st.rounds }, () => ({ author: { login: "copilot-pull-request-reviewer" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } }))] : revs;
+    process.stdout.write(JSON.stringify({ number: 42, headRefOid: st.head, state: "OPEN", headRefName: "feat", url: "https://github.com/example/project/pull/42", reviews: totalRevs, reviewRequests: reqs }));
+    return;
+  }
+  process.exit(1);
+})();
+`, { mode: 0o755 });
+
+  const driver = path.join(tmp, "driver-sj5.mjs");
+  fs.writeFileSync(driver, `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+await import(${JSON.stringify(pathToFileURL(path.join(root, "extension.mjs")).href)});
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const setGh = (patch) => fs.writeFileSync(${JSON.stringify(ghStateFile)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(ghStateFile)}, "utf8")), ...patch }));
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+const pre = (command, extra = {}) => options.hooks.onPreToolUse({ toolName: "bash", toolCallId: extra.toolCallId, toolArgs: { command, ...(extra.toolArgs || {}) }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const post = (command, text, extra = {}) => options.hooks.onPostToolUse({ toolName: extra.toolName || "bash", toolCallId: extra.toolCallId, toolArgs: { command, ...(extra.toolArgs || {}) }, toolResult: { resultType: extra.resultType || "success", textResultForLlm: text }, workingDirectory: process.cwd() });
+
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "init", data: { content: "start" } });
+await pre("true");
+
+// 1. CS-3: Parallel unbatched review requests at rounds=1 -> duplicate denied
+const [d1, d2] = await Promise.all([
+  pre("gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "dup1" }),
+  pre("gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "dup2" }),
+]);
+assert.equal([d1, d2].filter((x) => x?.permissionDecision === "deny").length, 1, "parallel duplicate review requests must deny second call");
+await post("gh pr edit 42 -R example/project --add-reviewer @copilot", "<shellId: 1 completed with exit code 1>", { toolCallId: d1 ? "dup2" : "dup1" });
+
+// 2. CS-3: Parallel unbatched push + review (and push + push) at rounds=2 (cap=3, 0 grants) -> second call denied
+setGh({ rounds: 2, total: 2 });
+const [p1, p2] = await Promise.all([
+  pre("git push origin feat", { toolCallId: "cap1" }),
+  pre("gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "cap2" }),
+]);
+assert.equal([p1, p2].filter((x) => x?.permissionDecision === "deny").length, 1, "parallel push + review at rounds=2 must not exceed reviewCap=3");
+await post(p1 ? "gh pr edit 42 -R example/project --add-reviewer @copilot" : "git push origin feat", "<shellId: 2 completed with exit code 1>", { toolCallId: p1 ? "cap2" : "cap1" });
+
+// 3. AC-3 & CS-1: At rounds=3 with 1 grant, bash tool-layer failure, masked push/upgrade when prHead fails, and masked standalone review when wasReq=true all preserve grant
+setGh({ rounds: 3, total: 3 });
+callbacks.get("user.message")({ id: "g1", data: { content: "review again #42" } });
+await pre("true");
+
+setGh({ failHead: true });
+assert.equal(await pre("git push origin feat", { toolCallId: "tf1" }), undefined);
+await post("git push origin feat", "Failed to spawn bash", { toolCallId: "tf1", resultType: "failure" });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "bash resultType=failure with null exit code must preserve grant");
+
+assert.equal(await pre("git push origin feat || true", { toolCallId: "mp1" }), undefined);
+await post("git push origin feat || true", "<shellId: 3 completed with exit code 0>", { toolCallId: "mp1" });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked git push || true when prHead is null must preserve grant");
+
+const muCmd = "(git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true";
+assert.equal(await pre(muCmd, { toolCallId: "mu1" }), undefined);
+await post(muCmd, "<shellId: 4 completed with exit code 0>", { toolCallId: "mu1" });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked push+review when prHead is null must preserve grant");
+
+setGh({ failHead: false, requested: true });
+assert.equal(await pre("gh pr edit 42 -R example/project --add-reviewer @copilot || true", { toolCallId: "mr1" }), undefined);
+await post("gh pr edit 42 -R example/project --add-reviewer @copilot || true", "<shellId: 5 completed with exit code 0>", { toolCallId: "mr1" });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked review when wasReq=true must preserve grant");
+setGh({ requested: false });
+
+// 4. CS-2: Failed stop_bash ("session not found") cleans up shellPosts and releases grantLeases when remote did not advance
+assert.equal(await pre("git push origin feat", { toolCallId: "bg1", toolArgs: { shellId: "gone-sh" } }), undefined);
+await post("git push origin feat", "<command with shellId: gone-sh is still running>", { toolCallId: "bg1", toolArgs: { shellId: "gone-sh" } });
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "grant locked while gone-sh running");
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolArgs: { shellId: "gone-sh" }, toolResult: { resultType: "failure", textResultForLlm: "Shell gone-sh not found" }, workingDirectory: process.cwd() });
+assert.equal(await pre("git push origin feat", { toolCallId: "after-stop" }), undefined, "failed stop_bash must release grant lease when remote unchanged");
+
+// 5. AC-3 race: while postToolUse awaits slow prHead for new SHA, grantLeases stays locked until ledger.update sets usedAt
+const newSha = "9".repeat(40);
+setGh({ head: newSha, delayMs: 120 });
+const postPromise = post("git push origin feat", "<shellId: 6 completed with exit code 0>", { toolCallId: "after-stop" });
+await new Promise((r) => setTimeout(r, 30));
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "grant must stay leased during async prHead settlement");
+await postPromise;
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "grant consumed once prHead settles");
+console.log("sj5 lifecycle passed");
+`);
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj5-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 45000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj5 lifecycle passed/);
+});
+
 
 
 
