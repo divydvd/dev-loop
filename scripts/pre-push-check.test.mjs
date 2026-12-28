@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { isTestFilePath, runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
+import { dirSymlinkType, isTestFilePath, runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
 
 function cleanGitEnv() {
   return Object.fromEntries(
@@ -635,7 +635,7 @@ if (mode === "detached_pr") {
     repoRoot: root,
     base: dirReplaceBase,
     route: "bug",
-    testCmd: `${JSON.stringify(process.execPath)} --input-type=module -e 'import { readFileSync } from "node:fs"; eval; const s = readFileSync("test/sub", "utf8"); if (!s.includes("42")) process.exit(0); process.exit(1);'`,
+    testCmd: `${JSON.stringify(process.execPath)} --input-type=module -e 'import assert from "node:assert/strict"; import { readFileSync } from "node:fs"; import { divide } from "./src/calc.mjs"; assert.match(readFileSync("test/sub", "utf8"), /42/); assert.equal(divide(1, 0), 42);'`,
     offline: true,
   });
   assert.equal(dirToFileRes.ok, true, JSON.stringify(dirToFileRes.failures));
@@ -715,7 +715,7 @@ if (mode === "detached_pr") {
 
   // F-3: Even when --test-cmd exits 1 normally (without timeout), detached background child workers are cleaned up
   const exit1PidFile = join(dirname(pidFile), "exit1-child.pid");
-  const spawnExit1Cmd = `sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(exit1PidFile)}; exit 1`;
+  const spawnExit1Cmd = `sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(exit1PidFile)}; printf 'ASSERTION_FAILED\\n' >&2; exit 1`;
   const exit1Res = runPrePushCheck({
     repoRoot: root,
     base: "main",
@@ -747,4 +747,242 @@ if (mode === "detached_pr") {
   });
   assert.equal(passOnBaseSecretRes.ok, false);
   assert.doesNotMatch(JSON.stringify(passOnBaseSecretRes), new RegExp(fakeToken));
+});
+
+test("CCR-1..CCR-6: Round-1 review fixes (--head SHA branch lookup & detached fail-closed, named-branch --pr OID ancestry, zero-worktree base snapshot, workspace symlink rebinding + Windows junction, and setup/load vs assertion failure contract)", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // CCR-6: Windows directory links use junction (no elevation required), POSIX uses dir
+  assert.equal(dirSymlinkType("win32"), "junction");
+  assert.equal(dirSymlinkType("darwin"), "dir");
+  assert.equal(dirSymlinkType("linux"), "dir");
+
+  // CCR-1 & CCR-2: --head <sha> matching current branch tip resolves branch name; detached HEAD without --pr/--offline fails closed; named-branch --pr checks OID ancestry
+  git(root, ["checkout", "-B", "feature/ccr-branch", baseSha]);
+  writeRepoFile(root, "src/calc.mjs", "export const divide = (a, b) => (b === 0 ? 0 : a / b);\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "feat: ccr branch commit 1"]);
+  const tipSha = git(root, ["rev-parse", "HEAD"]);
+
+  git(root, ["checkout", "-B", "other-fork-branch", baseSha]);
+  writeRepoFile(root, "src/fork.mjs", "export const forkOnly = true;\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "feat: unrelated fork commit"]);
+  const unrelatedForkSha = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["checkout", "feature/ccr-branch"]);
+
+  const ghCcr = makeFakeGh(
+    t,
+    `const target = process.argv[4];
+const mode = process.env.FAKE_CCR_GH_MODE || "cap";
+if (mode === "cap") {
+  if (target !== "feature/ccr-branch") {
+    process.stderr.write("unexpected gh target: " + target + "\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    number: 88,
+    state: "OPEN",
+    headRefName: "feature/ccr-branch",
+    headRefOid: ${JSON.stringify(tipSha)},
+    reviews: [
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, commit: { oid: "1111111" } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, commit: { oid: "2222222" } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, commit: { oid: "3333333" } }
+    ]
+  }));
+  process.exit(0);
+}
+if (mode === "same_branch_wrong_oid") {
+  process.stdout.write(JSON.stringify({
+    number: 89,
+    state: "OPEN",
+    headRefName: "feature/ccr-branch",
+    headRefOid: process.env.FAKE_CCR_PR_OID || "",
+    reviews: []
+  }));
+  process.exit(0);
+}`
+  );
+  t.after(() => {
+    delete process.env.FAKE_CCR_GH_MODE;
+    delete process.env.FAKE_CCR_PR_OID;
+  });
+
+  // CCR-1a: --head <tipSha> while on feature/ccr-branch resolves feature/ccr-branch and enforces 3-round cap
+  process.env.FAKE_CCR_GH_MODE = "cap";
+  const tipShaCapRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    head: tipSha,
+    route: "feature",
+    ghBin: ghCcr,
+  });
+  assert.equal(tipShaCapRes.ok, false, "--head <tipSha> on checked-out branch must still enforce PR review cap");
+  assert.ok(tipShaCapRes.failures.some((f) => f.code === "review_round_cap_reached"));
+
+  // CCR-1b: Detached HEAD (or unattached SHA) without --pr or --offline fails closed with review_lookup_failed
+  const unattachedRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    head: unrelatedForkSha,
+    route: "feature",
+    ghBin: ghCcr,
+  });
+  assert.equal(unattachedRes.ok, false, "unattached --head <sha> without --pr/--offline must fail closed");
+  assert.ok(unattachedRes.failures.some((f) => f.code === "review_lookup_failed"));
+  assert.equal(unattachedRes.checks.reviewRounds.status, "detached_head_requires_pr");
+
+  // CCR-2: Named local branch with explicit --pr whose headRefName matches but headRefOid is from another fork/base fails closed
+  process.env.FAKE_CCR_GH_MODE = "same_branch_wrong_oid";
+  for (const badOid of [unrelatedForkSha, baseSha, "not-a-hex-oid"]) {
+    process.env.FAKE_CCR_PR_OID = badOid;
+    const wrongForkPr = runPrePushCheck({
+      repoRoot: root,
+      base: "main",
+      route: "feature",
+      pr: 89,
+      ghBin: ghCcr,
+    });
+    assert.equal(wrongForkPr.ok, false, `named branch --pr with headRefOid=${badOid} must fail closed`);
+    assert.ok(wrongForkPr.failures.some((f) => f.code === "review_lookup_failed"));
+  }
+  process.env.FAKE_CCR_PR_OID = tipSha;
+  const matchingPr = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "feature",
+    pr: 89,
+    ghBin: ghCcr,
+  });
+  assert.equal(matchingPr.ok, true, JSON.stringify(matchingPr.failures));
+
+  // CCR-3: Revert-to-Red materializes base snapshot WITHOUT creating another git worktree (even mid-run) and without .git inside snapshot
+  git(root, ["checkout", "-B", "bug/zero-worktree", baseSha]);
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  if (b === 0) return 0;\n  return a / b;\n}\n");
+  writeRepoFile(
+    root,
+    "test/zero-wt.test.mjs",
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { execFileSync } from "node:child_process";',
+      'import { existsSync } from "node:fs";',
+      'import { divide } from "../src/calc.mjs";',
+      'test("no extra git worktree exists mid-run and divide(1,0) === 0", () => {',
+      '  assert.equal(existsSync(".git"), false, "snapshot must not expose .git");',
+      `  const wtOut = execFileSync("git", ["-C", ${JSON.stringify(root)}, "worktree", "list", "--porcelain"], { encoding: "utf8" });`,
+      '  const count = wtOut.trim().split(/\\n\\n+/).filter(Boolean).length;',
+      '  if (count !== 1) process.exit(0);',
+      '  assert.equal(divide(1, 0), 0);',
+      "});",
+      "",
+    ].join("\n")
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: guard zero without extra git worktree"]);
+  const zeroWtRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/zero-wt.test.mjs",
+    offline: true,
+  });
+  assert.equal(zeroWtRes.ok, true, `Revert-to-Red created extra git worktree or failed: ${JSON.stringify(zeroWtRes.failures)}`);
+
+  // CCR-4: Ignored node_modules workspace symlink (@scope/pkg -> ../../packages/pkg) rebinds to snapshot base package instead of live HEAD
+  git(root, ["checkout", "-B", "main-ws-base", baseSha]);
+  writeRepoFile(root, ".gitignore", "node_modules/\n.venv/\n");
+  writeRepoFile(root, "packages/pkg/package.json", '{"name":"@scope/pkg","type":"module","exports":"./index.mjs"}\n');
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const calc = () => 1;\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "chore: workspace base"]);
+  const wsBaseSha = git(root, ["rev-parse", "HEAD"]);
+
+  git(root, ["checkout", "-b", "bug/ws-fix"]);
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const calc = () => 2;\n");
+  writeRepoFile(
+    root,
+    "test/ws.test.mjs",
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { calc } from "@scope/pkg";',
+      'import { ext } from "ext-pkg";',
+      'test("workspace package uses base snapshot (1) instead of live HEAD (2)", () => {',
+      '  assert.equal(calc() + ext(), 12);',
+      "});",
+      "",
+    ].join("\n")
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: workspace calc returns 2"]);
+
+  // Populate gitignored node_modules with external package + @scope/pkg symlink into live repo packages/pkg
+  writeRepoFile(root, "node_modules/ext-pkg/package.json", '{"name":"ext-pkg","type":"module","exports":"./index.mjs"}\n');
+  writeRepoFile(root, "node_modules/ext-pkg/index.mjs", "export const ext = () => 10;\n");
+  mkdirSync(join(root, "node_modules/@scope"), { recursive: true });
+  symlinkSync("../../packages/pkg", join(root, "node_modules/@scope/pkg"), dirSymlinkType());
+
+  const wsRes = runPrePushCheck({
+    repoRoot: root,
+    base: wsBaseSha,
+    route: "bug",
+    testCmd: "node --test test/ws.test.mjs",
+    offline: true,
+  });
+  assert.equal(wsRes.ok, true, `workspace symlink leaked HEAD code into base snapshot: ${JSON.stringify(wsRes.failures)}`);
+
+  // Editable .pth file in ignored .venv referencing live repo root fails closed with revert_to_red_workspace_link
+  writeRepoFile(root, ".venv/lib/python3.12/site-packages/_editable_pkg.pth", `${join(root, "packages/pkg")}\n`);
+  const pthRes = runPrePushCheck({
+    repoRoot: root,
+    base: wsBaseSha,
+    route: "bug",
+    testCmd: "node --test test/ws.test.mjs",
+    offline: true,
+  });
+  assert.equal(pthRes.ok, false);
+  assert.ok(pthRes.failures.some((f) => f.code === "revert_to_red_workspace_link"));
+  rmSync(join(root, ".venv"), { recursive: true, force: true });
+  rmSync(join(root, "node_modules"), { recursive: true, force: true });
+
+  // CCR-5: Setup/module-load/missing-symbol/missing-file/silent-exit-1 errors fail revert_to_red_setup_or_load_error (never proven_red_on_base)
+  git(root, ["checkout", "-B", "bug/new-export", baseSha]);
+  writeRepoFile(
+    root,
+    "src/calc.mjs",
+    "export function divide(a, b) { return a / b; }\nexport function safeDivide(a, b) { return b === 0 ? 0 : a / b; }\n"
+  );
+  writeRepoFile(
+    root,
+    "test/new-export.test.mjs",
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { safeDivide } from "../src/calc.mjs";\ntest("safeDivide", () => assert.equal(safeDivide(4, 0), 0));\n'
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: add safeDivide absent from base"]);
+
+  // 5a: Importing safeDivide absent on base throws SyntaxError (missing export) -> must NOT count as proven_red_on_base
+  const missingExportRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/new-export.test.mjs",
+    offline: true,
+  });
+  assert.equal(missingExportRes.ok, false, "missing export on base must fail revert_to_red_setup_or_load_error");
+  assert.ok(missingExportRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+
+  // 5b: Missing test file path and opaque exit 1 without assertion/test report also fail revert_to_red_setup_or_load_error
+  for (const badCmd of ["node --test test/does-not-exist.test.mjs", "exit 1"]) {
+    const badLoadRes = runPrePushCheck({
+      repoRoot: root,
+      base: "main",
+      route: "bug",
+      testCmd: badCmd,
+      offline: true,
+    });
+    assert.equal(badLoadRes.ok, false, `badCmd=${badCmd} must fail revert_to_red_setup_or_load_error`);
+    assert.ok(badLoadRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+  }
 });

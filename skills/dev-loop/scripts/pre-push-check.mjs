@@ -1,16 +1,54 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { computeDiffMoveStats, GIT_PATH_ARGS, isDirectCli } from "./diff-move-budget.mjs";
 import { sanitizeSecretText } from "./pack-loader.mjs";
 
 export const VALID_ROUTES = new Set(["feature", "bug", "refactor", "trivial"]), DEFAULT_REVIEW_CAP = 3;
+export const dirSymlinkType = (platform = process.platform) => (platform === "win32" ? "junction" : "dir");
 const COPILOT_REVIEWER_RE = /^copilot-pull-request-reviewer(?:\[bot\])?$/i, NO_PR_STDERR_RE = /no pull requests found|could not resolve to a PullRequest/i;
 const PLAN_OR_SPEC_RE = /^docs\/superpowers\/(?:plans|specs)\//;
 const SHA_EVIDENCE_RE = /(?:\b(?:passed|failed|tested)\s+at\s+(?:`?[0-9a-f]{7,40}\b|`?head\b)|\|\s*(?:passed|failed)\s*\||\btested identity\b[^\n]*`[0-9a-f]{7,40}`)/gi;
+const SETUP_OR_LOAD_ERR_RE = new RegExp([
+  "Error \\[(?:ERR_MODULE_NOT_FOUND|ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_LOAD_ESMODULE|ERR_UNKNOWN_FILE_EXTENSION)\\]",
+  "\\bcode:\\s*['\"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)['\"]",
+  "^\\s*Error: Cannot find (?:module|package) ['\"]",
+  "^\\s*SyntaxError: The requested module ['\"][^\\n]+['\"] does not provide an export named ['\"]",
+  "^\\s*SyntaxError: [^\\n]+ is not exported from ['\"]",
+  "Failed to resolve import ['\"]",
+  "^Could not find ['\"]",
+  "^\\s*at TestHook\\.run\\b",
+  "^\\s*'test failed'\\s*$",
+  "^\\s*TypeError(?:\\s*\\[Error\\])?: [^\\n]*is not a function\\s*\\n\\s*at [^\\n]*(?:\\.(?:test|spec)\\.[A-Za-z0-9]+|[/\\\\](?:test|tests|__tests__)[/\\\\])",
+  "^\\s*(?:E\\s+)?(?:ImportError|ModuleNotFoundError):",
+  "^\\s*(?:E\\s+)?AttributeError: module ['\"][^\\n]+['\"] has no attribute ['\"]",
+  "^(?:ERROR collecting |collected 0 items\\b)",
+  "^ℹ tests 0\\b",
+  "^\\s*(?:No tests? (?:suite )?found|no test files)\\b",
+  "^npm (?:ERR!|error) Missing script:",
+  "\\[(?:build|setup) failed\\]\\s*$",
+  "^error(?:\\[E\\d+\\])?: could not compile\\b",
+  "^> Task :[^\\n]*compile[^\\n]* FAILED\\b",
+  ":\\d+:(?:\\d+:)?\\s*error:\\s*(?:cannot find symbol|Unresolved reference:)",
+  "\\berror TS(?:2304|2305|2307|2339):",
+].join("|"), "m");
+const TEST_ASSERTION_FAIL_RE = new RegExp([
+  "\\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError|ComparisonFailure|ASSERTION_FAILED)\\b",
+  "\\bAssertion failed\\b",
+  "ℹ tests [1-9]\\d*[\\s\\S]*ℹ fail [1-9]\\d*",
+  "=+ FAILURES =+|\\bFAILED\\s+\\S+::\\S+|\\bFAILED \\(failures=[1-9]\\d*",
+  "^\\s*FAIL\\s+\\S+",
+  "\\bTests\\s+[1-9]\\d*\\s+failed\\b",
+  "^--- FAIL:\\s+\\S+",
+  "^test \\S+ \\.\\.\\. FAILED$",
+  "\\bpanicked at\\b",
+  "\\S+\\s+>\\s+\\S+\\s+FAILED$",
+  "\\bFailures:\\s*[1-9]\\d*",
+  "\\bXCTAssert",
+].join("|"), "m");
 const UNSAFE_ENV_RE = /^(?:NODE_|GIT_|LD_|DYLD_|BASH_FUNC_|BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|ZDOTDIR$|PYTHON(?:STARTUP|PATH|INSPECT)$|RUBY(?:OPT|LIB)$|PERL(?:5OPT|5LIB|LIB)$)/i;
 const badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 }), lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
 const cleanSubprocEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k === "NODE_EXTRA_CA_CERTS" || !UNSAFE_ENV_RE.test(k))), PYTHONDONTWRITEBYTECODE: "1" });
@@ -65,18 +103,20 @@ function checkShaChase(realRoot, mergeBaseSha, headSha) {
   return { ok: true, status: "legitimate_plan_prose_edit" };
 }
 
-function resolveBranchName(realRoot, cleanHead) {
+function resolveBranchName(realRoot, cleanHead, headSha) {
   try {
     if (cleanHead === "HEAD") return runGit(realRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).trim();
     const full = runGit(realRoot, ["rev-parse", "--symbolic-full-name", cleanHead]).trim();
-    return full.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : "";
+    if (full.startsWith("refs/heads/")) return full.slice("refs/heads/".length);
+    if (runGit(realRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).trim() === headSha) return runGit(realRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).trim();
+    return "";
   } catch { return ""; }
 }
 
 function checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin }) {
   if (offline) return { ok: true, status: "offline_skipped", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
-  const explicitPr = pr !== null && pr !== undefined, branchName = resolveBranchName(realRoot, cleanHead), target = explicitPr ? String(pr) : branchName;
-  if (!target) return { ok: true, status: "detached_head_no_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
+  const explicitPr = pr !== null && pr !== undefined, branchName = resolveBranchName(realRoot, cleanHead, headSha), target = explicitPr ? String(pr) : branchName;
+  if (!target) return { ok: false, code: "review_lookup_failed", status: "detached_head_requires_pr", message: "Cannot resolve local branch for PR review lookup; pass --pr <number> or --offline." };
   if (target.startsWith("-")) return { ok: false, code: "review_lookup_failed", status: "unsafe_branch", message: "Refusing leading-dash branch target for gh pr view." };
   const res = spawnSync(ghBin, ["pr", "view", target, ...(repo ? ["-R", repo] : []), "--json", "number,state,headRefName,headRefOid,reviews"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false, timeout: 15_000, killSignal: "SIGKILL", encoding: "utf8" });
   if (res.error || res.status !== 0) {
@@ -88,8 +128,8 @@ function checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, p
   if (data?.state !== "OPEN") return explicitPr ? { ok: false, code: "review_lookup_failed", status: "pr_not_open", message: `Explicit --pr #${pr} is ${sanitizeSecretText(String(data?.state ?? "not OPEN"), 40)} (expected OPEN).` } : { ok: true, status: "no_open_pr", prNumber: data?.number ?? null, state: data?.state ?? null, copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
   const prBranch = typeof data?.headRefName === "string" ? data.headRefName.trim() : "", prOid = typeof data?.headRefOid === "string" ? data.headRefOid.trim() : "";
   const isAnc = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status === 0;
-  const detachedOk = /^[0-9a-f]{7,40}$/i.test(prOid) && isAnc(prOid, headSha) && (headSha === mergeBaseSha || !isAnc(prOid, mergeBaseSha));
-  if (explicitPr && (!prBranch || (branchName ? prBranch !== branchName : !detachedOk))) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} head ("${sanitizeSecretText(prBranch || prOid, 120)}") does not match local head ("${sanitizeSecretText(branchName || headSha.slice(0, 7), 120)}").` };
+  const oidOk = /^[0-9a-f]{7,40}$/i.test(prOid) && isAnc(prOid, headSha) && (headSha === mergeBaseSha || !isAnc(prOid, mergeBaseSha));
+  if (explicitPr && (!prBranch || !oidOk || (branchName && prBranch !== branchName))) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} head ("${sanitizeSecretText(prBranch || prOid, 120)}" @ ${sanitizeSecretText(prOid || "unknown", 40)}) does not match local head ("${sanitizeSecretText(branchName || headSha.slice(0, 7), 120)}").` };
   const oids = new Set(); let missingOids = 0;
   for (const rev of Array.isArray(data.reviews) ? data.reviews : []) {
     if (!COPILOT_REVIEWER_RE.test(rev?.author?.login ?? "")) continue;
@@ -101,7 +141,7 @@ function checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, p
   return { ok: true, status: copilotRounds >= DEFAULT_REVIEW_CAP ? "owner_extra_round" : "within_cap", prNumber: data.number, copilotRounds, cap: DEFAULT_REVIEW_CAP };
 }
 
-function prepareSafeWorktreeTarget(wtRoot, relPath, isDelete = false) {
+function prepareSafeSnapshotTarget(wtRoot, relPath, isDelete = false) {
   if (!isSafeRelPath(relPath) || lstatOrNull(wtRoot)?.isSymbolicLink()) return false;
   const parts = relPath.split("/");
   for (let i = 0, cur = wtRoot; i < parts.length - 1; i += 1) {
@@ -111,6 +151,59 @@ function prepareSafeWorktreeTarget(wtRoot, relPath, isDelete = false) {
     if (!st.isDirectory()) { if (isDelete) return true; rmSync(cur, { force: true }); }
   }
   return resolve(wtRoot, relPath).startsWith(`${wtRoot}${sep}`);
+}
+
+function linkIgnoredDeps(realRoot, wtRoot) {
+  const isInside = (p, dir) => p === dir || p.startsWith(`${dir}${sep}`), rootSlash = realRoot.replaceAll("\\", "/");
+  for (const depDir of ["node_modules", ".venv", "vendor"]) {
+    const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir);
+    if (!lstatOrNull(srcDep)?.isDirectory() || lstatOrNull(dstDep)) continue;
+    if (spawnSync("git", ["check-ignore", "-q", "--", depDir], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status !== 0) continue;
+    const repoLinks = new Map(), stack = [""];
+    while (stack.length) {
+      const relDir = stack.pop(), absDir = relDir ? join(srcDep, relDir) : srcDep;
+      for (const ent of readdirSync(absDir, { withFileTypes: true })) {
+        const rel = relDir ? `${relDir}/${ent.name}` : ent.name, full = join(absDir, ent.name);
+        if (ent.isSymbolicLink()) {
+          let target = "";
+          try { target = realpathSync(full); } catch { try { target = resolve(dirname(full), readlinkSync(full)); } catch {} }
+          if (target && isInside(target, realRoot) && !isInside(target, srcDep)) repoLinks.set(rel, target);
+        } else if (ent.isDirectory()) stack.push(rel);
+        else if (ent.isFile() && (/\.(?:pth|egg-link)$/i.test(ent.name) || /^__editable__.*\.py$/i.test(ent.name))) {
+          const txt = readFileSync(full, "utf8");
+          if (txt.includes(realRoot) || txt.includes(rootSlash)) return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Ignored ${depDir} contains editable path link (${sanitizeSecretText(rel, 120)}) into live checkout; pass --skip-revert-to-red <reason>.` };
+        }
+      }
+    }
+    if (!repoLinks.size) { symlinkSync(srcDep, dstDep, dirSymlinkType()); continue; }
+    for (const rel of repoLinks.keys()) {
+      const parts = rel.split("/");
+      if (parts.length > 2 || (parts.length === 2 && !parts[0].startsWith("@") && parts[0] !== ".bin")) {
+        return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Ignored ${depDir} contains nested workspace link (${sanitizeSecretText(rel, 120)}) into live checkout; pass --skip-revert-to-red <reason>.` };
+      }
+    }
+    const linkEntry = (srcEntry, dstEntry, repoTarget) => {
+      const target = repoTarget ? join(wtRoot, relative(realRoot, repoTarget)) : srcEntry;
+      if (repoTarget && !lstatOrNull(target)) return;
+      let realTarget = target, isDir = false;
+      try { realTarget = realpathSync(target); isDir = statSync(realTarget).isDirectory(); } catch { return; }
+      if (repoTarget && !isInside(realTarget, wtRoot)) return;
+      if (isDir) symlinkSync(realTarget, dstEntry, dirSymlinkType());
+      else if (process.platform === "win32") copyFileSync(realTarget, dstEntry);
+      else symlinkSync(realTarget, dstEntry);
+    };
+    mkdirSync(dstDep, { recursive: true });
+    for (const ent of readdirSync(srcDep, { withFileTypes: true })) {
+      const prefix = `${ent.name}/`;
+      if (ent.isDirectory() && (ent.name.startsWith("@") || ent.name === ".bin") && [...repoLinks.keys()].some((k) => k.startsWith(prefix))) {
+        mkdirSync(join(dstDep, ent.name), { recursive: true });
+        for (const sub of readdirSync(join(srcDep, ent.name), { withFileTypes: true })) {
+          linkEntry(join(srcDep, ent.name, sub.name), join(dstDep, ent.name, sub.name), repoLinks.get(`${ent.name}/${sub.name}`));
+        }
+      } else linkEntry(join(srcDep, ent.name), join(dstDep, ent.name), repoLinks.get(ent.name));
+    }
+  }
+  return { ok: true };
 }
 
 function runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs }) {
@@ -137,28 +230,35 @@ function runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipR
     treeInfo.set(entry.slice(tabIdx + 1), { mode: meta[0], oid: meta[2] });
   }
   const orderedTests = [...changedTests.filter((t) => t.status === "D"), ...changedTests.filter((t) => t.status !== "D")];
-  const tmpRaw = mkdtempSync(join(tmpdir(), "dev-loop-rtr-")), wtRoot = join(realpathSync(tmpRaw), `wt-${process.pid}`);
+  const gitDir = resolve(realRoot, runGit(realRoot, ["rev-parse", "--git-dir"]).trim());
+  const tmpRaw = mkdtempSync(join(tmpdir(), "dev-loop-rtr-")), tmpDir = realpathSync(tmpRaw), wtRoot = join(tmpDir, `snap-${process.pid}`);
   try {
-    runGit(realRoot, ["worktree", "add", "--detach", "--quiet", wtRoot, mergeBaseSha]);
+    mkdirSync(wtRoot, { recursive: true });
+    const snapEnv = { ...cleanSubprocEnv(), GIT_INDEX_FILE: join(tmpDir, "base.index") };
+    for (const gArgs of [["--git-dir", gitDir, "read-tree", mergeBaseSha], ["--git-dir", gitDir, "checkout-index", "-a", "-f", `--prefix=${wtRoot}${sep}`]]) {
+      const gr = spawnSync("git", gArgs, { cwd: wtRoot, env: snapEnv, shell: false, encoding: "utf8" });
+      if (gr.error || gr.status !== 0) return { ok: false, code: "revert_to_red_runner_error", status: "snapshot_error", message: `Failed to materialize base snapshot: ${sanitizeSecretText(String(gr.stderr || gr.error?.message || gr.status).trim(), 240)}` };
+    }
     for (const item of orderedTests) {
-      if (!prepareSafeWorktreeTarget(wtRoot, item.path, item.status === "D")) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(item.path, 160)}` };
+      if (!prepareSafeSnapshotTarget(wtRoot, item.path, item.status === "D")) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(item.path, 160)}` };
       const absTarget = join(wtRoot, item.path); rmSync(absTarget, { recursive: true, force: true });
       if (item.status === "D") continue;
       const info = treeInfo.get(item.path); if (!info?.oid) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Missing git blob for test path: ${sanitizeSecretText(item.path, 160)}` };
       mkdirSync(dirname(absTarget), { recursive: true }); writeFileSync(absTarget, runGit(realRoot, ["cat-file", "blob", info.oid], null)); chmodSync(absTarget, info.mode === "100755" ? 0o755 : 0o644);
     }
-    for (const depDir of ["node_modules", ".venv", "vendor"]) { const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir); if (lstatOrNull(srcDep)?.isDirectory() && !lstatOrNull(dstDep) && spawnSync("git", ["check-ignore", "-q", "--", depDir], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status === 0) symlinkSync(srcDep, dstDep, "dir"); }
+    const depRes = linkIgnoredDeps(realRoot, wtRoot);
+    if (!depRes.ok) return depRes;
     const [shBin, shArgs] = process.platform === "win32" ? ["cmd.exe", ["/d", "/s", "/c", cmd]] : ["/bin/sh", ["-c", cmd]];
     const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, detached: process.platform !== "win32", timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
     if (res.pid) { if (process.platform === "win32") { if (res.signal || res.error) spawnSync("taskkill", ["/T", "/F", "/PID", String(res.pid)], { stdio: "ignore", windowsHide: true }); } else try { process.kill(-res.pid, "SIGKILL"); } catch {} }
-    const snippet = sanitizeSecretText(`${res.stderr || ""}\n${res.stdout || ""}`, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
+    const combinedOut = `${res.stderr || ""}\n${res.stdout || ""}`, snippet = sanitizeSecretText(combinedOut, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
     if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${errDetail}` };
     if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${safeCmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
+    const pytestSetupExit = /\bpytest\b/.test(cmd) && res.status >= 2 && res.status <= 5;
+    if (pytestSetupExit || SETUP_OR_LOAD_ERR_RE.test(combinedOut) || !TEST_ASSERTION_FAIL_RE.test(combinedOut)) return { ok: false, code: "revert_to_red_setup_or_load_error", status: "setup_or_load_error", exitCode: res.status, message: `Revert-to-Red "${safeCmd}" failed during setup/module load or without an assertion/test failure report: ${errDetail}. Test via an interface present on base, emit ASSERTION_FAILED, or pass --skip-revert-to-red <reason>.` };
     return { ok: true, status: "proven_red_on_base", exitCode: res.status, testFiles: changedTests.map((t) => t.path) };
   } finally {
-    const rmRes = spawnSync("git", ["worktree", "remove", "--force", wtRoot], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
     rmSync(tmpRaw, { recursive: true, force: true });
-    if (rmRes.status !== 0) spawnSync("git", ["worktree", "prune"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
   }
 }
 
