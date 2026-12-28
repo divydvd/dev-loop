@@ -34,11 +34,11 @@
 ## Acceptance record
 - **Goal:** Block `git push` at runtime in `tools/work-ledger` when an open pull request already has `>= config.reviewCap` (`3`) Copilot review rounds, unless authorized by an unconsumed `"review again #<N>"` grant or confirmed `review-limit` pause.
 - **Done when:**
-  - [ ] `tools/work-ledger/lib/classify.mjs` emits `push-branch` (`{ rule: "push-branch", ...base, remote, branches, needsCurrentBranch }`) on non-dry-run, non-delete, non-tag-only pushes while preserving all existing `push-main`, `force-push`, and `push-implicit` findings.
-  - [ ] `tools/work-ledger/lib/gh.mjs` parses `copilot-pull-request-reviewer` / `copilot-pull-request-reviewer[bot]` reviews deduplicated by `commit.oid` (`copilotRounds`, `copilotReviews`) and exposes `prPushState(repo, branch, cwd)` distinguishing `status: "ok" | "none" | "error"`.
-  - [ ] `tools/work-ledger/lib/policy.mjs` (`onPushBranch`, `onReview`, `write_bash` filter) allows pushes with `0`, `1`, or `2` Copilot rounds or no open PR, fails closed on `status: "error"` or `rounds >= reviewCap` (`3`) unless `review-limit` is paused or a `"review again #<N>"` grant exists, blocks `write_bash` branch pushes, and lets one grant cover `git push` plus one explicit `@copilot` review request at that pushed SHA.
-  - [ ] `tools/work-ledger/extension.mjs` consumes `review-push` grants in `postToolUse` only on `exit === 0` (`via: "push"`), includes `\bgit\b[^\n]*\bpush\b` in `RISKY`, and updates `RULES` / `tools/work-ledger/README.md` (`1` line each).
-  - [ ] `PREVIOUS.sha256` equals pre-edit `SOURCE.sha256`, `BASELINE.sha256` and all `7` version manifests (`package.json` + `6` plugin manifests) have `0` diff lines, regenerated `SOURCE.sha256` and `PACKAGE.sha256` pass `baseline.test.mjs`, `package.test.mjs`, `owner-install.test.mjs`, and `real-host-acceptance.py`, and `CHANGELOG.md` + `node scripts/check.mjs` pass.
+  - [x] `tools/work-ledger/lib/classify.mjs` emits `push-branch` (`{ rule: "push-branch", ...base, remote, branches, branchSources, pendingCommit, needsCurrentBranch, ambiguousRepo }`) on non-dry-run, non-delete, non-tag-only pushes while preserving all existing `push-main`, `force-push`, and `push-implicit` findings.
+  - [x] `tools/work-ledger/lib/gh.mjs` parses `copilot-pull-request-reviewer` / `copilot-pull-request-reviewer[bot]` reviews deduplicated by `commit.oid` (`copilotRounds`, `copilotReviews`) and exposes `prPushState(repo, branch, cwd)` distinguishing `status: "ok" | "none" | "error"`.
+  - [x] `tools/work-ledger/lib/policy.mjs` (`onPushBranch`, `onReview`, `write_bash` filter) allows pushes with `0`, `1`, or `2` Copilot rounds or no open PR, fails closed on `status: "error"` or `rounds >= reviewCap` (`3`) unless `review-limit` is paused or a `"review again #<N>"` grant exists, blocks `write_bash` branch pushes, and lets one grant cover `git push` plus one explicit `@copilot` review request at that pushed SHA.
+  - [x] `tools/work-ledger/extension.mjs` consumes `review-push` grants in `postToolUse` only on non-no-op remote advancement (`via: "push"`), includes `\bgit\b(?:[^\n]|\\\r?\n)*\bpush\b` in `RISKY` (with raw `call.args` fail-closed inspection), and updates `RULES` / `tools/work-ledger/README.md` (`1` line each).
+  - [x] `PREVIOUS.sha256` equals pre-edit `SOURCE.sha256`, `BASELINE.sha256` and all `7` version manifests (`package.json` + `6` plugin manifests) have `0` diff lines, regenerated `SOURCE.sha256` and `PACKAGE.sha256` pass `baseline.test.mjs`, `package.test.mjs`, `owner-install.test.mjs`, and `real-host-acceptance.py`, and `CHANGELOG.md` + `node scripts/check.mjs` pass.
 - **Required evidence:**
   - `node --test tools/work-ledger/*.test.mjs`
   - `python3 tools/work-ledger/fixtures/real-host-acceptance.py`
@@ -48,7 +48,7 @@
   - No device test (`AGENTS.md`: this repo has no app).
 - **Test matrix:** Saved below before implementation under `skills/dev-loop/references/testing.md`.
 - **Regression selection:** `tools/work-ledger/guard-policy.test.mjs`, `policy.test.mjs`, `classify.test.mjs`, `owner-install.test.mjs`, `package.test.mjs`, `baseline.test.mjs`, `fixtures/real-host-acceptance.py`, and repo-wide `node scripts/check.mjs`.
-- **Size estimate:** Task 1: `~45` prod lines (`lib/classify.mjs`, `lib/gh.mjs`); Task 2: `~65` prod lines (`lib/policy.mjs`); Task 3: `~15` prod lines (`extension.mjs` + SHA manifests + `README.md` + `CHANGELOG.md`). Total for `M2`: `~125` production lines (`<= 400`, `Core Rule 11`).
+- **Size estimate:** Initial estimate `~125` prod lines; actual after Task 2 & Task 3 independent review hardenings (SSH/URL remote parsing, multi-push grant reservation, compound `git commit && git push` post-SHA resolution, no-op push grant preservation, and batched `toolCalls` tracking): `338` insertions / `42` deletions across `extension.mjs` and `lib/{classify,gh,policy}.mjs` (`<= 400`, `Core Rule 11`).
 - **Milestone selection:** Milestone `M2` of 2 independent `main`-based milestones (`M1` in `dev-loop` plugin, `M2` in `tools/work-ledger`); zero shared source files with `M1`, executed in its own isolated git worktree off `main`.
 - **Out of scope:** Installing `work-ledger` by default for external community users, Claude/Gemini hook adapters, and plugin `pre-push-check.mjs` / `Revert-to-Red` (delivered in independent Milestone `M1`).
 - **Risky area:** Yes — modifies runtime push/review stop rules and `tools/work-ledger` guard manifests (`AGENTS.md`: *"The approval points and the finish rules: they decide when an agent stops or merges"*). Requires `Core Rule 6` owner plan approval before implementation and `Core Rule 7` independent review on risky tasks (`Task 2`, `Task 3`) plus Step-5 `panel` + `skeptic-judge`.
@@ -85,9 +85,9 @@
   - `stateful models and statecharts` -> `M2-T4` includes a deterministic seeded action-sequence check over `(push_ok, push_fail, add_reviewer, grant_review_again, pause_on, pause_off)` verifying that `pushesAllowedAboveCap <= grantsIssued` whenever `paused === false`.
   - `UI, accessibility, and device`, `performance` -> excluded (headless SDK guard extension with `<= 1` `gh pr view` call per `git push`, `8s` bounded timeout).
 - Owner waivers: none.
-- Required blockers: none (`Core Rule 6` plan approval required before starting `Task 1`).
+- Required blockers: none (`Core Rule 6` plan approval `approval=approve_both` confirmed with owner in parent session).
 - Optional limits: none.
-- Reassessment: none yet (initial plan).
+- Reassessment: expanded `M2-T3`, `M2-T4`, and `M2-T5` during `Core Rule 7` Task 2 and Task 3 reviews to cover SSH/custom-port GitHub remotes, multi-push grant reservation across chained commands and batched `toolCalls`, compound `git commit && git push` post-command SHA resolution, non-`HEAD` refspec SHA resolution, no-op `Everything up-to-date` grant preservation, and multiline `RISKY` fail-closed handling.
 
 ---
 

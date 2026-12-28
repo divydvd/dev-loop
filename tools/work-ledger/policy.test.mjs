@@ -219,7 +219,7 @@ test("one review-again grant covers one push plus at most one explicit @copilot 
   const chained = await f.call("git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot");
   assert.equal(chained.deny, null);
   assert.deepEqual(chained.post, [
-    { kind: "review-push", repo: "example/project", pr: 42, sha: "4".repeat(40), remoteSha: "3".repeat(40), grantId: "g1" },
+    { kind: "review-push", repo: "example/project", pr: 42, sha: "4".repeat(40), remoteSha: "3".repeat(40), grantId: "g1", cwd: "/project", srcRef: "feat" },
     { kind: "review-upgrade", repo: "example/project", pr: 42, sha: "4".repeat(40) },
   ]);
 
@@ -584,6 +584,211 @@ console.log("extension push lifecycle passed");
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /extension push lifecycle passed/);
 });
+
+test("M2-T5: commit-before-push, non-HEAD/no-op pushes, multiline RISKY fallback, and batched toolCalls", async (t) => {
+  // 1. Line-continued git push matches RISKY_COMMAND_RE
+  assert.match("bash git \\\npush origin feat", policyMod.RISKY_COMMAND_RE);
+
+  // 2. No-op push (sha === remoteSha) does not burn owner grant in applyReviewPost
+  const noopData = emptyLedger();
+  noopData.approvals.push({
+    id: "g-noop",
+    kind: "review",
+    repo: "example/project",
+    pr: 42,
+    at: "2026-12-28T11:00:00Z",
+    expiresAt: "2026-12-29T11:00:00Z",
+    sessionId: "s1",
+  });
+  assert.equal(
+    policyMod.applyReviewPost(noopData, { kind: "review-push", repo: "example/project", pr: 42, sha: "3".repeat(40), remoteSha: "3".repeat(40), grantId: "g-noop", sessionId: "s1" }, 0, "2026-12-28T12:00:00Z"),
+    false,
+  );
+  assert.equal(noopData.approvals[0].usedAt, undefined);
+
+  // 3. Chained git commit && git push && gh pr edit --add-reviewer @copilot when pre-commit HEAD === prSha (already reviewed!)
+  const fCommit = makePushFixture({ ghRounds: 3, localSha: "3".repeat(40), prSha: "3".repeat(40) });
+  fCommit.addGrant("g-commit");
+  const resCommit = await fCommit.call('git commit -m "fix" && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot');
+  assert.equal(resCommit.deny, null, `expected chained commit+push+review to succeed, got: ${resCommit.deny}`);
+
+  // 4. Real extension.mjs: commit+push+false partial failure, non-HEAD refspec, multiline RISKY throw, and batched toolCalls
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-ext-compound-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const repoDir = path.join(dir, "repo");
+  const homeDir = path.join(dir, "home");
+  const binDir = path.join(dir, "bin");
+  const ledgerDir = path.join(dir, "ledger");
+  const stateFile = path.join(dir, "remote-head.txt");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") cleanEnv[k] = v;
+  }
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["-C", repoDir, "init", "--quiet", "--template=", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "round3\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r3"], { env: gitEnv });
+  const r3Sha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  fs.writeFileSync(stateFile, r3Sha);
+
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const head = fs.readFileSync(${JSON.stringify(stateFile)}, "utf8").trim();
+console.log(JSON.stringify({
+  number: 42,
+  headRefOid: head,
+  state: "OPEN",
+  headRefName: "feat",
+  reviews: [
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } },
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "2".repeat(40) } },
+    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: ${JSON.stringify(r3Sha)} } },
+  ],
+}));
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(dir, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+await import(${JSON.stringify(pathToFileURL(path.join(root, "extension.mjs")).href)});
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const ledgerFile = path.join(process.env.WORK_LEDGER_DIR, "ledger.json");
+const read = () => JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+const pre = (command, extra = {}) => options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command }, workingDirectory: process.cwd(), ...extra }, { sessionId: session.sessionId });
+const post = (command, exitCode) => options.hooks.onPostToolUse({ toolName: "bash", toolArgs: { command }, toolResult: { textResultForLlm: \`<shellId: 1 completed with exit code \${exitCode}>\` } });
+
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "init", data: { content: "start" } });
+await pre("true");
+
+// Grant #1
+callbacks.get("user.message")({ id: "g1", data: { content: "review again #42" } });
+await pre("true");
+
+// A. No-op Everything up-to-date push (exit 0 with HEAD === remoteSha) keeps grant unconsumed
+assert.equal(await pre("git push origin feat"), undefined);
+await post("git push origin feat", 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "no-op push must keep grant");
+
+// B. Batched toolCalls: two pushes with 1 grant -> second is denied; one push + true -> remembers postQueue and consumes grant on postToolUse
+const doubleBatch = await options.hooks.onPreToolUse({
+  toolCalls: [
+    { name: "bash", args: { command: "git commit -m fix && git push origin feat" } },
+    { name: "bash", args: { command: "git push origin feat" } },
+  ],
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+assert.equal(doubleBatch?.permissionDecision, "deny", "two pushes in one toolCalls batch cannot share 1 grant");
+
+const singlePushCmd = 'git -c user.name=T -c user.email=t@e.invalid -c commit.gpgsign=false commit -m "r4" && git push origin feat';
+const allowedBatch = await options.hooks.onPreToolUse({
+  toolCalls: [
+    { name: "bash", args: { command: singlePushCmd } },
+    { name: "bash", args: { command: "true" } },
+  ],
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+assert.equal(allowedBatch, undefined);
+fs.writeFileSync("a.txt", "round4\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r4"]);
+const r4Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+fs.writeFileSync(${JSON.stringify(stateFile)}, r4Sha);
+await post(singlePushCmd, 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "batched push must consume grant");
+assert.equal(read().units["example/project#42"].reviews.at(-1).sha, r4Sha, "post-commit SHA must be recorded");
+
+// Follow-up explicit @copilot review at r4Sha succeeds on that same grant
+assert.equal(await pre("gh pr edit 42 -R example/project --add-reviewer @copilot"), undefined);
+await post("gh pr edit 42 -R example/project --add-reviewer @copilot", 0);
+assert.equal(read().units["example/project#42"].reviews.at(-1).requested, true);
+
+// C. Non-HEAD branch push & partial compound commit+push+false failure consumes grant when remote advanced
+callbacks.get("user.message")({ id: "g2", data: { content: "review again #42" } });
+await pre("true");
+execFileSync("git", ["checkout", "--quiet", "-b", "other"]);
+// Advance feat without checking it out
+execFileSync("git", ["checkout", "--quiet", "feat"]);
+fs.writeFileSync("a.txt", "round5\\n");
+execFileSync("git", ["add", "a.txt"]);
+const partialCmd = 'git commit -m "r5" && git push origin feat && false';
+assert.equal(await pre(partialCmd), undefined);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r5"]);
+const r5Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+execFileSync("git", ["checkout", "--quiet", "other"]);
+fs.writeFileSync(${JSON.stringify(stateFile)}, r5Sha);
+await post(partialCmd, 1);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "partial commit+push+false must consume grant when remote advanced");
+assert.equal(read().units["example/project#42"].reviews.at(-1).sha, r5Sha);
+
+// D. Multiline bash command fails closed if decide() throws (corrupt args getter)
+const throwingArgs = { command: "cd /tmp\\ngit push origin feat" };
+Object.defineProperty(throwingArgs, "boom", { enumerable: true, get() { throw new Error("forced internal failure"); } });
+// Pass via object with throwing getter on a property read by decide or corrupt config
+const badCall = await options.hooks.onPreToolUse({
+  toolName: "bash",
+  toolArgs: { get command() { let n = 0; return () => ""; } },
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+// Specifically trigger catch(e) inside preToolUse by passing a Proxy/getter that throws on first read (inside decide) and returns multiline string on second read (inside catch)
+let reads = 0;
+const multilineThrow = await options.hooks.onPreToolUse({
+  toolName: "bash",
+  toolArgs: {
+    get command() {
+      reads++;
+      if (reads === 1) throw new Error("boom inside decide");
+      return "cd /repo\\ngit push origin feat";
+    },
+  },
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+assert.equal(multilineThrow?.permissionDecision, "deny", "multiline git push must fail closed when decide throws");
+console.log("compound push lifecycle passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: {
+        ...gitEnv,
+        PATH: `${binDir}:${cleanEnv.PATH || ""}`,
+        WORK_LEDGER_GH: fakeGh,
+        WORK_LEDGER_DIR: ledgerDir,
+        TEST_SESSION_ID: "ext-compound-s1",
+        COPILOT_HOME: path.join(homeDir, ".copilot"),
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /compound push lifecycle passed/);
+});
+
 
 
 

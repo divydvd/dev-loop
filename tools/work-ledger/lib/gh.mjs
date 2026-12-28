@@ -146,6 +146,7 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
     },
     gitBranch: (cwd) => gitOut(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
     gitHead: (cwd) => gitOut(cwd, ["rev-parse", "HEAD"]),
+    gitRev: (cwd, ref = "HEAD") => (!ref || ref.startsWith("-") ? Promise.resolve(null) : gitOut(cwd, ["rev-parse", "--verify", `${ref}^{commit}`])),
     gitRoot: (cwd) => gitOut(cwd, ["rev-parse", "--show-toplevel"]),
     async gitTracked(cwd, file) {
       return (await gitOut(cwd, ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", file])) !== null;

@@ -88,7 +88,7 @@ function gitFindings(argv, ctx, out) {
   const sub = argv[i];
   const args = argv.slice(i + 1);
   const base = { cwd, raw: ctx.raw, unknownRepo };
-  if (sub === "push") return pushFindings(args, base, out);
+  if (sub === "push") return pushFindings(args, base, out, ctx);
   if (sub === "rebase") {
     if (!args.some((a) => a === "--abort" || a === "--quit" || a === "--show-current-patch")) out.push({ rule: "rebase", ...base, detail: "git rebase" });
     return;
@@ -102,14 +102,15 @@ function gitFindings(argv, ctx, out) {
     if (rebase) out.push({ rule: "rebase", ...base, detail: "git pull --rebase" });
     return;
   }
-  if (sub === "commit") {
-    if (args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
+  if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert") {
+    if (!args.some((a) => a === "--dry-run" || a === "-n" || a === "--abort" || a === "--quit")) ctx.onCommit?.();
+    if (sub === "commit" && args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
     return;
   }
   if (sub === "filter-branch" || sub === "filter-repo") out.push({ rule: "rebase", ...base, detail: `history rewrite (git ${sub})` });
 }
 
-function pushFindings(args, base, out) {
+function pushFindings(args, base, out, ctx) {
   let force = false, all = false, del = false, tags = false, onlyTags = false, dry = false;
   const pos = [];
   for (let k = 0; k < args.length; k++) {
@@ -142,26 +143,30 @@ function pushFindings(args, base, out) {
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag };
   const refs = pos.slice(1);
   let implicit = refs.length === 0 && !all && !tags;
-  const branches = [];
+  const branches = [], branchSources = {};
   let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   for (const r of refs) {
     if (r.startsWith("+")) force = true;
     const spec = r.replace(/^\+/, "");
     const idx = spec.lastIndexOf(":");
+    const src = idx >= 0 ? spec.slice(0, idx) : spec;
     const dst = idx >= 0 ? spec.slice(idx + 1) : spec;
     if (/^(refs\/heads\/)?(main|master)$/.test(dst)) out.push({ rule: "push-main", ...base, detail: del ? `delete ${dst}` : `push to ${dst}` });
     else if (dst === "HEAD" || dst === "@") implicit = true;
     if (!del && !spec.startsWith(":") && !dst.startsWith("refs/tags/")) {
       const branch = dst.replace(/^refs\/heads\//, "");
       if (branch === "HEAD" || branch === "@" || branch === "") needsCurrentBranch = true;
-      else if (!branches.includes(branch)) branches.push(branch);
+      else {
+        if (!branches.includes(branch)) branches.push(branch);
+        branchSources[branch] = src || "HEAD";
+      }
     }
   }
   if (force) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
   if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null });
   if (!del && (branches.length > 0 || needsCurrentBranch)) {
-    out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, needsCurrentBranch, ambiguousRepo });
+    out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo });
   }
 }
 
@@ -413,14 +418,14 @@ function otherFindings(w0, argv, ctx, out) {
 export function classify(command, opts = {}) {
   const cmds = commandsOf(String(command ?? ""));
   const findings = [];
-  let cwd = opts.cwd || null;
+  let cwd = opts.cwd || null, pendingCommit = false;
   const o = { deployWorkflows: opts.deployWorkflows || DEFAULT_DEPLOY_WORKFLOWS };
   for (const c of cmds) {
     const argv = c.argv;
     if (!argv.length) continue;
     const w0 = basename(argv[0]);
     if (w0 === "cd" || w0 === "pushd") { if (!c.nested) cwd = resolveCd(cwd, argv[1]); continue; }
-    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full: String(command) };
+    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full: String(command), pendingCommit, onCommit: () => { pendingCommit = true; } };
     if (w0 === "git") gitFindings(argv, ctx, findings);
     else if (w0 === "gh") ghFindings(argv, ctx, findings, o);
     else if (w0 === "gradlew" || w0 === "gradle") gradleFindings(argv, ctx, findings);

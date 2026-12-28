@@ -144,13 +144,16 @@ async function preToolUse(input, inv) {
   const data = ledger.read();
   const globalPause = ledger.isDisabled();
   const sid = inv?.sessionId || input.sessionId || mySessionId();
+  const claimedGrantIds = new Set();
   for (const call of calls) {
     let res;
     try {
-      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause });
+      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
-      const text = `${call.toolName} ${JSON.stringify(call.args)}`;
+      let text = String(call.toolName || "");
+      try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; }
+      catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return { permissionDecision: "deny", permissionDecisionReason: `${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.` }; }
       if (RISKY.test(text)) return { permissionDecision: "deny", permissionDecisionReason: `${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.` };
       continue;
     }
@@ -160,16 +163,14 @@ async function preToolUse(input, inv) {
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason: res.deny, command: String(call.args.command ?? "").slice(0, 400) });
       return { permissionDecision: "deny", permissionDecisionReason: res.deny };
     }
-    if (calls.length !== 1 || (res.localMaven && Array.isArray(input.toolCalls))) {
-      if (res.localMaven) {
-        const reason = `${TAG} Run verified local Maven as one separate bash call so the shared Gradle lock wrapper can be applied.`;
-        ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
-        return { permissionDecision: "deny", permissionDecisionReason: reason };
-      }
-      continue;
+    if (res.localMaven && Array.isArray(input.toolCalls)) {
+      const reason = `${TAG} Run verified local Maven as one separate bash call so the shared Gradle lock wrapper can be applied.`;
+      ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
+      return { permissionDecision: "deny", permissionDecisionReason: reason };
     }
     const original = String(call.args.command ?? "");
     if (res.post.length) remember([original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid })));
+    if (calls.length !== 1) continue;
     if (res.modifiedArgs) {
       ledger.history({ type: res.lane ? "gradle-lane" : "modify", sessionId: sid, command: original.slice(0, 400) });
       return { modifiedArgs: res.modifiedArgs };
@@ -193,10 +194,16 @@ async function postToolUse(input) {
   for (const p of posts) {
     if (p.kind === "review" || p.kind === "review-push" || p.kind === "review-upgrade") {
       if (code === null || code === 0) {
-        ledger.update((d) => applyReviewPost(d, p, code, at));
-      } else if (p.kind === "review-push" && p.sha && p.remoteSha && !sameSha(p.sha, p.remoteSha)) {
+        let post = p;
+        if ((p.kind === "review-push" || (p.kind === "review-upgrade" && !p.sha)) && p.cwd) {
+          const ref = p.srcRef || "HEAD";
+          const rev = (await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null);
+          if (rev) post = { ...p, sha: rev };
+        }
+        ledger.update((d) => applyReviewPost(d, post, code, at));
+      } else if (p.kind === "review-push" && p.remoteSha) {
         const h = await lookups.prHead(p.repo, p.pr);
-        if (h?.sha && sameSha(h.sha, p.sha)) ledger.update((d) => applyReviewPost(d, p, 0, at));
+        if (h?.sha && !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at));
       }
     } else if (p.kind === "merge" && (code === null || code === 0)) {
       void (async () => {

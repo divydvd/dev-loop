@@ -14,7 +14,7 @@ import { configuredMavenScopes, localScopeId, localScopeProblem, localSourceProb
 export const TAG = "[work-ledger]";
 const LOCKF = "/usr/bin/lockf";
 const ASK = "Ask the owner to type it in chat. ask_user answers and agent messages do not count.";
-export const RISKY_COMMAND_RE = /\bpr\s+merge\b|\/merge\b|mergePullRequest|enablePullRequestAutoMerge|\bgit\b[^\n]*\bpush\b|\bpush\b[^\n]*(\s-f\b|--force|\s\+)|\brebase\b|--amend\b|\bworkflow\s+run\b|\/dispatches\b|pending_deployments|\b(variable|secret)\s+(set|delete)\b|\bdeploy\b|\bpublish\w*\b/i;
+export const RISKY_COMMAND_RE = /\bpr\s+merge\b|\/merge\b|mergePullRequest|enablePullRequestAutoMerge|\bgit\b(?:\\\r?\n|[^\n])*\bpush\b|\bpush\b[^\n]*(\s-f\b|--force|\s\+)|\brebase\b|--amend\b|\bworkflow\s+run\b|\/dispatches\b|pending_deployments|\b(variable|secret)\s+(set|delete)\b|\bdeploy\b|\bpublish\w*\b/i;
 
 export const DEFAULT_CONFIG = {
   defaultRepo: null,
@@ -290,11 +290,11 @@ async function onReview(f, ctx, res) {
   const ghReviews = Array.isArray(info.copilotReviews) ? info.copilotReviews : [];
   const ghAtHead = ghReviews.some((x) => x?.sha && sameSha(x.sha, head));
   const shared = ctx.pushRoundGrants.get(prKey);
-  const ghAtShared = shared ? ghReviews.some((x) => x?.sha && sameSha(x.sha, shared.sha)) : false;
+  const ghAtShared = shared?.sha ? ghReviews.some((x) => x?.sha && sameSha(x.sha, shared.sha)) : false;
   if (shared && !shared.reviewShared && !ghAtShared) {
     shared.reviewShared = true;
     ctx.requestedPrs.add(prKey);
-    res.post.push({ kind: "review-upgrade", repo: r, pr, sha: shared.sha });
+    res.post.push(shared.sha ? { kind: "review-upgrade", repo: r, pr, sha: shared.sha } : { kind: "review-upgrade", repo: r, pr, sha: null, cwd: shared.cwd, srcRef: shared.srcRef });
     return res;
   }
   const unit = findUnit(deps.data, r, pr);
@@ -436,9 +436,11 @@ async function onPushBranch(f, ctx, res) {
       );
     }
     ctx.claimedGrantIds.add(grant.id);
-    const pushedSha = (dir && await deps.lookups.gitHead?.(dir)) || info.sha;
-    ctx.pushRoundGrants.set(prKey, { grantId: grant.id, sha: pushedSha, rounds, reviewShared: false });
-    res.post.push({ kind: "review-push", repo: r, pr, sha: pushedSha, remoteSha: info.sha, grantId: grant.id });
+    const srcRef = f.branchSources?.[branch] || "HEAD";
+    const localSha = f.pendingCommit ? null : (dir ? (typeof deps.lookups?.gitRev === "function" ? await deps.lookups.gitRev(dir, srcRef) : await deps.lookups?.gitHead?.(dir)) : null);
+    const pushedSha = f.pendingCommit ? null : (localSha || info.sha);
+    ctx.pushRoundGrants.set(prKey, { grantId: grant.id, sha: pushedSha, rounds, reviewShared: false, cwd: dir || null, srcRef });
+    res.post.push({ kind: "review-push", repo: r, pr, sha: pushedSha, remoteSha: info.sha, grantId: grant.id, cwd: dir || null, srcRef });
   }
   return res;
 }
@@ -520,7 +522,7 @@ export async function decide(call, deps) {
     sessionId: call.sessionId || null,
     args,
     command: String(args.command ?? ""),
-    claimedGrantIds: new Set(),
+    claimedGrantIds: deps.claimedGrantIds || new Set(),
     pushRoundGrants: new Map(),
     upgradedReviews: new Set(),
     requestedPrs: new Set(),
@@ -635,6 +637,7 @@ export function applyReviewPost(data, p, code, at = new Date().toISOString()) {
     return true;
   }
   if (p.kind === "review-push") {
+    if (!p.sha || (p.remoteSha && sameSha(p.sha, p.remoteSha))) return false;
     const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
     u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId, via: "push", requested: false });
     u.updatedAt = at;
@@ -643,6 +646,7 @@ export function applyReviewPost(data, p, code, at = new Date().toISOString()) {
     return true;
   }
   if (p.kind === "review-upgrade") {
+    if (!p.sha) return false;
     const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
     const hit = u.reviews.findLast((x) => x.via === "push" && sameSha(x.sha, p.sha) && !x.requested);
     if (hit) hit.requested = true;
