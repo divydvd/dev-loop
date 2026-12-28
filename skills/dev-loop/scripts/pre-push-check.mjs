@@ -73,7 +73,7 @@ function resolveBranchName(realRoot, cleanHead) {
   } catch { return ""; }
 }
 
-function checkReviewRounds({ realRoot, cleanHead, repo, pr, offline, ownerExtraRound, ghBin }) {
+function checkReviewRounds({ realRoot, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin }) {
   if (offline) return { ok: true, status: "offline_skipped", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
   const explicitPr = pr !== null && pr !== undefined, branchName = resolveBranchName(realRoot, cleanHead), target = explicitPr ? String(pr) : branchName;
   if (!target) return { ok: true, status: "detached_head_no_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
@@ -86,7 +86,8 @@ function checkReviewRounds({ realRoot, cleanHead, repo, pr, offline, ownerExtraR
   }
   let data; try { data = JSON.parse(res.stdout || "{}"); } catch { return { ok: false, code: "review_lookup_failed", status: "invalid_json", message: "gh pr view returned invalid JSON." }; }
   if (data?.state !== "OPEN") return explicitPr ? { ok: false, code: "review_lookup_failed", status: "pr_not_open", message: `Explicit --pr #${pr} is ${sanitizeSecretText(String(data?.state ?? "not OPEN"), 40)} (expected OPEN).` } : { ok: true, status: "no_open_pr", prNumber: data?.number ?? null, state: data?.state ?? null, copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
-  if (explicitPr && branchName && data?.headRefName && data.headRefName !== branchName) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} belongs to branch "${sanitizeSecretText(data.headRefName, 120)}", expected "${sanitizeSecretText(branchName, 120)}".` };
+  const prBranch = typeof data?.headRefName === "string" ? data.headRefName.trim() : "", prOid = typeof data?.headRefOid === "string" ? data.headRefOid.trim() : "";
+  if (explicitPr && (!prBranch || (branchName ? prBranch !== branchName : !prOid || spawnSync("git", ["merge-base", "--is-ancestor", prOid, headSha], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status !== 0))) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} head ("${sanitizeSecretText(prBranch || prOid, 120)}") does not match local head ("${sanitizeSecretText(branchName || headSha.slice(0, 7), 120)}").` };
   const oids = new Set(); let missingOids = 0;
   for (const rev of Array.isArray(data.reviews) ? data.reviews : []) {
     if (!COPILOT_REVIEWER_RE.test(rev?.author?.login ?? "")) continue;
@@ -121,7 +122,7 @@ function runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipR
     const st = rawTokens[i]?.[0], rawPath = rawTokens[i + 1];
     if (!st || !rawPath) continue;
     if (isTestFilePath(rawPath)) changedTests.push({ status: st, path: rawPath });
-    else if (!isSafeRelPath(rawPath) && isTestFilePath(rawPath.replaceAll("\\", "/").split("/").filter((seg) => seg && seg !== "." && seg !== ".." && seg.toLowerCase() !== ".git").join("/"))) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(rawPath, 160)}` };
+    else if (!isSafeRelPath(rawPath) && isTestFilePath(rawPath.replace(/^[A-Za-z]:/, "").replaceAll("\\", "/").split("/").filter((seg) => seg && seg !== "." && seg !== ".." && seg.toLowerCase() !== ".git").join("/"))) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(rawPath, 160)}` };
   }
   const nonDeleted = changedTests.filter((t) => t.status !== "D").map((t) => t.path);
   if (!nonDeleted.length) return route === "bug" ? { ok: false, code: "missing_bug_regression_test", status: "missing_test", message: "Bug route has 0 non-deleted changed test files and no --skip-revert-to-red reason." } : { ok: true, status: "no_test_files_changed" };
@@ -147,7 +148,7 @@ function runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipR
     for (const depDir of ["node_modules", ".venv", "vendor"]) { const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir); if (lstatOrNull(srcDep)?.isDirectory() && !lstatOrNull(dstDep) && spawnSync("git", ["check-ignore", "-q", "--", depDir], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status === 0) symlinkSync(srcDep, dstDep, "dir"); }
     const [shBin, shArgs] = process.platform === "win32" ? ["cmd.exe", ["/d", "/s", "/c", cmd]] : ["/bin/sh", ["-c", cmd]];
     const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, detached: process.platform !== "win32", timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-    if (res.pid && (res.signal || res.error)) { if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(res.pid)], { stdio: "ignore", windowsHide: true }); else try { process.kill(-res.pid, "SIGKILL"); } catch {} }
+    if (res.pid) { if (process.platform === "win32") { if (res.signal || res.error) spawnSync("taskkill", ["/T", "/F", "/PID", String(res.pid)], { stdio: "ignore", windowsHide: true }); } else try { process.kill(-res.pid, "SIGKILL"); } catch {} }
     const snippet = sanitizeSecretText(`${res.stderr || ""}\n${res.stdout || ""}`, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
     if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${errDetail}` };
     if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${safeCmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
@@ -183,7 +184,7 @@ export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = 
   const sizeOk = route === "trivial" ? ms.prodLinesChanged === 0 : route === "refactor" ? ms.sizeBudget.withinBudget : ms.sizeBudget.withinStandardBudget;
   const sizeBudget = { ok: sizeOk, prodLinesChanged: ms.prodLinesChanged, movedProdLines: ms.movedProdLines, nonMovedProdLines: ms.nonMovedProdLines, withinStandardBudget: ms.sizeBudget.withinStandardBudget, withinBudget: ms.sizeBudget.withinBudget };
   if (!sizeOk) failures.push({ code: "size_budget_exceeded", message: `Route "${route}" exceeded production line budget (prodLinesChanged=${ms.prodLinesChanged}, moved=${ms.movedProdLines}, nonMoved=${ms.nonMovedProdLines}).` });
-  const reviewRounds = checkReviewRounds({ realRoot, cleanHead, repo, pr, offline, ownerExtraRound, ghBin });
+  const reviewRounds = checkReviewRounds({ realRoot, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin });
   if (!reviewRounds.ok) failures.push({ code: reviewRounds.code, message: reviewRounds.message });
   const revertToRed = runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs });
   if (!revertToRed.ok) failures.push({ code: revertToRed.code, message: revertToRed.message });

@@ -535,7 +535,11 @@ if (mode === "closed") {
   process.exit(0);
 }
 if (mode === "wrong_branch") {
-  process.stdout.write(JSON.stringify({ number: 12, state: "OPEN", headRefName: "feature/other-branch", reviews: [] }));
+  process.stdout.write(JSON.stringify({ number: 12, state: "OPEN", headRefName: "feature/other-branch", headRefOid: "deadbeef", reviews: [] }));
+  process.exit(0);
+}
+if (mode === "missing_head_ref") {
+  process.stdout.write(JSON.stringify({ number: 12, state: "OPEN", headRefName: "", headRefOid: "deadbeef", reviews: [] }));
   process.exit(0);
 }
 if (mode === "echo_target") {
@@ -549,7 +553,7 @@ if (mode === "echo_target") {
 }`
   );
   t.after(() => delete process.env.FAKE_GH_PR_MODE);
-  for (const badMode of ["not_found", "closed", "wrong_branch"]) {
+  for (const badMode of ["not_found", "closed", "wrong_branch", "missing_head_ref"]) {
     process.env.FAKE_GH_PR_MODE = badMode;
     const prRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", pr: 12, ghBin: ghPrCheck });
     assert.equal(prRes.ok, false, `explicit --pr mode=${badMode} must fail closed`);
@@ -654,6 +658,31 @@ if (mode === "echo_target") {
     } catch {}
   }
   assert.equal(childAlive, false, `grandchild worker PID ${childPid} must be killed on Revert-to-Red timeout`);
+
+  // F-3: Even when --test-cmd exits 1 normally (without timeout), detached background child workers are cleaned up
+  const exit1PidFile = join(dirname(pidFile), "exit1-child.pid");
+  const spawnExit1Cmd = `${JSON.stringify(process.execPath)} -e 'const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(exit1PidFile)}, String(c.pid)); process.exit(1);'`;
+  const exit1Res = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: spawnExit1Cmd,
+    offline: true,
+  });
+  assert.equal(exit1Res.ok, true);
+  const exit1ChildPid = Number.parseInt(readFileSync(exit1PidFile, "utf8").trim(), 10);
+  let exit1ChildAlive = true;
+  try {
+    process.kill(exit1ChildPid, 0);
+  } catch {
+    exit1ChildAlive = false;
+  }
+  if (exit1ChildAlive) {
+    try {
+      process.kill(exit1ChildPid, "SIGKILL");
+    } catch {}
+  }
+  assert.equal(exit1ChildAlive, false, `background child PID ${exit1ChildPid} must be cleaned up after Revert-to-Red exit 1`);
 
   // SJ-10: Secret token in --skip-revert-to-red and --test-cmd is redacted from output JSON
   const fakeToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
