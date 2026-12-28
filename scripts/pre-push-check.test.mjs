@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { dirSymlinkType, isTestFilePath, runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
+import { classifyRedOutput, dirSymlinkType, isTestFilePath, runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
 
 function cleanGitEnv() {
   return Object.fromEntries(
@@ -1117,61 +1117,45 @@ test("R1P-1..R1P-5: follow-up panel fixes (tag/remote --head isolation, .bin wra
     "Executed 1 test, with 1 failure (1 unexpected) in 0.003 (0.005) seconds",
   ];
   for (const sample of validRunnerOutputs) {
-    const b64 = Buffer.from(`${sample.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
-    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
-    const rRes = runPrePushCheck({
-      repoRoot: root,
-      base: binBaseSha,
-      route: "bug",
-      testCmd: cmd,
-      offline: true,
-    });
-    assert.equal(rRes.ok, true, `expected valid runner failure for sample=${sample}, got ${JSON.stringify(rRes.failures)}`);
+    assert.equal(classifyRedOutput("runner", 1, sample.replaceAll("\\n", "\n")), true, `expected valid runner failure for sample=${sample}`);
   }
 
   const invalidCompileOrZeroOutputs = [
     "TAP version 13\\nnot ok 1 - test/bad.mjs\\n  ---\\n  failureType: 'testCodeFailure'\\n  error: 'test failed'\\n  ...\\n1..1\\n# tests 0\\n# fail 1",
     "src/Calc.cs(12,5): error CS0103: The name 'safeDiv' does not exist in the current context",
     "[ERROR] COMPILATION ERROR : \\n[ERROR] /repo/src/CalcTest.java:[8,12] cannot find symbol",
+    "build > compile\\nFAILED",
+    "FAIL\\nsomething",
   ];
   for (const badSample of invalidCompileOrZeroOutputs) {
-    const b64 = Buffer.from(`${badSample.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
-    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
-    const rRes = runPrePushCheck({
-      repoRoot: root,
-      base: binBaseSha,
-      route: "bug",
-      testCmd: cmd,
-      offline: true,
-    });
-    assert.equal(rRes.ok, false, `expected setup_or_load_error for sample=${badSample}`);
-    assert.ok(rRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+    assert.equal(classifyRedOutput("runner", 1, badSample.replaceAll("\\n", "\n")), false, `expected setup_or_load_error for sample=${badSample}`);
   }
+  assert.equal(classifyRedOutput("pytest -q", 2, "=== FAILURES ===\nAssertionError: boom"), false, "pytest exit 2 must stay setup_or_load_error");
 
-  // R1P-5 (SP-1 + F-1): Linear O(L) regex runtime on 80 KiB single-line and CRLF blank-line outputs + no cross-line bleed
-  const t0 = Date.now();
+  // R1P-5 (SP-1 + F-1): Linear O(L) regex runtime on 80 KiB single-line and CRLF blank-line outputs + end-to-end CRLF & cross-line integration
+  const advPayload = `${"\r\n".repeat(40000)}${"=".repeat(80000)}X\nFAILED ${"a".repeat(80000)}\nAssertionError: expected red\r\n`;
+  const t0 = performance.now();
+  assert.equal(classifyRedOutput("runner", 1, advPayload), true);
+  const regexMs = performance.now() - t0;
+  assert.ok(regexMs < 500, `expected linear regex evaluation (<500ms in-process), took ${regexMs.toFixed(1)}ms`);
+
   const advRes = runPrePushCheck({
     repoRoot: root,
     base: binBaseSha,
     route: "bug",
-    testCmd: `node -e 'import("node:fs").then(({ writeSync }) => { const nl = String.fromCharCode(10), crlf = String.fromCharCode(13, 10); writeSync(1, crlf.repeat(40000) + "=".repeat(80000) + "X" + nl + "FAILED " + "a".repeat(80000) + nl + "AssertionError: expected red" + crlf); process.exit(1); })'`,
+    testCmd: `node -e 'process.stdout.write(String.fromCharCode(13, 10).repeat(2000) + "AssertionError: expected red" + String.fromCharCode(13, 10)); process.exit(1);'`,
     offline: true,
   });
-  const elapsedMs = Date.now() - t0;
-  assert.equal(advRes.ok, true, `adversarial output failed: ${JSON.stringify(advRes.failures)}`);
-  assert.ok(elapsedMs < 3000, `expected linear regex evaluation (<3000ms), took ${elapsedMs}ms`);
+  assert.equal(advRes.ok, true, `adversarial CRLF output failed: ${JSON.stringify(advRes.failures)}`);
 
-  for (const crossLineBad of ["build > compile\\nFAILED", "FAIL\\nsomething"]) {
-    const b64 = Buffer.from(`${crossLineBad.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
-    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
-    const crossRes = runPrePushCheck({
-      repoRoot: root,
-      base: binBaseSha,
-      route: "bug",
-      testCmd: cmd,
-      offline: true,
-    });
-    assert.equal(crossRes.ok, false, `cross-line output "${crossLineBad}" must not falsely count as test assertion failure`);
-    assert.ok(crossRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
-  }
+  const crossB64 = Buffer.from("build > compile\r\nFAILED\r\n", "utf8").toString("base64");
+  const crossRes = runPrePushCheck({
+    repoRoot: root,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: `node -e 'process.stderr.write(Buffer.from("${crossB64}", "base64").toString("utf8")); process.exit(1);'`,
+    offline: true,
+  });
+  assert.equal(crossRes.ok, false, "cross-line CRLF output must not falsely count as test assertion failure");
+  assert.ok(crossRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
 });

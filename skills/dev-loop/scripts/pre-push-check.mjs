@@ -35,6 +35,7 @@ const TEST_ASSERTION_FAIL_RE = new RegExp([
   "^Failed![ \\t]+-[ \\t]+Failed:[ \\t]*[1-9]\\d*|\\bTests run: [1-9]\\d*, Failures: \\d+, Errors: [1-9]\\d*",
   "(?:✘ )?Test run with [1-9]\\d* tests? failed|\\bExecuted [1-9]\\d* tests?, with [1-9]\\d* failures?",
 ].join("|"), "m");
+export const classifyRedOutput = (cmd, status, raw) => { const out = String(raw || "").replace(/\r\n?/g, "\n"); return status !== 0 && !(status >= 2 && status <= 5 && /\bpytest\b/.test(String(cmd || ""))) && !SETUP_OR_LOAD_ERR_RE.test(out) && TEST_ASSERTION_FAIL_RE.test(out); };
 const UNSAFE_ENV_RE = /^(?:NODE_|GIT_|LD_|DYLD_|BASH_FUNC_|BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|ZDOTDIR$|PYTHON(?:STARTUP|PATH|INSPECT)$|RUBY(?:OPT|LIB)$|PERL(?:5OPT|5LIB|LIB)$)/i;
 const badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 }), lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
 const cleanSubprocEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k === "NODE_EXTRA_CA_CERTS" || !UNSAFE_ENV_RE.test(k))), PYTHONDONTWRITEBYTECODE: "1" });
@@ -248,8 +249,7 @@ function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testC
     const combinedOut = `${res.stderr || ""}\n${res.stdout || ""}`.replace(/\r\n?/g, "\n"), snippet = sanitizeSecretText(combinedOut, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
     if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${errDetail}` };
     if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${safeCmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
-    const pytestSetupExit = /\bpytest\b/.test(cmd) && res.status >= 2 && res.status <= 5;
-    if (pytestSetupExit || SETUP_OR_LOAD_ERR_RE.test(combinedOut) || !TEST_ASSERTION_FAIL_RE.test(combinedOut)) return { ok: false, code: "revert_to_red_setup_or_load_error", status: "setup_or_load_error", exitCode: res.status, message: `Revert-to-Red "${safeCmd}" failed during setup/module load or without an assertion/test failure report: ${errDetail}. Test via an interface present on base, emit ASSERTION_FAILED, or pass --skip-revert-to-red <reason>.` };
+    if (!classifyRedOutput(cmd, res.status, combinedOut)) return { ok: false, code: "revert_to_red_setup_or_load_error", status: "setup_or_load_error", exitCode: res.status, message: `Revert-to-Red "${safeCmd}" failed during setup/module load or without an assertion/test failure report: ${errDetail}. Test via an interface present on base, emit ASSERTION_FAILED, or pass --skip-revert-to-red <reason>.` };
     return { ok: true, status: "proven_red_on_base", exitCode: res.status, testFiles: changedTests.map((t) => t.path) };
   } finally {
     rmSync(tmpRaw, { recursive: true, force: true });
