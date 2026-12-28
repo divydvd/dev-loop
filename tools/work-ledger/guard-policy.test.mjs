@@ -253,6 +253,28 @@ test("global pause bypasses only the review limit and duplicate-test cache", asy
   ]) assert.ok((await f.call(command)).deny, command);
   const write = await decide({ toolName: "apply_patch", args: { patch: "*** Update File: /protected/file" }, cwd: "/project", sessionId: "owner" }, f.deps);
   assert.ok(write.deny);
+});
+
+test("review-limit pause governs git push on open PRs only for verified repositories or global pause", async () => {
+  const f = fixture();
+  f.deps.lookups.gitBranch = async () => "topic";
+  f.deps.lookups.prPushState = async (r, branch) => ({
+    status: "ok",
+    pr: { repo: r, pr: 42, number: 42, sha, state: "OPEN", branch, copilotRounds: 3, copilotReviews: [] },
+  });
+  assert.ok((await f.call("git push origin topic")).deny);
+
+  f.pause("review-limit");
+  assert.equal((await f.call("git push origin topic")).deny, null);
+  assert.ok((await f.call("git push origin topic", "/other")).deny);
+  assert.ok((await f.call("git push elsewhere topic")).deny);
+  assert.ok((await f.call("git push")).deny, "implicit push remote cannot use scoped pause");
+  assert.ok((await f.call("git push https://github.com/example/project.git topic")).deny, "literal URL cannot use scoped pause");
+  assert.ok((await f.call("git -c remote.origin.url=https://github.com/example/other.git push origin topic")).deny);
+
+  f.deps.globalPause = true;
+  assert.equal((await f.call("git push")).deny, null);
+  assert.equal((await f.call("git push https://github.com/example/project.git topic")).deny, null);
   const interactive = await decide({ toolName: "write_bash", args: { input: "git rebase topic{enter}" }, cwd: "/project", sessionId: "owner" }, f.deps);
   assert.ok(interactive.deny);
   assert.equal(f.data.approvals.length, 0);

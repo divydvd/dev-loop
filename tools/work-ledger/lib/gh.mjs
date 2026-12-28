@@ -167,6 +167,31 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
       });
       return repos.every((r) => r && r === repos[0]) ? repos[0] : null;
     },
+    async pushRemote(cwd, branch) {
+      if (branch && branch !== "HEAD") {
+        const brPush = await gitOut(cwd, ["config", "--get", `branch.${branch}.pushRemote`]);
+        if (brPush) return brPush;
+      }
+      const defPush = await gitOut(cwd, ["config", "--get", "remote.pushDefault"]);
+      if (defPush) return defPush;
+      if (branch && branch !== "HEAD") {
+        const brRemote = await gitOut(cwd, ["config", "--get", `branch.${branch}.remote`]);
+        if (brRemote) return brRemote;
+      }
+      return "origin";
+    },
+    async pushRepos(cwd, remote) {
+      const target = remote || "origin";
+      if (!/^[\w.-]+$/.test(target) || target.startsWith("-")) return { repos: [] };
+      const urls = await gitOut(cwd, ["remote", "get-url", "--push", "--all", target]);
+      if (!urls) return { repos: [] };
+      const repos = [];
+      for (const url of urls.split("\n").map((s) => s.trim()).filter(Boolean)) {
+        const m = url.match(/^(?:(?:https?|ssh|git):\/\/(?:[^/@\s]+@)?github\.com[:/]|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i);
+        if (m && !repos.includes(m[1].toLowerCase())) repos.push(m[1].toLowerCase());
+      }
+      return { repos };
+    },
     async remoteRepo(cwd) {
       const url = await gitOut(cwd, ["remote", "get-url", "origin"]);
       if (!url) return null;
