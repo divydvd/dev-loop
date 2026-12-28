@@ -1035,6 +1035,11 @@ test("M1-T6: SKILL.md, testing.md, host guides, templates, and check.yml wire pr
   assert.match(verifySection, /Revert-to-Red/i);
   assert.match(verifySection, /SHA-chase/i);
   assert.match(shipSection, /--owner-extra-round/);
+  assert.match(
+    shipSection,
+    /direct typed owner[\s\S]*active chat[\s\S]*(?:never|not).*PR comments/i,
+    "SKILL.md ## 7. Ship must scope --owner-extra-round to one extra round after a direct typed owner chat message (never PR comments, issues, or relays)",
+  );
   assert.doesNotMatch(shipSection, /--review-again-approved/);
   assert.match(shipSection, /non-zero|stop before `git push`/i);
   assert.match(shipSection, /SHA-chase/i);
@@ -1091,6 +1096,24 @@ test("M1-T8: README, application-checks, CHANGELOG 0.5.37, and all 6 manifests d
   assert.match(changelog0537, /pre-push-check\.mjs/);
   assert.match(changelog0537, /Revert-to-Red/);
   assert.match(changelog0537, /SHA-chase/);
+  assert.doesNotMatch(changelog0537, /--revert-timeout-ms|paginated REST|--find-renames=0|commit-subject keywords/i);
+
+  let prePushUsage = "";
+  assert.equal(runPrePushCli(["--help"], { stdout: (s) => { prePushUsage += s; } }), 0);
+  assert.doesNotMatch(prePushDoc, /--revert-timeout-ms|classifyChangedPath|copilotCap\.ok/);
+  assert.match(prePushDoc, /--timeout-ms/);
+  assert.match(prePushDoc, /isTestFilePath/);
+  assert.match(prePushDoc, /checks\.reviewRounds\.ok/);
+  assert.match(prePushDoc, /checks\.revertToRed\.ok/);
+  for (const [label, text] of [
+    ["application-checks.md Pre-push", prePushDoc],
+    ["CHANGELOG.md 0.5.37 What", changelog0537.split("- **Why:**")[0] ?? ""],
+  ]) {
+    for (const [flag] of text.matchAll(/--[a-z][a-z-]*/g)) {
+      if (flag === "--offline" || prePushUsage.includes(flag)) continue;
+      assert.fail(`${label} references unimplemented pre-push CLI flag: ${flag}`);
+    }
+  }
 
   const parseSemver = (v) => String(v).split(".").map((n) => Number.parseInt(n, 10));
   const atLeast0537 = (v) => {

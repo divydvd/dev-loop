@@ -10,16 +10,17 @@ import { sanitizeSecretText } from "./pack-loader.mjs";
 export const VALID_ROUTES = new Set(["feature", "bug", "refactor", "trivial"]), DEFAULT_REVIEW_CAP = 3;
 const COPILOT_REVIEWER_RE = /^copilot-pull-request-reviewer(?:\[bot\])?$/i, NO_PR_STDERR_RE = /no pull requests found|could not resolve to a PullRequest/i;
 const PLAN_OR_SPEC_RE = /^docs\/superpowers\/(?:plans|specs)\//;
-const SHA_EVIDENCE_RE = /(?:\b(?:passed|failed|tested)\s+at\s+(?:`?[0-9a-f]{7,40}\b|`?head\b)|\|\s*(?:passed|failed)\s*\|\s*`[0-9a-f]{7,40}`|\btested identity\b[^\n]*`[0-9a-f]{7,40}`)/gi;
+const SHA_EVIDENCE_RE = /(?:\b(?:passed|failed|tested)\s+at\s+(?:`?[0-9a-f]{7,40}\b|`?head\b)|\|\s*(?:passed|failed)\s*\||\btested identity\b[^\n]*`[0-9a-f]{7,40}`)/gi;
 const UNSAFE_ENV_RE = /^(?:NODE_|GIT_|LD_|DYLD_|BASH_FUNC_|BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|ZDOTDIR$|PYTHON(?:STARTUP|PATH|INSPECT)$|RUBY(?:OPT|LIB)$|PERL(?:5OPT|5LIB|LIB)$)/i;
 const badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 }), lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
-const cleanSubprocEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => k === "NODE_EXTRA_CA_CERTS" || !UNSAFE_ENV_RE.test(k)));
+const cleanSubprocEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k === "NODE_EXTRA_CA_CERTS" || !UNSAFE_ENV_RE.test(k))), PYTHONDONTWRITEBYTECODE: "1" });
+const isSafeRelPath = (s) => typeof s === "string" && s.length > 0 && !s.includes("\\") && !s.includes("\0") && !s.startsWith("/") && !/^[A-Za-z]:/.test(s) && s.split("/").every((seg) => seg && seg !== "." && seg !== ".." && seg.toLowerCase() !== ".git");
 
 function runGit(cwd, args, encoding = "utf8") {
   const res = spawnSync("git", args, { cwd, env: cleanSubprocEnv(), shell: false, encoding, maxBuffer: 32 * 1024 * 1024 });
   if (res.error || res.status !== 0) {
-    const errStr = (Buffer.isBuffer(res.stderr) ? res.stderr.toString("utf8") : String(res.stderr ?? "")).trim();
-    throw res.error ?? new Error(errStr || `git ${args[0]} exited ${res.status}`);
+    const errStr = sanitizeSecretText((Buffer.isBuffer(res.stderr) ? res.stderr.toString("utf8") : String(res.stderr ?? "")).trim(), 240);
+    throw res.error ? new Error(sanitizeSecretText(res.error.message, 240)) : new Error(errStr || `git ${args[0]} exited ${res.status}`);
   }
   return res.stdout;
 }
@@ -27,10 +28,10 @@ const validateRef = (ref, flag) => { const s = typeof ref === "string" ? ref.tri
 const resolveCommit = (cwd, ref, flag) => { const clean = validateRef(ref, flag); try { return runGit(cwd, ["rev-parse", "--verify", "--quiet", `${clean}^{commit}`]).trim(); } catch { throw badArg(`Invalid commit for ${flag}: ${ref}`); } };
 
 export function isTestFilePath(relPath) {
-  const p = String(relPath ?? "").replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-  if (!p || /^(?:docs|\.dev-loop|\.github)\//.test(p)) return false;
+  const p = String(relPath ?? "").replace(/^(?:\.\/)+/, "");
+  if (!isSafeRelPath(p) || /^(?:docs|\.dev-loop|\.github)\//.test(p) || /\.md$/i.test(p)) return false;
   if (/(?:^|\/)(?:test|tests|__tests__|androidTest)\//.test(p)) return true;
-  if (/\.(?:md|sha256|lock|json)$/i.test(p)) return false;
+  if (/\.(?:sha256|lock|json)$/i.test(p)) return false;
   return /\.(?:test|spec)\.[A-Za-z0-9]+$/i.test(p) || /(?:Test|Tests)\.(?:kt|java|swift|cs|scala|groovy)$/.test(p) || /_test\.(?:go|py|rs)$/.test(p) || /(?:^|\/)test_[^/]+\.py$/.test(p);
 }
 
@@ -64,19 +65,28 @@ function checkShaChase(realRoot, mergeBaseSha, headSha) {
   return { ok: true, status: "legitimate_plan_prose_edit" };
 }
 
-function checkReviewRounds({ realRoot, repo, pr, offline, ownerExtraRound, ghBin }) {
+function resolveBranchName(realRoot, cleanHead) {
+  try {
+    if (cleanHead === "HEAD") return runGit(realRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).trim();
+    const full = runGit(realRoot, ["rev-parse", "--symbolic-full-name", cleanHead]).trim();
+    return full.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : "";
+  } catch { return ""; }
+}
+
+function checkReviewRounds({ realRoot, cleanHead, repo, pr, offline, ownerExtraRound, ghBin }) {
   if (offline) return { ok: true, status: "offline_skipped", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
-  let target = pr !== null && pr !== undefined ? String(pr) : "";
-  if (!target) { try { target = runGit(realRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).trim(); } catch { target = ""; } }
+  const explicitPr = pr !== null && pr !== undefined, branchName = resolveBranchName(realRoot, cleanHead), target = explicitPr ? String(pr) : branchName;
   if (!target) return { ok: true, status: "detached_head_no_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
-  const res = spawnSync(ghBin, ["pr", "view", target, ...(repo ? ["-R", repo] : []), "--json", "number,state,headRefOid,reviews"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false, timeout: 15_000, killSignal: "SIGKILL", encoding: "utf8" });
+  if (target.startsWith("-")) return { ok: false, code: "review_lookup_failed", status: "unsafe_branch", message: "Refusing leading-dash branch target for gh pr view." };
+  const res = spawnSync(ghBin, ["pr", "view", target, ...(repo ? ["-R", repo] : []), "--json", "number,state,headRefName,headRefOid,reviews"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false, timeout: 15_000, killSignal: "SIGKILL", encoding: "utf8" });
   if (res.error || res.status !== 0) {
     const errText = String(res.stderr || res.error?.message || `gh exited ${res.status}`).trim();
-    if (!res.error && NO_PR_STDERR_RE.test(errText)) return { ok: true, status: "no_open_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
+    if (!explicitPr && !res.error && NO_PR_STDERR_RE.test(errText)) return { ok: true, status: "no_open_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
     return { ok: false, code: "review_lookup_failed", status: "lookup_error", message: `Failed to inspect PR reviews via gh: ${sanitizeSecretText(errText, 240)}` };
   }
   let data; try { data = JSON.parse(res.stdout || "{}"); } catch { return { ok: false, code: "review_lookup_failed", status: "invalid_json", message: "gh pr view returned invalid JSON." }; }
-  if (data?.state !== "OPEN") return { ok: true, status: "no_open_pr", prNumber: data?.number ?? null, state: data?.state ?? null, copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
+  if (data?.state !== "OPEN") return explicitPr ? { ok: false, code: "review_lookup_failed", status: "pr_not_open", message: `Explicit --pr #${pr} is ${sanitizeSecretText(String(data?.state ?? "not OPEN"), 40)} (expected OPEN).` } : { ok: true, status: "no_open_pr", prNumber: data?.number ?? null, state: data?.state ?? null, copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
+  if (explicitPr && branchName && data?.headRefName && data.headRefName !== branchName) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} belongs to branch "${sanitizeSecretText(data.headRefName, 120)}", expected "${sanitizeSecretText(branchName, 120)}".` };
   const oids = new Set(); let missingOids = 0;
   for (const rev of Array.isArray(data.reviews) ? data.reviews : []) {
     if (!COPILOT_REVIEWER_RE.test(rev?.author?.login ?? "")) continue;
@@ -88,14 +98,14 @@ function checkReviewRounds({ realRoot, repo, pr, offline, ownerExtraRound, ghBin
   return { ok: true, status: copilotRounds >= DEFAULT_REVIEW_CAP ? "owner_extra_round" : "within_cap", prNumber: data.number, copilotRounds, cap: DEFAULT_REVIEW_CAP };
 }
 
-function prepareSafeWorktreeTarget(wtRoot, relPath) {
+function prepareSafeWorktreeTarget(wtRoot, relPath, isDelete = false) {
+  if (!isSafeRelPath(relPath) || lstatOrNull(wtRoot)?.isSymbolicLink()) return false;
   const parts = relPath.split("/");
-  if (!relPath || relPath.startsWith("/") || parts.some((p) => !p || p === "." || p === "..")) return false;
   for (let i = 0, cur = wtRoot; i < parts.length - 1; i += 1) {
     const st = lstatOrNull((cur = join(cur, parts[i])));
     if (!st) break;
     if (st.isSymbolicLink()) return false;
-    if (!st.isDirectory()) rmSync(cur, { force: true });
+    if (!st.isDirectory()) { if (isDelete) return true; rmSync(cur, { force: true }); }
   }
   return resolve(wtRoot, relPath).startsWith(`${wtRoot}${sep}`);
 }
@@ -103,50 +113,56 @@ function prepareSafeWorktreeTarget(wtRoot, relPath) {
 function runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs }) {
   if (skipRevertToRed !== null && skipRevertToRed !== undefined) {
     const reason = String(skipRevertToRed).trim(); if (!reason) throw badArg("--skip-revert-to-red requires a non-empty reason.");
-    return { ok: true, status: "skipped_with_reason", reason };
+    return { ok: true, status: "skipped_with_reason", reason: sanitizeSecretText(reason, 240) };
   }
   if (route === "refactor" || route === "trivial" || (route !== "bug" && !testCmd)) return { ok: true, status: "not_applicable" };
   const rawTokens = runGit(realRoot, [...GIT_PATH_ARGS, "diff", "--name-status", "-z", "--no-renames", mergeBaseSha, headSha]).split("\0"), changedTests = [];
-  for (let i = 0; i + 1 < rawTokens.length; i += 2) if (rawTokens[i]?.[0] && rawTokens[i + 1] && isTestFilePath(rawTokens[i + 1])) changedTests.push({ status: rawTokens[i][0], path: rawTokens[i + 1] });
-  if (!changedTests.length) return route === "bug" ? { ok: false, code: "missing_bug_regression_test", status: "missing_test", message: "Bug route has 0 changed test files and no --skip-revert-to-red reason." } : { ok: true, status: "no_test_files_changed" };
+  for (let i = 0; i + 1 < rawTokens.length; i += 2) {
+    const st = rawTokens[i]?.[0], rawPath = rawTokens[i + 1];
+    if (!st || !rawPath) continue;
+    if (isTestFilePath(rawPath)) changedTests.push({ status: st, path: rawPath });
+    else if (!isSafeRelPath(rawPath) && isTestFilePath(rawPath.replaceAll("\\", "/").split("/").filter((seg) => seg && seg !== "." && seg !== ".." && seg.toLowerCase() !== ".git").join("/"))) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(rawPath, 160)}` };
+  }
+  const nonDeleted = changedTests.filter((t) => t.status !== "D").map((t) => t.path);
+  if (!nonDeleted.length) return route === "bug" ? { ok: false, code: "missing_bug_regression_test", status: "missing_test", message: "Bug route has 0 non-deleted changed test files and no --skip-revert-to-red reason." } : { ok: true, status: "no_test_files_changed" };
   const cmd = typeof testCmd === "string" ? testCmd.trim() : "";
   if (!cmd) return { ok: false, code: "missing_revert_to_red_cmd", status: "missing_cmd", message: "Bug route requires --test-cmd (or --skip-revert-to-red <reason>) to prove Revert-to-Red." };
-  const nonDeleted = changedTests.filter((t) => t.status !== "D").map((t) => t.path), treeInfo = new Map();
-  if (nonDeleted.length) {
-    for (const entry of runGit(realRoot, [...GIT_PATH_ARGS, "ls-tree", "-z", headSha, "--", ...nonDeleted]).split("\0").filter(Boolean)) {
-      const tabIdx = entry.indexOf("\t"), meta = entry.slice(0, tabIdx).split(" ");
-      if (meta[0] === "120000" || meta[0] === "160000") return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Refusing symlink or submodule test entry (${meta[0]}) in Revert-to-Red overlay.` };
-      treeInfo.set(entry.slice(tabIdx + 1), { mode: meta[0], oid: meta[2] });
-    }
+  const treeInfo = new Map();
+  for (const entry of runGit(realRoot, [...GIT_PATH_ARGS, "ls-tree", "-z", headSha, "--", ...nonDeleted]).split("\0").filter(Boolean)) {
+    const tabIdx = entry.indexOf("\t"), meta = entry.slice(0, tabIdx).split(" ");
+    if (meta[0] === "120000" || meta[0] === "160000") return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Refusing symlink or submodule test entry (${meta[0]}) in Revert-to-Red overlay.` };
+    treeInfo.set(entry.slice(tabIdx + 1), { mode: meta[0], oid: meta[2] });
   }
-  const tmpRaw = mkdtempSync(join(tmpdir(), "dev-loop-rtr-")), wtRoot = join(realpathSync(tmpRaw), "wt");
+  const orderedTests = [...changedTests.filter((t) => t.status === "D"), ...changedTests.filter((t) => t.status !== "D")];
+  const tmpRaw = mkdtempSync(join(tmpdir(), "dev-loop-rtr-")), wtRoot = join(realpathSync(tmpRaw), `wt-${process.pid}`);
   try {
     runGit(realRoot, ["worktree", "add", "--detach", "--quiet", wtRoot, mergeBaseSha]);
-    for (const item of changedTests) {
-      if (!prepareSafeWorktreeTarget(wtRoot, item.path)) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${item.path}` };
+    for (const item of orderedTests) {
+      if (!prepareSafeWorktreeTarget(wtRoot, item.path, item.status === "D")) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Unsafe test path in Revert-to-Red overlay: ${sanitizeSecretText(item.path, 160)}` };
       const absTarget = join(wtRoot, item.path); rmSync(absTarget, { recursive: true, force: true });
       if (item.status === "D") continue;
-      const info = treeInfo.get(item.path); if (!info?.oid) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Missing git blob for test path: ${item.path}` };
+      const info = treeInfo.get(item.path); if (!info?.oid) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Missing git blob for test path: ${sanitizeSecretText(item.path, 160)}` };
       mkdirSync(dirname(absTarget), { recursive: true }); writeFileSync(absTarget, runGit(realRoot, ["cat-file", "blob", info.oid], null)); chmodSync(absTarget, info.mode === "100755" ? 0o755 : 0o644);
     }
-    for (const depDir of ["node_modules", ".venv", "vendor"]) { const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir); if (lstatOrNull(srcDep)?.isDirectory() && !lstatOrNull(dstDep)) symlinkSync(srcDep, dstDep, "dir"); }
+    for (const depDir of ["node_modules", ".venv", "vendor"]) { const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir); if (lstatOrNull(srcDep)?.isDirectory() && !lstatOrNull(dstDep) && spawnSync("git", ["check-ignore", "-q", "--", depDir], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status === 0) symlinkSync(srcDep, dstDep, "dir"); }
     const [shBin, shArgs] = process.platform === "win32" ? ["cmd.exe", ["/d", "/s", "/c", cmd]] : ["/bin/sh", ["-c", cmd]];
-    const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-    const snippet = sanitizeSecretText(`${res.stderr || ""}\n${res.stdout || ""}`, 240);
-    if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${snippet || res.error?.message || "runner error"}` };
-    if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${cmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
+    const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, detached: process.platform !== "win32", timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    if (res.pid && (res.signal || res.error)) { if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(res.pid)], { stdio: "ignore", windowsHide: true }); else try { process.kill(-res.pid, "SIGKILL"); } catch {} }
+    const snippet = sanitizeSecretText(`${res.stderr || ""}\n${res.stdout || ""}`, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
+    if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${errDetail}` };
+    if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${safeCmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
     return { ok: true, status: "proven_red_on_base", exitCode: res.status, testFiles: changedTests.map((t) => t.path) };
   } finally {
-    spawnSync("git", ["worktree", "remove", "--force", wtRoot], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
+    const rmRes = spawnSync("git", ["worktree", "remove", "--force", wtRoot], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
     rmSync(tmpRaw, { recursive: true, force: true });
-    spawnSync("git", ["worktree", "prune"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
+    if (rmRes.status !== 0) spawnSync("git", ["worktree", "prune"], { cwd: realRoot, env: cleanSubprocEnv(), shell: false });
   }
 }
 
 export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = "HEAD", route, testCmd = null, skipRevertToRed = null, repo = null, pr = null, offline = false, ownerExtraRound = false, timeoutMs = 60_000, ghBin = "gh" } = {}) {
   if (!repoRoot || !existsSync(repoRoot)) throw badArg(`Repository root does not exist: ${repoRoot}`);
   if (!VALID_ROUTES.has(route)) throw badArg(`Invalid or missing --route (${route}): expected feature|bug|refactor|trivial.`);
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw badArg(`Invalid --timeout-ms: ${timeoutMs}`);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw badArg(`Invalid --timeout-ms: ${timeoutMs}`);
   if (repo !== null && (typeof repo !== "string" || repo.startsWith("-") || !/^[\w.-]+\/[\w.-]+$/.test(repo))) throw badArg(`Invalid --repo: ${repo}`);
   if (pr !== null && !/^[1-9]\d*$/.test(String(pr))) throw badArg(`Invalid --pr: ${pr}`);
   const realRoot = realpathSync(resolve(repoRoot)), cleanHead = validateRef(head, "--head"), headSha = resolveCommit(realRoot, cleanHead, "--head");
@@ -167,7 +183,7 @@ export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = 
   const sizeOk = route === "trivial" ? ms.prodLinesChanged === 0 : route === "refactor" ? ms.sizeBudget.withinBudget : ms.sizeBudget.withinStandardBudget;
   const sizeBudget = { ok: sizeOk, prodLinesChanged: ms.prodLinesChanged, movedProdLines: ms.movedProdLines, nonMovedProdLines: ms.nonMovedProdLines, withinStandardBudget: ms.sizeBudget.withinStandardBudget, withinBudget: ms.sizeBudget.withinBudget };
   if (!sizeOk) failures.push({ code: "size_budget_exceeded", message: `Route "${route}" exceeded production line budget (prodLinesChanged=${ms.prodLinesChanged}, moved=${ms.movedProdLines}, nonMoved=${ms.nonMovedProdLines}).` });
-  const reviewRounds = checkReviewRounds({ realRoot, repo, pr, offline, ownerExtraRound, ghBin });
+  const reviewRounds = checkReviewRounds({ realRoot, cleanHead, repo, pr, offline, ownerExtraRound, ghBin });
   if (!reviewRounds.ok) failures.push({ code: reviewRounds.code, message: reviewRounds.message });
   const revertToRed = runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs });
   if (!revertToRed.ok) failures.push({ code: revertToRed.code, message: revertToRed.message });

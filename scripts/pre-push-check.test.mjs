@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
+import { isTestFilePath, runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
 
 function cleanGitEnv() {
   return Object.fromEntries(
@@ -478,4 +478,201 @@ test("M1-T5: revert_to_red proves base failure, rejects 0-test bug diffs, weak t
   });
   assert.equal(symBaseRes.ok, false);
   assert.ok(symBaseRes.failures.some((f) => f.code === "revert_to_red_unsafe_path"));
+});
+
+test("SJ-1..SJ-12: path hardening, explicit --pr fail-closed, deletion-only bug rejection, 10-col SHA chase, process-group timeout, gitignore dep symlinks, secret redaction, and safe integer timeout", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // SJ-1 & SJ-3: isTestFilePath rejects backslashes, drive prefixes, .., .git segments, and .md docs
+  assert.equal(isTestFilePath("tests\\..\\src\\calc.mjs"), false);
+  assert.equal(isTestFilePath("C:/tests/calc.test.mjs"), false);
+  assert.equal(isTestFilePath(".Git/tests/calc.test.mjs"), false);
+  assert.equal(isTestFilePath("test/../src/calc.mjs"), false);
+  assert.equal(isTestFilePath("test/README.md"), false);
+  assert.equal(isTestFilePath("./test/calc.test.mjs"), true);
+  assert.equal(isTestFilePath("test/fixtures/expected.json"), true);
+
+  // SJ-11: Fractional timeoutMs throws exitCode 2 instead of ERR_OUT_OF_RANGE
+  assert.throws(
+    () => runPrePushCheck({ repoRoot: root, base: "main", route: "feature", timeoutMs: 100.5, offline: true }),
+    (err) => err.exitCode === 2
+  );
+
+  // SJ-6: 10-column matrix status update (| passed | without hex SHA) after code commit fails sha_chase_commit
+  writeRepoFile(
+    root,
+    "docs/superpowers/plans/2026-12-28-ten-col.md",
+    "| Case | Cat | Risk | Setup | Action | Expected | Level | Status | Evidence | Tested identity |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T1 | Unit | High | s | a | e | L1 | not run | none | none |\n"
+  );
+  writeRepoFile(root, "src/calc.mjs", "export const divide = (a, b) => (b === 0 ? 0 : a / b);\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "feat: code + initial 10-col matrix"]);
+  writeRepoFile(
+    root,
+    "docs/superpowers/plans/2026-12-28-ten-col.md",
+    "| Case | Cat | Risk | Setup | Action | Expected | Level | Status | Evidence | Tested identity |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| T1 | Unit | High | s | a | e | L1 | passed | node --test | HEAD |\n"
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "docs(plan): mark 10-col row passed"]);
+  const tenColChase = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(tenColChase.ok, false);
+  assert.ok(tenColChase.failures.some((f) => f.code === "sha_chase_commit"));
+
+  // SJ-2: Explicit --pr fails closed when PR is missing, CLOSED, or on a mismatched headRefName, and uses cleanHead
+  git(root, ["checkout", "-B", "feature/clean-branch", baseSha]);
+  writeRepoFile(root, "src/calc.mjs", "export const divide = (a, b) => (b === 0 ? 0 : a / b);\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "feat: clean branch"]);
+  const ghPrCheck = makeFakeGh(
+    t,
+    `const mode = process.env.FAKE_GH_PR_MODE;
+if (mode === "not_found") {
+  process.stderr.write("no pull requests found for branch \\"999\\"\\n");
+  process.exit(1);
+}
+if (mode === "closed") {
+  process.stdout.write(JSON.stringify({ number: 12, state: "CLOSED", headRefName: "feature/clean-branch", reviews: [] }));
+  process.exit(0);
+}
+if (mode === "wrong_branch") {
+  process.stdout.write(JSON.stringify({ number: 12, state: "OPEN", headRefName: "feature/other-branch", reviews: [] }));
+  process.exit(0);
+}
+if (mode === "echo_target") {
+  const target = process.argv[4];
+  if (target !== "feature/other-head") {
+    process.stderr.write("expected cleanHead target feature/other-head, got " + target + "\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ number: 15, state: "OPEN", headRefName: "feature/other-head", reviews: [] }));
+  process.exit(0);
+}`
+  );
+  t.after(() => delete process.env.FAKE_GH_PR_MODE);
+  for (const badMode of ["not_found", "closed", "wrong_branch"]) {
+    process.env.FAKE_GH_PR_MODE = badMode;
+    const prRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", pr: 12, ghBin: ghPrCheck });
+    assert.equal(prRes.ok, false, `explicit --pr mode=${badMode} must fail closed`);
+    assert.ok(prRes.failures.some((f) => f.code === "review_lookup_failed"));
+  }
+  git(root, ["branch", "feature/other-head", "HEAD"]);
+  process.env.FAKE_GH_PR_MODE = "echo_target";
+  const headTargetRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    head: "feature/other-head",
+    route: "feature",
+    ghBin: ghPrCheck,
+  });
+  assert.equal(headTargetRes.ok, true, JSON.stringify(headTargetRes.failures));
+
+  // SJ-3: Bug diff that ONLY deletes test/old.test.mjs must fail missing_bug_regression_test
+  git(root, ["checkout", "-B", "bug/delete-only", baseSha]);
+  writeRepoFile(root, "src/calc.mjs", "export const divide = () => 0;\n");
+  rmSync(join(root, "test/old.test.mjs"));
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: delete test only"]);
+  const delOnlyRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/old.test.mjs",
+    offline: true,
+  });
+  assert.equal(delOnlyRes.ok, false);
+  assert.ok(delOnlyRes.failures.some((f) => f.code === "missing_bug_regression_test"));
+
+  // SJ-12: Replacing directory test/x/y.test.mjs on base with file test/x.test.mjs (or file test/x) preserves added file
+  git(root, ["checkout", "-B", "base-dir-replace", baseSha]);
+  writeRepoFile(root, "test/sub/nested.test.mjs", 'import test from "node:test";\ntest("n", () => {});\n');
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "chore: add test/sub/nested.test.mjs"]);
+  const dirReplaceBase = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["checkout", "-b", "bug/dir-to-file"]);
+  rmSync(join(root, "test/sub"), { recursive: true, force: true });
+  writeRepoFile(root, "src/calc.mjs", "export const divide = () => 42;\n");
+  writeRepoFile(
+    root,
+    "test/sub",
+    'import assert from "node:assert/strict";\nimport { divide } from "../src/calc.mjs";\nassert.equal(divide(1, 0), 42);\n'
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: replace test/sub dir with test/sub file"]);
+  const dirToFileRes = runPrePushCheck({
+    repoRoot: root,
+    base: dirReplaceBase,
+    route: "bug",
+    testCmd: `${JSON.stringify(process.execPath)} --input-type=module -e 'import { readFileSync } from "node:fs"; eval; const s = readFileSync("test/sub", "utf8"); if (!s.includes("42")) process.exit(0); process.exit(1);'`,
+    offline: true,
+  });
+  assert.equal(dirToFileRes.ok, true, JSON.stringify(dirToFileRes.failures));
+
+  // SJ-8: Tracked (non-gitignored) vendor/ on HEAD must NOT be symlinked into Revert-to-Red base worktree
+  git(root, ["checkout", "-B", "bug/tracked-vendor", baseSha]);
+  writeRepoFile(root, "vendor/helper.mjs", "export const VENDOR_FLAG = true;\n");
+  writeRepoFile(root, "src/calc.mjs", "export const divide = () => 99;\n");
+  writeRepoFile(
+    root,
+    "test/vendor-leak.test.mjs",
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { existsSync } from "node:fs";\nimport { divide } from "../src/calc.mjs";\ntest("no tracked vendor leak", () => {\n  if (existsSync("vendor/helper.mjs")) return;\n  assert.equal(divide(1, 0), 99);\n});\n'
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: tracked vendor dir must not leak into base worktree"]);
+  const vendorRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/vendor-leak.test.mjs",
+    offline: true,
+  });
+  assert.equal(vendorRes.ok, true, `tracked vendor/ leaked into base worktree: ${JSON.stringify(vendorRes.failures)}`);
+
+  // SJ-7: Timeout kills detached child process group so background child workers do not survive
+  const pidFile = join(mkdtempSync(join(tmpdir(), "dev-loop-pgid-")), "child.pid");
+  t.after(() => rmSync(dirname(pidFile), { recursive: true, force: true }));
+  const spawnBgCmd = `${JSON.stringify(process.execPath)} -e 'const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);'`;
+  const pgTimeoutRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: spawnBgCmd,
+    timeoutMs: 500,
+    offline: true,
+  });
+  assert.equal(pgTimeoutRes.ok, false);
+  const childPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+  assert.ok(Number.isSafeInteger(childPid) && childPid > 0, "expected child PID file to be written");
+  let childAlive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch {
+    childAlive = false;
+  }
+  if (childAlive) {
+    try {
+      process.kill(childPid, "SIGKILL");
+    } catch {}
+  }
+  assert.equal(childAlive, false, `grandchild worker PID ${childPid} must be killed on Revert-to-Red timeout`);
+
+  // SJ-10: Secret token in --skip-revert-to-red and --test-cmd is redacted from output JSON
+  const fakeToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  const skipSecretRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    skipRevertToRed: `Token ${fakeToken} blocked`,
+    offline: true,
+  });
+  assert.doesNotMatch(JSON.stringify(skipSecretRes), new RegExp(fakeToken));
+
+  const passOnBaseSecretRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: `${JSON.stringify(process.execPath)} -e "process.exit(0)" -- ${fakeToken}`,
+    offline: true,
+  });
+  assert.equal(passOnBaseSecretRes.ok, false);
+  assert.doesNotMatch(JSON.stringify(passOnBaseSecretRes), new RegExp(fakeToken));
 });
