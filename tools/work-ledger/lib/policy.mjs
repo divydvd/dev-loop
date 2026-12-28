@@ -294,7 +294,7 @@ async function onReview(f, ctx, res) {
   if (shared && !shared.reviewShared && !ghAtShared) {
     shared.reviewShared = true;
     ctx.requestedPrs.add(prKey);
-    res.post.push(shared.sha ? { kind: "review-upgrade", repo: r, pr, sha: shared.sha } : { kind: "review-upgrade", repo: r, pr, sha: null, cwd: shared.cwd, srcRef: shared.srcRef });
+    res.post.push(shared.sha ? { kind: "review-upgrade", repo: r, pr, sha: shared.sha, grantId: shared.grantId } : { kind: "review-upgrade", repo: r, pr, sha: null, grantId: shared.grantId, cwd: shared.cwd, srcRef: shared.srcRef });
     return res;
   }
   const unit = findUnit(deps.data, r, pr);
@@ -360,42 +360,27 @@ async function onPushBranch(f, ctx, res) {
     return deny(res, "Cannot verify the target GitHub repository for git push, so the Copilot review-round check stays blocked (fail closed). Push through a configured named remote without repository overrides.");
   }
 
-  let repo = null;
   const parsedUrl = parseGithubRemoteUrl(effRemote);
-  if (parsedUrl.repo) {
-    repo = parsedUrl.repo;
-  } else if (parsedUrl.mentionsGithub) {
-    if (await guardPaused("review-limit", fEff, ctx, res)) return res;
-    return deny(res, `Cannot verify the target GitHub repository for "${effRemote}", so git push stays blocked (fail closed).`);
-  } else if (/^[\w.-]+$/.test(effRemote) && !effRemote.startsWith("-")) {
-    if (!dir) {
-      if (await guardPaused("review-limit", fEff, ctx, res)) return res;
-      return deny(res, "Cannot verify the working directory for git push, so the Copilot review-round check stays blocked (fail closed).");
-    }
-    if (typeof deps.lookups?.scopeRepo === "function") {
-      repo = await deps.lookups.scopeRepo(dir, effRemote);
-    } else if (!f.remote) {
-      repo = await deps.lookups?.remoteRepo?.(dir) || null;
-    }
+  let repo = parsedUrl.repo;
+  if (!repo && parsedUrl.mentionsGithub) {
+    return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Cannot verify the target GitHub repository for "${effRemote}", so git push stays blocked (fail closed).`);
+  }
+  if (!repo) {
+    if (!/^[\w.-]+$/.test(effRemote) || effRemote.startsWith("-")) return res;
+    if (!dir) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the working directory for git push, so the Copilot review-round check stays blocked (fail closed).");
+    repo = typeof deps.lookups?.scopeRepo === "function" ? await deps.lookups.scopeRepo(dir, effRemote) : (!f.remote ? await deps.lookups?.remoteRepo?.(dir) || null : null);
     if (!repo) {
       const multi = await deps.lookups?.pushRepos?.(dir, effRemote);
-      if (multi?.totalUrls === 1 && multi.repos.length === 1) {
-        repo = multi.repos[0];
-      } else if (multi?.mentionsGithub || multi?.repos?.length) {
-        if (await guardPaused("review-limit", fEff, ctx, res)) return res;
-        return deny(res, `Remote "${effRemote}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`);
-      } else {
-        return res;
-      }
+      if (multi?.totalUrls === 1 && multi.repos.length === 1) repo = multi.repos[0];
+      else if (multi?.mentionsGithub || multi?.repos?.length) {
+        return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Remote "${effRemote}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`);
+      } else return res;
     }
-  } else {
-    return res;
   }
 
   if (unknownBranch) {
     if (!deps.lookups?.prPushState && !deps.lookups?.prForBranch) return res;
-    if (await guardPaused("review-limit", fEff, ctx, res, repo)) return res;
-    return deny(res, `Cannot read the current branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch refspec, for example git push origin HEAD:<branch>.`);
+    return (await guardPaused("review-limit", fEff, ctx, res, repo)) ? res : deny(res, `Cannot read the current branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch refspec, for example git push origin HEAD:<branch>.`);
   }
 
   const cap = deps.config.reviewCap ?? 3;
@@ -408,37 +393,24 @@ async function onPushBranch(f, ctx, res) {
     }
     const info = state.pr;
     if (info.state && info.state !== "OPEN") continue;
-    const pr = info.pr ?? info.number;
-    const r = info.repo || repo;
+    const pr = info.pr ?? info.number, r = info.repo || repo;
     const ghReviews = Array.isArray(info.copilotReviews) ? info.copilotReviews : [];
     const ghRounds = Number.isInteger(info.copilotRounds) ? info.copilotRounds : ghReviews.length;
     const ledgerReviews = findUnit(deps.data, r, pr)?.reviews || [];
-    const uniqueShas = new Set([
-      ...ledgerReviews.map((x) => x.sha?.toLowerCase()).filter(Boolean),
-      ...ghReviews.map((x) => x?.sha?.toLowerCase()).filter(Boolean),
-    ]);
+    const uniqueShas = new Set([...ledgerReviews, ...ghReviews].map((x) => x?.sha?.toLowerCase()).filter(Boolean));
     const rounds = Math.max(ghRounds, ledgerReviews.length, uniqueShas.size);
-    if (rounds < cap) continue;
-
-    if (await guardPaused("review-limit", fEff, ctx, res, r)) continue;
+    if (rounds < cap || await guardPaused("review-limit", fEff, ctx, res, r)) continue;
 
     const prKey = `${String(r).toLowerCase()}#${pr}`;
-    if (ctx.pushRoundGrants.has(prKey)) {
-      return deny(res, `A second git push for #${pr} in the same command is not allowed. Push once per review round.`);
-    }
+    if (ctx.pushRoundGrants.has(prKey)) return deny(res, `A second git push for #${pr} in the same command is not allowed. Push once per review round.`);
 
     const grant = approvalsFor(deps.data, deps.now, (a) => a.kind === "review" && a.pr === pr && sameRepo(a.repo, r) && !ctx.claimedGrantIds.has(a.id))[0];
     if (!grant) {
-      return deny(
-        res,
-        `#${pr} already had ${rounds} Copilot review rounds (cap ${cap}). Stop pushing and report open findings to the owner. For one more round, ask the owner to type "review again #${pr}".`,
-        { kind: "review", sessionId, repo: r, pr, sha: info.sha },
-      );
+      return deny(res, `#${pr} already had ${rounds} Copilot review rounds (cap ${cap}). Stop pushing and report open findings to the owner. For one more round, ask the owner to type "review again #${pr}".`, { kind: "review", sessionId, repo: r, pr, sha: info.sha });
     }
     ctx.claimedGrantIds.add(grant.id);
-    const srcRef = f.branchSources?.[branch] || "HEAD";
-    const localSha = f.pendingCommit ? null : (dir ? (typeof deps.lookups?.gitRev === "function" ? await deps.lookups.gitRev(dir, srcRef) : await deps.lookups?.gitHead?.(dir)) : null);
-    const pushedSha = f.pendingCommit ? null : (localSha || info.sha);
+    const srcRef = f.branchSources?.[branch] || f.branchSources?.HEAD || "HEAD";
+    const pushedSha = f.pendingCommit || !dir ? null : ((typeof deps.lookups?.gitRev === "function" ? await deps.lookups.gitRev(dir, srcRef) : await deps.lookups?.gitHead?.(dir)) || null);
     ctx.pushRoundGrants.set(prKey, { grantId: grant.id, sha: pushedSha, rounds, reviewShared: false, cwd: dir || null, srcRef });
     res.post.push({ kind: "review-push", repo: r, pr, sha: pushedSha, remoteSha: info.sha, grantId: grant.id, cwd: dir || null, srcRef });
   }
@@ -523,7 +495,7 @@ export async function decide(call, deps) {
     args,
     command: String(args.command ?? ""),
     claimedGrantIds: deps.claimedGrantIds || new Set(),
-    pushRoundGrants: new Map(),
+    pushRoundGrants: deps.pushRoundGrants || new Map(),
     upgradedReviews: new Set(),
     requestedPrs: new Set(),
   };
@@ -652,6 +624,8 @@ export function applyReviewPost(data, p, code, at = new Date().toISOString()) {
     if (hit) hit.requested = true;
     else u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
     u.updatedAt = at;
+    const g = p.grantId ? data.approvals.find((a) => a.id === p.grantId) : null;
+    if (g && !g.usedAt) g.usedAt = at;
     return true;
   }
   return false;

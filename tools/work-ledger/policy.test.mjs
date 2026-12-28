@@ -220,7 +220,7 @@ test("one review-again grant covers one push plus at most one explicit @copilot 
   assert.equal(chained.deny, null);
   assert.deepEqual(chained.post, [
     { kind: "review-push", repo: "example/project", pr: 42, sha: "4".repeat(40), remoteSha: "3".repeat(40), grantId: "g1", cwd: "/project", srcRef: "feat" },
-    { kind: "review-upgrade", repo: "example/project", pr: 42, sha: "4".repeat(40) },
+    { kind: "review-upgrade", repo: "example/project", pr: 42, sha: "4".repeat(40), grantId: "g1" },
   ]);
 
   // Separate push then explicit @copilot request on the newly pushed commit:
@@ -764,6 +764,47 @@ const multilineThrow = await options.hooks.onPreToolUse({
   workingDirectory: process.cwd(),
 }, { sessionId: session.sessionId });
 assert.equal(multilineThrow?.permissionDecision, "deny", "multiline git push must fail closed when decide throws");
+
+// E. Unresolvable shell-expanded refspec falls back to prHead on exit 0 and consumes grant; post-push checkout keeps pre-resolved SHA
+callbacks.get("user.message")({ id: "g3", data: { content: "review again #42" } });
+await pre("true");
+const dynCmd = "git push origin $(git rev-parse HEAD):feat";
+assert.equal(await pre(dynCmd), undefined);
+execFileSync("git", ["checkout", "--quiet", "feat"]);
+fs.writeFileSync("a.txt", "round6\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r6"]);
+const r6Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+fs.writeFileSync(${JSON.stringify(stateFile)}, r6Sha);
+await post(dynCmd, 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "dynamic refspec push must consume grant via prHead fallback");
+assert.equal(read().units["example/project#42"].reviews.at(-1).sha, r6Sha);
+
+// F. Chained no-op push + gh pr edit --add-reviewer @copilot consumes the shared grant when review-upgrade runs
+callbacks.get("user.message")({ id: "g4", data: { content: "review again #42" } });
+await pre("true");
+const noopChainCmd = "git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot";
+assert.equal(await pre(noopChainCmd), undefined);
+await post(noopChainCmd, 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "chained no-op push + @copilot review must consume shared grant");
+
+// G. Denied toolCalls batch must not leak postQueue entries for earlier calls in the batch
+callbacks.get("user.message")({ id: "g5", data: { content: "review again #42" } });
+await pre("true");
+const rejectedBatch = await options.hooks.onPreToolUse({
+  toolCalls: [
+    { name: "bash", args: { command: "git push origin feat" } },
+    { name: "bash", args: { command: "git push --force origin feat" } },
+  ],
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+assert.equal(rejectedBatch?.permissionDecision, "deny");
+// Pause review-limit globally via .disabled sentinel; subsequent allowed push must NOT consume g5 from stale postQueue
+fs.writeFileSync(path.join(${JSON.stringify(ledgerDir)}, ".disabled"), "paused\\n");
+assert.equal(await pre("git push origin feat"), undefined);
+await post("git push origin feat", 0);
+fs.unlinkSync(path.join(${JSON.stringify(ledgerDir)}, ".disabled"));
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "denied batch must not leak postQueue entry");
 console.log("compound push lifecycle passed");
 `,
   );

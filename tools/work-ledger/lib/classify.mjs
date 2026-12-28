@@ -100,10 +100,12 @@ function gitFindings(argv, ctx, out) {
       else if (a === "--no-rebase" || a === "--rebase=false" || a === "--ff-only") rebase = false;
     }
     if (rebase) out.push({ rule: "rebase", ...base, detail: "git pull --rebase" });
+    ctx.onCommit?.();
     return;
   }
-  if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert") {
-    if (!args.some((a) => a === "--dry-run" || a === "-n" || a === "--abort" || a === "--quit")) ctx.onCommit?.();
+  if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert" || sub === "am" || sub === "reset") {
+    const noCommit = args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")));
+    if (!noCommit) ctx.onCommit?.();
     if (sub === "commit" && args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
     return;
   }
@@ -139,7 +141,7 @@ function pushFindings(args, base, out, ctx) {
   }
   if (dry) return;
   const hasRepoFlag = args.some((a) => /^--repo(=|$)/.test(a));
-  const ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
+  let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag };
   const refs = pos.slice(1);
   let implicit = refs.length === 0 && !all && !tags;
@@ -148,6 +150,7 @@ function pushFindings(args, base, out, ctx) {
   for (const r of refs) {
     if (r.startsWith("+")) force = true;
     const spec = r.replace(/^\+/, "");
+    if (spec === ":") { ambiguousRepo = true; needsCurrentBranch = true; implicit = true; continue; }
     const idx = spec.lastIndexOf(":");
     const src = idx >= 0 ? spec.slice(0, idx) : spec;
     const dst = idx >= 0 ? spec.slice(idx + 1) : spec;
@@ -155,8 +158,10 @@ function pushFindings(args, base, out, ctx) {
     else if (dst === "HEAD" || dst === "@") implicit = true;
     if (!del && !spec.startsWith(":") && !dst.startsWith("refs/tags/")) {
       const branch = dst.replace(/^refs\/heads\//, "");
-      if (branch === "HEAD" || branch === "@" || branch === "") needsCurrentBranch = true;
-      else {
+      if (branch === "HEAD" || branch === "@" || branch === "") {
+        needsCurrentBranch = true;
+        if (src) branchSources.HEAD = src;
+      } else {
         if (!branches.includes(branch)) branches.push(branch);
         branchSources[branch] = src || "HEAD";
       }

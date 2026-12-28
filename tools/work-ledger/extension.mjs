@@ -144,11 +144,12 @@ async function preToolUse(input, inv) {
   const data = ledger.read();
   const globalPause = ledger.isDisabled();
   const sid = inv?.sessionId || input.sessionId || mySessionId();
-  const claimedGrantIds = new Set();
+  const claimedGrantIds = new Set(), pushRoundGrants = new Map(), pendingPosts = [];
+  let singleModified = null;
   for (const call of calls) {
     let res;
     try {
-      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds });
+      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
       let text = String(call.toolName || "");
@@ -169,12 +170,13 @@ async function preToolUse(input, inv) {
       return { permissionDecision: "deny", permissionDecisionReason: reason };
     }
     const original = String(call.args.command ?? "");
-    if (res.post.length) remember([original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid })));
-    if (calls.length !== 1) continue;
-    if (res.modifiedArgs) {
-      ledger.history({ type: res.lane ? "gradle-lane" : "modify", sessionId: sid, command: original.slice(0, 400) });
-      return { modifiedArgs: res.modifiedArgs };
-    }
+    if (res.post.length) pendingPosts.push([[original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
+  }
+  for (const [keys, items] of pendingPosts) remember(keys, items);
+  if (singleModified) {
+    ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
+    return { modifiedArgs: singleModified.modifiedArgs };
   }
   return undefined;
 }
@@ -195,10 +197,14 @@ async function postToolUse(input) {
     if (p.kind === "review" || p.kind === "review-push" || p.kind === "review-upgrade") {
       if (code === null || code === 0) {
         let post = p;
-        if ((p.kind === "review-push" || (p.kind === "review-upgrade" && !p.sha)) && p.cwd) {
+        if (!post.sha && p.cwd) {
           const ref = p.srcRef || "HEAD";
           const rev = (await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null);
-          if (rev) post = { ...p, sha: rev };
+          if (rev) post = { ...post, sha: rev };
+        }
+        if (!post.sha && (p.kind === "review-push" || p.kind === "review-upgrade")) {
+          const h = await lookups.prHead(p.repo, p.pr);
+          post = { ...post, sha: h?.sha || (p.kind === "review-push" ? "unknown" : null) };
         }
         ledger.update((d) => applyReviewPost(d, post, code, at));
       } else if (p.kind === "review-push" && p.remoteSha) {

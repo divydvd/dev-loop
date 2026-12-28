@@ -163,6 +163,14 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
 
   assert.equal(pushBranch("git -c remote.origin.url=https://github.com/example/other.git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git push --repo elsewhere origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git push origin :")[0]?.ambiguousRepo, true, "matching ':' refspec must be flagged ambiguousRepo");
+  assert.equal(pushBranch("git commit -n -m fix && git push origin feat")[0].pendingCommit, true, "commit -n (--no-verify) creates a commit");
+  assert.equal(pushBranch("git merge -n main && git push origin feat")[0].pendingCommit, true, "merge -n (--no-stat) creates a commit");
+  assert.equal(pushBranch("git pull --no-rebase origin main && git push origin feat")[0].pendingCommit, true, "pull advances HEAD");
+  assert.equal(pushBranch("git cherry-pick -n abc1234 && git push origin feat")[0].pendingCommit, false, "cherry-pick -n (--no-commit) does not commit");
+  const tagToHead = pushBranch("git push origin v1.2.3:HEAD");
+  assert.equal(tagToHead[0].needsCurrentBranch, true);
+  assert.equal(tagToHead[0].branchSources.HEAD, "v1.2.3");
 
   for (const skipped of [
     "git push --dry-run origin feat",
