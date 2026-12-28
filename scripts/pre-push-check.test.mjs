@@ -986,3 +986,178 @@ if (mode === "same_branch_wrong_oid") {
     assert.ok(badLoadRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
   }
 });
+
+test("R1P-1..R1P-5: follow-up panel fixes (tag/remote --head isolation, .bin wrapper shims, PEP 660/610 editables, runner formats, and O(L) regex bound)", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // R1P-1 (AC-4): Explicit tag or remote-tracking ref at same SHA as HEAD must NOT resolve to HEAD's local branch
+  git(root, ["checkout", "-b", "feature/r1p-local", baseSha]);
+  writeRepoFile(root, "src/tag-case.js", "export const v = 1;\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "feat: tag-case"]);
+  const headTip = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["tag", "v0.0.1-r1p", headTip]);
+  git(root, ["update-ref", "refs/remotes/origin/other-r1p", headTip]);
+
+  const ghFake = makeFakeGh(
+    t,
+    `process.stderr.write("no pull requests found\\n"); process.exit(1);`
+  );
+  for (const nonBranchRef of ["v0.0.1-r1p", "refs/remotes/origin/other-r1p"]) {
+    const tagRes = runPrePushCheck({
+      repoRoot: root,
+      base: "main",
+      head: nonBranchRef,
+      route: "feature",
+      ghBin: ghFake,
+    });
+    assert.equal(tagRes.ok, false, `--head ${nonBranchRef} must fail closed without --pr`);
+    assert.equal(tagRes.checks.reviewRounds.status, "detached_head_requires_pr");
+  }
+
+  // R1P-2 (AC-2): Regular wrapper shim in node_modules/.bin/ resolving ../@acme/pkg must run snapshot package, not live HEAD
+  git(root, ["checkout", "-b", "main-bin-shim", baseSha]);
+  writeRepoFile(root, ".gitignore", "node_modules/\n.venv/\n");
+  writeRepoFile(root, "packages/pkg/package.json", JSON.stringify({ name: "@acme/pkg", type: "module" }));
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const fixed = false;\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "chore: base workspace for .bin shim"]);
+  const binBaseSha = git(root, ["rev-parse", "HEAD"]);
+
+  git(root, ["checkout", "-b", "bug/bin-shim-fix"]);
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const fixed = true;\n");
+  writeRepoFile(root, "test/bin-shim.test.mjs", "// marker test file for Revert-to-Red\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: workspace package + marker test"]);
+
+  mkdirSync(join(root, "node_modules/@acme"), { recursive: true });
+  symlinkSync(join(root, "packages/pkg"), join(root, "node_modules/@acme/pkg"), "dir");
+  writeRepoFile(
+    root,
+    "node_modules/.bin/check-pkg",
+    '#!/bin/sh\nbasedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nnode --input-type=module -e "import { pathToFileURL } from \\"node:url\\"; const { fixed } = await import(pathToFileURL(process.argv[1]).href); if (!fixed) { console.error(\\"AssertionError: unpatched\\"); process.exit(1); }" "$basedir/../@acme/pkg/index.mjs"\n'
+  );
+  chmodSync(join(root, "node_modules/.bin/check-pkg"), 0o755);
+
+  const binShimRes = runPrePushCheck({
+    repoRoot: root,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: "./node_modules/.bin/check-pkg",
+    offline: true,
+  });
+  assert.equal(
+    binShimRes.ok,
+    true,
+    `node_modules/.bin regular shim leaked live HEAD package: ${JSON.stringify(binShimRes.failures)}`
+  );
+
+  // R1P-3 (AC-3 + SP-2): _editable_impl_*.py, direct_url.json (editable:true + file:// via symlinked repoRoot), and escaped backslashes fail closed
+  const aliasParent = mkdtempSync(join(tmpdir(), "dev-loop-alias-"));
+  t.after(() => rmSync(aliasParent, { recursive: true, force: true }));
+  const aliasRoot = join(aliasParent, "symlink-repo");
+  symlinkSync(root, aliasRoot, "dir");
+
+  writeRepoFile(
+    root,
+    ".venv/lib/python3.12/site-packages/_editable_impl_pkg.py",
+    `EDITABLES_SRC = "${aliasRoot.replaceAll("\\", "/")}/packages/pkg"\n`
+  );
+  const hatchRes = runPrePushCheck({
+    repoRoot: aliasRoot,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: "./node_modules/.bin/check-pkg",
+    offline: true,
+  });
+  assert.equal(hatchRes.ok, false, "_editable_impl_*.py via logical symlink repoRoot must fail closed");
+  assert.ok(hatchRes.failures.some((f) => f.code === "revert_to_red_workspace_link"));
+  rmSync(join(root, ".venv"), { recursive: true, force: true });
+
+  const encodedRootUrl = `file://${encodeURI(aliasRoot.replaceAll("\\", "/"))}/packages/pkg`;
+  writeRepoFile(
+    root,
+    ".venv/lib/python3.12/site-packages/pkg-0.1.0.dist-info/direct_url.json",
+    JSON.stringify({ dir_info: { editable: true }, url: encodedRootUrl })
+  );
+  const directUrlRes = runPrePushCheck({
+    repoRoot: aliasRoot,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: "./node_modules/.bin/check-pkg",
+    offline: true,
+  });
+  assert.equal(directUrlRes.ok, false, "PEP 610 direct_url.json editable file:// must fail closed");
+  assert.ok(directUrlRes.failures.some((f) => f.code === "revert_to_red_workspace_link"));
+  rmSync(join(root, ".venv"), { recursive: true, force: true });
+
+  writeRepoFile(
+    root,
+    ".venv/lib/python3.12/site-packages/__editable___pkg_finder.py",
+    `MAPPING = {'pkg': '${root.replaceAll("/", "\\\\")}\\\\packages\\\\pkg'}\n`
+  );
+  const escapedWinRes = runPrePushCheck({
+    repoRoot: root,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: "./node_modules/.bin/check-pkg",
+    offline: true,
+  });
+  assert.equal(escapedWinRes.ok, false, "doubled-backslash Python editable finder path must fail closed");
+  assert.ok(escapedWinRes.failures.some((f) => f.code === "revert_to_red_workspace_link"));
+  rmSync(join(root, ".venv"), { recursive: true, force: true });
+
+  // R1P-4 (AC-1): Multi-runner failure outputs vs compile/0-test load errors
+  const validRunnerOutputs = [
+    "Traceback (most recent call last):\\nZeroDivisionError: division by zero\\n----------------------------------------------------------------------\\nRan 1 test in 0.001s\\n\\nFAILED (errors=1)",
+    "TAP version 13\\nnot ok 1 - crash\\n  ---\\n  failureType: 'testCodeFailure'\\n  error: 'TypeError: boom'\\n  ...\\n1..1\\n# tests 1\\n# fail 1",
+    "Failed   Acme.Tests.CalcTests.DivByZero [12 ms]\\nFailed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1",
+    "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0 -- in com.acme.CalcTest",
+    "✘ Test run with 1 test failed after 0.004 seconds.",
+    "Executed 1 test, with 1 failure (1 unexpected) in 0.003 (0.005) seconds",
+  ];
+  for (const sample of validRunnerOutputs) {
+    const b64 = Buffer.from(`${sample.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
+    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
+    const rRes = runPrePushCheck({
+      repoRoot: root,
+      base: binBaseSha,
+      route: "bug",
+      testCmd: cmd,
+      offline: true,
+    });
+    assert.equal(rRes.ok, true, `expected valid runner failure for sample=${sample}, got ${JSON.stringify(rRes.failures)}`);
+  }
+
+  const invalidCompileOrZeroOutputs = [
+    "TAP version 13\\nnot ok 1 - test/bad.mjs\\n  ---\\n  failureType: 'testCodeFailure'\\n  error: 'test failed'\\n  ...\\n1..1\\n# tests 0\\n# fail 1",
+    "src/Calc.cs(12,5): error CS0103: The name 'safeDiv' does not exist in the current context",
+    "[ERROR] COMPILATION ERROR : \\n[ERROR] /repo/src/CalcTest.java:[8,12] cannot find symbol",
+  ];
+  for (const badSample of invalidCompileOrZeroOutputs) {
+    const b64 = Buffer.from(`${badSample.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
+    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
+    const rRes = runPrePushCheck({
+      repoRoot: root,
+      base: binBaseSha,
+      route: "bug",
+      testCmd: cmd,
+      offline: true,
+    });
+    assert.equal(rRes.ok, false, `expected setup_or_load_error for sample=${badSample}`);
+    assert.ok(rRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+  }
+
+  // R1P-5 (SP-1): Linear O(L) regex runtime on 80 KiB adversarial lines (no quadratic backtracking)
+  const t0 = Date.now();
+  const advRes = runPrePushCheck({
+    repoRoot: root,
+    base: binBaseSha,
+    route: "bug",
+    testCmd: `node -e 'import("node:fs").then(({ writeSync }) => { const nl = String.fromCharCode(10); writeSync(1, "=".repeat(80000) + "X" + nl + "FAILED " + "a".repeat(80000) + nl + "AssertionError: expected red" + nl); process.exit(1); })'`,
+    offline: true,
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(advRes.ok, true, `adversarial output failed: ${JSON.stringify(advRes.failures)}`);
+  assert.ok(elapsedMs < 3000, `expected linear regex evaluation (<3000ms), took ${elapsedMs}ms`);
+});
