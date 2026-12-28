@@ -48,7 +48,7 @@
   - No device test (`AGENTS.md`: this repo has no app).
 - **Test matrix:** Saved below before implementation under `skills/dev-loop/references/testing.md`.
 - **Regression selection:** `tools/work-ledger/guard-policy.test.mjs`, `policy.test.mjs`, `classification.test.mjs`, `owner-install.test.mjs`, `package.test.mjs`, `baseline.test.mjs`, `fixtures/real-host-acceptance.py`, and repo-wide `node scripts/check.mjs`.
-- **Size estimate:** Initial estimate `~125` prod lines; actual after Task 2, Task 3, and Step-5 `skeptic-judge` Round 1 (`SJ-1`..`SJ-6`) & Round 2 (`SJ2-1`..`SJ2-12`) hardenings (SSH/URL/`pushInsteadOf`/percent-escaped remote parsing, Git `parse-options` prefix/`--no-*`/`-o<val>`/`heads/`/`:/`/`GIT_*` push classification, `async`/`detach` push-branch/review-request/merge guard, `11`-min `grantLeases` + `shellPosts` partial `shellId` deferral, FIFO `postQueue`, `prHead`-first post-push & `review-upgrade` verification, reverse-order `newReviewPrs`, and `40`-hex SHA filtering): `378` production diff lines across `extension.mjs` and `lib/{classify,gh,policy}.mjs` (`<= 400`, `Core Rule 11`).
+- **Size estimate:** Initial estimate `~125` prod lines; actual after Task 2, Task 3, and Step-5 `skeptic-judge` Round 1 (`SJ-1`..`SJ-6`), Round 2 (`SJ2-1`..`SJ2-12`), and Round 3 (`SJ3-1`..`SJ3-6`) hardenings (SSH/URL/`pushInsteadOf`/percent-escaped remote parsing, independent push option booleans, Git `parse-options` prefix/`--no-*`/`-o<val>`/`heads/`/`:/`/`GIT_*`/`HOME`/`env -*C`/`git remote|config` push classification, `async`/`detach` push-branch/review-request/merge guard, `11`-min `grantLeases` + `shellPosts` partial `shellId` deferral across `read_bash`/`stop_bash`, `null`-tracking `postQueue`, final-line `exitCodeOf`, `prHead`-first post-push & `review-upgrade` verification, reverse-order `newReviewPrs`, and `40`-hex SHA filtering): `394` production diff lines across `extension.mjs` and `lib/{classify,gh,policy}.mjs` (`<= 400`, `Core Rule 11`).
 - **Milestone selection:** Milestone `M2` of 2 independent `main`-based milestones (`M1` in `dev-loop` plugin, `M2` in `tools/work-ledger`); zero shared source files with `M1`, executed in its own isolated git worktree off `main`.
 - **Out of scope:** Installing `work-ledger` by default for external community users, Claude/Gemini hook adapters, and plugin `pre-push-check.mjs` / `Revert-to-Red` (delivered in independent Milestone `M1`).
 - **Risky area:** Yes — modifies runtime push/review stop rules and `tools/work-ledger` guard manifests (`AGENTS.md`: *"The approval points and the finish rules: they decide when an agent stops or merges"*). Requires `Core Rule 6` owner plan approval before implementation and `Core Rule 7` independent review on risky tasks (`Task 2`, `Task 3`) plus Step-5 `panel` + `skeptic-judge`.
@@ -228,7 +228,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
 ```
 Run `Core Rule 7` independent task review on Task 3's commit and fix any confirmed Critical/Important findings.
 
-- [ ] **Step 5: Run Step-5 `prepare-review-panel.mjs` (`panel` + `skeptic-judge`) and Step-6 full verification (`M2-T6`, `M2-T7`)**
+- [x] **Step 5: Run Step-5 `prepare-review-panel.mjs` (`panel` + `skeptic-judge`) and Step-6 full verification (`M2-T6`, `M2-T7`)**
 
 Run:
 1. `node --test tools/work-ledger/*.test.mjs`

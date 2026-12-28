@@ -226,6 +226,26 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("GIT_DIR=/other/.git git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("env -C /other git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git push origin $(git rev-parse HEAD):feat")[0].ambiguousRepo, false);
+
+  // SJ3-1: independent push option booleans and --follow-tags implicit check
+  assert.equal(classify("git push --force --no-force-if-includes origin feat", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(classify("git push --force-with-lease --no-force origin feat", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(classify("git push --all --no-mirror origin", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"), true);
+  assert.equal(classify("git push --mirror --no-all origin", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"), true);
+  assert.equal(classify("git push --follow-tags", { cwd: "/repo" }).findings.some((f) => f.rule === "push-implicit"), true);
+
+  // SJ3-3..SJ3-5: git reset pendingCommit, cd -P / pushd cwd, and quoted GIT_*/HOME/env -iC/git remote|config unknownRepo
+  assert.equal(pushBranch("git reset HEAD && git push origin feat")[0].pendingCommit, false);
+  assert.equal(pushBranch("cd -P sub && git push origin feat")[0].cwd, "/synthetic/project/sub");
+  assert.equal(pushBranch("pushd && git push origin feat")[0].cwd, null);
+  assert.equal(pushBranch('GIT_DIR="/other/.git" git push origin feat')[0].ambiguousRepo, true);
+  assert.equal(pushBranch("HOME=/tmp/h git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("env -iC /other git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("env -C/other git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("env --chdir /other git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git remote set-url --push origin https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git config remote.origin.pushurl https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git push origin config")[0].ambiguousRepo, false);
 });
 
 

@@ -179,6 +179,7 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
       return (br && await gitOut(cwd, ["config", "--get", `branch.${br}.pushRemote`])) || await gitOut(cwd, ["config", "--get", "remote.pushDefault"]) || (br && await gitOut(cwd, ["config", "--get", `branch.${br}.remote`])) || "origin";
     },
     async pushRepos(cwd, remote) {
+      if (!existingDir(cwd)) return { repos: [], totalUrls: 0, mentionsGithub: true };
       const target = remote || "origin";
       if (!target || target.startsWith("-")) return { repos: [], totalUrls: 0, mentionsGithub: false };
       let urls = await gitOut(cwd, ["remote", "get-url", "--push", "--all", "--", target]);
