@@ -110,7 +110,7 @@ function gitFindings(argv, ctx, out) {
 }
 
 function pushFindings(args, base, out) {
-  let force = false, all = false, del = false, tags = false, dry = false;
+  let force = false, all = false, del = false, tags = false, onlyTags = false, dry = false;
   const pos = [];
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
@@ -120,7 +120,8 @@ function pushFindings(args, base, out) {
       if (name === "--force" || name === "--force-with-lease" || name === "--force-if-includes") force = true;
       else if (name === "--mirror" || name === "--all" || name === "--branches") all = true;
       else if (name === "--delete") del = true;
-      else if (name === "--tags" || name === "--follow-tags") tags = true;
+      else if (name === "--tags") { tags = true; onlyTags = true; }
+      else if (name === "--follow-tags") tags = true;
       else if (name === "--dry-run") dry = true;
       else if (!a.includes("=") && ["--repo", "--receive-pack", "--exec", "--push-option", "--upload-pack"].includes(name)) k++;
       continue;
@@ -136,19 +137,32 @@ function pushFindings(args, base, out) {
     pos.push(a);
   }
   if (dry) return;
-  base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || args.some((a) => /^--repo(=|$)/.test(a)) };
+  const hasRepoFlag = args.some((a) => /^--repo(=|$)/.test(a));
+  const ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
+  base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag };
   const refs = pos.slice(1);
   let implicit = refs.length === 0 && !all && !tags;
+  const branches = [];
+  let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   for (const r of refs) {
     if (r.startsWith("+")) force = true;
     const spec = r.replace(/^\+/, "");
-    let dst = spec.includes(":") ? spec.slice(spec.lastIndexOf(":") + 1) : spec;
+    const idx = spec.lastIndexOf(":");
+    const dst = idx >= 0 ? spec.slice(idx + 1) : spec;
     if (/^(refs\/heads\/)?(main|master)$/.test(dst)) out.push({ rule: "push-main", ...base, detail: del ? `delete ${dst}` : `push to ${dst}` });
     else if (dst === "HEAD" || dst === "@") implicit = true;
+    if (!del && !spec.startsWith(":") && !dst.startsWith("refs/tags/")) {
+      const branch = dst.replace(/^refs\/heads\//, "");
+      if (branch === "HEAD" || branch === "@" || branch === "") needsCurrentBranch = true;
+      else if (!branches.includes(branch)) branches.push(branch);
+    }
   }
   if (force) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
   if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null });
+  if (!del && (branches.length > 0 || needsCurrentBranch)) {
+    out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, needsCurrentBranch, ambiguousRepo });
+  }
 }
 
 const PR_EDIT_VALUE = new Set(["--add-reviewer", "--remove-reviewer", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee", "--add-project", "--remove-project", "--attach", "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-m", "--milestone"]);

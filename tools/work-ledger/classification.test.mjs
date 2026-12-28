@@ -124,3 +124,59 @@ test("Firebase CLI and configuration changes remain protected", async () => {
   assert.match((await decision("firebase deploy")).deny, /deploy firebase/);
   assert.match((await decision("firebase functions:config:set example=value")).deny, /approval/);
 });
+
+test("branch push classification covers bare, refspec, multi-branch, and skips dry-run, delete, and tags", () => {
+  const pushBranch = (cmd) => classify(cmd, { cwd }).findings.filter((f) => f.rule === "push-branch");
+
+  const bare = classify("git push", { cwd }).findings;
+  assert.deepEqual(bare.map((f) => f.rule), ["push-implicit", "push-branch"]);
+  assert.equal(bare[1].remote, null);
+  assert.deepEqual(bare[1].branches, []);
+  assert.equal(bare[1].needsCurrentBranch, true);
+  assert.equal(bare[1].ambiguousRepo, false);
+
+  const explicit = pushBranch("git push -u origin feat");
+  assert.equal(explicit.length, 1);
+  assert.equal(explicit[0].remote, "origin");
+  assert.deepEqual(explicit[0].branches, ["feat"]);
+  assert.equal(explicit[0].needsCurrentBranch, false);
+  assert.equal(explicit[0].ambiguousRepo, false);
+
+  const refspec = pushBranch("git push origin HEAD:refs/heads/feat");
+  assert.equal(refspec.length, 1);
+  assert.deepEqual(refspec[0].branches, ["feat"]);
+  assert.equal(refspec[0].needsCurrentBranch, false);
+
+  const headRef = pushBranch("git push origin HEAD");
+  assert.equal(headRef.length, 1);
+  assert.deepEqual(headRef[0].branches, []);
+  assert.equal(headRef[0].needsCurrentBranch, true);
+
+  const multi = pushBranch("git push origin feat-a refs/heads/feat-b");
+  assert.equal(multi.length, 1);
+  assert.deepEqual(multi[0].branches, ["feat-a", "feat-b"]);
+  assert.equal(multi[0].needsCurrentBranch, false);
+
+  const followTags = pushBranch("git push --follow-tags");
+  assert.equal(followTags.length, 1);
+  assert.equal(followTags[0].needsCurrentBranch, true);
+
+  assert.equal(pushBranch("git -c remote.origin.url=https://github.com/example/other.git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git push --repo elsewhere origin feat")[0].ambiguousRepo, true);
+
+  for (const skipped of [
+    "git push --dry-run origin feat",
+    "git push -n origin feat",
+    "git push origin --delete feat",
+    "git push origin -d feat",
+    "git push origin :feat",
+    "git push origin :refs/heads/feat",
+    "git push origin --tags",
+    "git push --tags",
+    "git push origin refs/tags/v1.0.0",
+    "git push origin v1.0.0:refs/tags/v1.0.0",
+  ]) {
+    assert.deepEqual(pushBranch(skipped), [], skipped);
+  }
+});
+

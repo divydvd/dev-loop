@@ -54,6 +54,24 @@ function existingDir(d) {
   try { return d && fs.statSync(d).isDirectory() ? d : null; } catch { return null; }
 }
 
+const COPILOT_REVIEWER_RE = /^copilot-pull-request-reviewer(?:\[bot\])?$/i;
+const NO_PR_RE = /no pull requests found|could not resolve to a PullRequest/i;
+
+export function parseCopilotReviews(reviews) {
+  const seen = new Set();
+  const copilotReviews = [];
+  for (const r of Array.isArray(reviews) ? reviews : []) {
+    if (!COPILOT_REVIEWER_RE.test(r?.author?.login || "")) continue;
+    const sha = typeof r?.commit?.oid === "string" && r.commit.oid ? r.commit.oid : null;
+    if (sha) {
+      if (seen.has(sha)) continue;
+      seen.add(sha);
+    }
+    copilotReviews.push({ sha, state: typeof r?.state === "string" ? r.state : null });
+  }
+  return { copilotRounds: copilotReviews.length, copilotReviews };
+}
+
 /** Real lookups. Every function returns null on failure; callers decide fail-open or fail-closed. */
 export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bin/git" } = {}) {
   const ghJson = async (args, cwd) => {
@@ -69,6 +87,7 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
   };
   const pr = (d) => (d && d.headRefOid ? { pr: d.number, sha: d.headRefOid, state: d.state, branch: d.headRefName, repo: d.url ? normRepo(d.url.replace(/\/pull\/\d+.*$/, "")) : null } : null);
   const FIELDS = "number,headRefOid,state,headRefName,url";
+  const PUSH_FIELDS = `${FIELDS},reviews`;
   return {
     gh,
     async prHead(repo, number) {
@@ -78,6 +97,20 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
     async prForBranch(repo, branch, cwd) {
       if (!branch) return null;
       return pr(await ghJson(["pr", "view", branch, ...(repo ? ["-R", repo] : []), "--json", FIELDS], cwd));
+    },
+    async prPushState(repo, branch, cwd) {
+      if (!branch) return { status: "none", pr: null };
+      const r = await run(gh, ["pr", "view", branch, ...(repo ? ["-R", repo] : []), "--json", PUSH_FIELDS], { cwd: existingDir(cwd) });
+      if (r.code !== 0) {
+        return NO_PR_RE.test(`${r.stderr || ""}\n${r.stdout || ""}`)
+          ? { status: "none", pr: null }
+          : { status: "error", pr: null };
+      }
+      let d = null;
+      try { d = JSON.parse(r.stdout); } catch { return { status: "error", pr: null }; }
+      const base = pr(d);
+      if (!base) return { status: "error", pr: null };
+      return { status: "ok", pr: { ...base, number: d.number, ...parseCopilotReviews(d.reviews) } };
     },
     async prCurrent(cwd) {
       if (!existingDir(cwd)) return null;
