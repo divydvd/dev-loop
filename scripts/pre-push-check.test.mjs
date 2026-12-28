@@ -1148,16 +1148,30 @@ test("R1P-1..R1P-5: follow-up panel fixes (tag/remote --head isolation, .bin wra
     assert.ok(rRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
   }
 
-  // R1P-5 (SP-1): Linear O(L) regex runtime on 80 KiB adversarial lines (no quadratic backtracking)
+  // R1P-5 (SP-1 + F-1): Linear O(L) regex runtime on 80 KiB single-line and CRLF blank-line outputs + no cross-line bleed
   const t0 = Date.now();
   const advRes = runPrePushCheck({
     repoRoot: root,
     base: binBaseSha,
     route: "bug",
-    testCmd: `node -e 'import("node:fs").then(({ writeSync }) => { const nl = String.fromCharCode(10); writeSync(1, "=".repeat(80000) + "X" + nl + "FAILED " + "a".repeat(80000) + nl + "AssertionError: expected red" + nl); process.exit(1); })'`,
+    testCmd: `node -e 'import("node:fs").then(({ writeSync }) => { const nl = String.fromCharCode(10), crlf = String.fromCharCode(13, 10); writeSync(1, crlf.repeat(40000) + "=".repeat(80000) + "X" + nl + "FAILED " + "a".repeat(80000) + nl + "AssertionError: expected red" + crlf); process.exit(1); })'`,
     offline: true,
   });
   const elapsedMs = Date.now() - t0;
   assert.equal(advRes.ok, true, `adversarial output failed: ${JSON.stringify(advRes.failures)}`);
   assert.ok(elapsedMs < 3000, `expected linear regex evaluation (<3000ms), took ${elapsedMs}ms`);
+
+  for (const crossLineBad of ["build > compile\\nFAILED", "FAIL\\nsomething"]) {
+    const b64 = Buffer.from(`${crossLineBad.replaceAll("\\n", "\n")}\n`, "utf8").toString("base64");
+    const cmd = `node -e 'process.stderr.write(Buffer.from("${b64}", "base64").toString("utf8")); process.exit(1);'`;
+    const crossRes = runPrePushCheck({
+      repoRoot: root,
+      base: binBaseSha,
+      route: "bug",
+      testCmd: cmd,
+      offline: true,
+    });
+    assert.equal(crossRes.ok, false, `cross-line output "${crossLineBad}" must not falsely count as test assertion failure`);
+    assert.ok(crossRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+  }
 });

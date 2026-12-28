@@ -14,25 +14,25 @@ const PLAN_OR_SPEC_RE = /^docs\/superpowers\/(?:plans|specs)\//;
 const SHA_EVIDENCE_RE = /(?:\b(?:passed|failed|tested)\s+at\s+(?:`?[0-9a-f]{7,40}\b|`?head\b)|\|\s*(?:passed|failed)\s*\||\btested identity\b[^\n]*`[0-9a-f]{7,40}`)/gi;
 const SETUP_OR_LOAD_ERR_RE = new RegExp([
   "Error \\[(?:ERR_MODULE_NOT_FOUND|ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_LOAD_ESMODULE|ERR_UNKNOWN_FILE_EXTENSION)\\]",
-  "\\bcode:\\s*['\"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)['\"]",
-  "^\\s*Error: Cannot find (?:module|package) ['\"]",
-  "^\\s*(?:E\\s+)?SyntaxError:",
+  "\\bcode:[ \\t]*['\"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)['\"]",
+  "^[ \\t]*Error: Cannot find (?:module|package) ['\"]",
+  "^[ \\t]*(?:E[ \\t]+)?SyntaxError:",
   "Failed to resolve import ['\"]|^Could not find ['\"]",
-  "^\\s*at TestHook\\.run\\b|^\\s*(?:error:\\s*)?'test failed'\\s*$",
-  "^\\s*TypeError(?:\\s*\\[Error\\])?: [^\\n]*is not a function\\s*\\n\\s*at [^\\n]*(?:\\.(?:test|spec)\\.[A-Za-z0-9]+|[/\\\\](?:test|tests|__tests__)[/\\\\])",
-  "^\\s*(?:E\\s+)?(?:ImportError|ModuleNotFoundError):|^\\s*(?:E\\s+)?AttributeError: module ['\"][^\\n]+['\"] has no attribute ['\"]",
-  "^(?:ERROR collecting |collected 0 items\\b|(?:ℹ|#) tests 0\\b)|^\\s*(?:No tests? (?:suite )?found|no test files)\\b",
-  "^npm (?:ERR!|error) Missing script:|\\[(?:build|setup) failed\\]\\s*$",
-  "^error(?:\\[E\\d+\\])?: could not compile\\b|^> Task :(?=\\S*compile)\\S+ FAILED\\b|\\bCOMPILATION ERROR\\b",
-  ":\\d+:(?:\\d+:)?\\s*error:\\s*(?:cannot find symbol|Unresolved reference:)|: error CS\\d+:|\\berror TS(?:2304|2305|2307|2339):",
+  "^[ \\t]*at TestHook\\.run\\b|^[ \\t]*(?:error:[ \\t]*)?'test failed'[ \\t]*$",
+  "^[ \\t]*TypeError(?:[ \\t]*\\[Error\\])?: [^\\n]*is not a function[ \\t]*\\n[ \\t]*at [^\\n]*(?:\\.(?:test|spec)\\.[A-Za-z0-9]+|[/\\\\](?:test|tests|__tests__)[/\\\\])",
+  "^[ \\t]*(?:E[ \\t]+)?(?:ImportError|ModuleNotFoundError):|^[ \\t]*(?:E[ \\t]+)?AttributeError: module ['\"][^\\n]+['\"] has no attribute ['\"]",
+  "^(?:ERROR collecting |collected 0 items\\b|(?:ℹ|#) tests 0\\b)|^[ \\t]*(?:No tests? (?:suite )?found|no test files)\\b",
+  "^npm (?:ERR!|error) Missing script:|\\[(?:build|setup) failed\\][ \\t]*$",
+  "^error(?:\\[E\\d+\\])?: could not compile\\b|^> Task :(?=[^\\s]*compile)[^\\s]+ FAILED\\b|\\bCOMPILATION ERROR\\b",
+  ":\\d+:(?:\\d+:)?[ \\t]*error:[ \\t]*(?:cannot find symbol|Unresolved reference:)|: error CS\\d+:|\\berror TS(?:2304|2305|2307|2339):",
 ].join("|"), "m");
 const TEST_ASSERTION_FAIL_RE = new RegExp([
   "\\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError|ComparisonFailure|ASSERTION_FAILED|Assertion failed|panicked at|XCTAssert)\\b",
-  "^(?:ℹ|#) fail [1-9]\\d*\\b|failureType:\\s*['\"]testCodeFailure['\"]",
-  "^=+ FAILURES =+$|^FAILED \\S+::\\S+|^FAILED \\((?:failures=\\d+,\\s*)?(?:failures|errors)=[1-9]\\d*",
-  "^\\s*FAIL\\s+\\S+|\\bTests\\s+[1-9]\\d*\\s+failed\\b|^--- FAIL:\\s+\\S+|^test \\S+ \\.\\.\\. FAILED$",
-  "^\\s*\\S+(?:\\s+>\\s+\\S+)+\\s+FAILED$|\\bFailures:\\s*[1-9]\\d*",
-  "^Failed!\\s+-\\s+Failed:\\s*[1-9]\\d*|\\bTests run: [1-9]\\d*, Failures: \\d+, Errors: [1-9]\\d*",
+  "^(?:ℹ|#) fail [1-9]\\d*\\b|failureType:[ \\t]*['\"]testCodeFailure['\"]",
+  "^=+ FAILURES =+$|^FAILED [^\\s]+::[^\\s]+|^FAILED \\((?:failures=\\d+,[ \\t]*)?(?:failures|errors)=[1-9]\\d*",
+  "^[ \\t]*FAIL[ \\t]+[^\\s]+|\\bTests[ \\t]+[1-9]\\d*[ \\t]+failed\\b|^--- FAIL:[ \\t]+[^\\s]+|^test [^\\s]+ \\.\\.\\. FAILED$",
+  "^[ \\t]*[^\\s]+(?:[ \\t]+>[ \\t]+[^\\s]+)+[ \\t]+FAILED$|\\bFailures:[ \\t]*[1-9]\\d*",
+  "^Failed![ \\t]+-[ \\t]+Failed:[ \\t]*[1-9]\\d*|\\bTests run: [1-9]\\d*, Failures: \\d+, Errors: [1-9]\\d*",
   "(?:✘ )?Test run with [1-9]\\d* tests? failed|\\bExecuted [1-9]\\d* tests?, with [1-9]\\d* failures?",
 ].join("|"), "m");
 const UNSAFE_ENV_RE = /^(?:NODE_|GIT_|LD_|DYLD_|BASH_FUNC_|BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|ZDOTDIR$|PYTHON(?:STARTUP|PATH|INSPECT)$|RUBY(?:OPT|LIB)$|PERL(?:5OPT|5LIB|LIB)$)/i;
@@ -245,7 +245,7 @@ function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testC
     const [shBin, shArgs] = process.platform === "win32" ? ["cmd.exe", ["/d", "/s", "/c", cmd]] : ["/bin/sh", ["-c", cmd]];
     const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, detached: process.platform !== "win32", timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
     if (res.pid) { if (process.platform === "win32") { if (res.signal || res.error) spawnSync("taskkill", ["/T", "/F", "/PID", String(res.pid)], { stdio: "ignore", windowsHide: true }); } else try { process.kill(-res.pid, "SIGKILL"); } catch {} }
-    const combinedOut = `${res.stderr || ""}\n${res.stdout || ""}`, snippet = sanitizeSecretText(combinedOut, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
+    const combinedOut = `${res.stderr || ""}\n${res.stdout || ""}`.replace(/\r\n?/g, "\n"), snippet = sanitizeSecretText(combinedOut, 240), errDetail = snippet || sanitizeSecretText(res.error?.message || "runner error", 240), safeCmd = sanitizeSecretText(cmd, 160);
     if (res.error || res.signal || res.status === null || res.status === 126 || res.status === 127 || res.status > 125 || res.status < 0) return { ok: false, code: "revert_to_red_runner_error", status: "runner_error", exitCode: res.status, signal: res.signal ?? null, message: `Revert-to-Red test command failed to execute cleanly (exit=${res.status ?? "null"}, signal=${res.signal ?? "none"}): ${errDetail}` };
     if (res.status === 0) return { ok: false, code: "revert_to_red_passed_on_base", status: "passed_on_base", exitCode: 0, message: `Revert-to-Red failed: "${safeCmd}" exited 0 on unpatched base ${mergeBaseSha.slice(0, 7)}. Tighten assertions so the test fails without the fix.` };
     const pytestSetupExit = /\bpytest\b/.test(cmd) && res.status >= 2 && res.status <= 5;
