@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { runPrePushCheck, runPrePushCli } from "./pre-push-check.mjs";
+
+function cleanGitEnv() {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && !k.startsWith("GIT_"))
+  );
+}
+
+function git(cwd, args) {
+  return execFileSync("git", args, { cwd, env: cleanGitEnv(), encoding: "utf8" }).trim();
+}
+
+function writeRepoFile(root, relPath, content, executable = false) {
+  const full = join(root, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+  if (executable) chmodSync(full, 0o755);
+  return full;
+}
+
+function makeFixtureRepo(t) {
+  const rawRoot = mkdtempSync(join(tmpdir(), "dev-loop-pre-push-"));
+  t.after(() => rmSync(rawRoot, { recursive: true, force: true }));
+  const root = realpathSync(rawRoot);
+  git(root, ["init", "-b", "main"]);
+  git(root, ["config", "user.email", "test@example.com"]);
+  git(root, ["config", "user.name", "Test User"]);
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  return a / b;\n}\n");
+  writeRepoFile(
+    root,
+    "test/old.test.mjs",
+    'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("old", () => assert.equal(1, 1));\n'
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "initial main"]);
+  const baseSha = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["checkout", "-b", "feature/topic"]);
+  return { root, baseSha };
+}
+
+function makeFakeGh(t, scriptBody) {
+  const binDir = mkdtempSync(join(tmpdir(), "dev-loop-fake-gh-"));
+  t.after(() => rmSync(binDir, { recursive: true, force: true }));
+  const ghPath = join(binDir, "gh");
+  writeFileSync(ghPath, `#!/usr/bin/env node\n${scriptBody}\n`, "utf8");
+  chmodSync(ghPath, 0o755);
+  return ghPath;
+}
+
+test("M1-T1: clean_worktree passes on clean repo, fails on untracked or modified files, and validates CLI flags", (t) => {
+  const { root } = makeFixtureRepo(t);
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  return b === 0 ? 0 : a / b;\n}\n");
+  git(root, ["add", "src/calc.mjs"]);
+  git(root, ["commit", "-m", "feat: guard zero divisor"]);
+
+  const cleanRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.checks.cleanWorktree.ok, true);
+
+  // Untracked file must fail clean_worktree
+  writeRepoFile(root, "scratch.tmp", "leftover\n");
+  const untrackedRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(untrackedRes.ok, false);
+  assert.equal(untrackedRes.failures[0]?.code, "dirty_worktree");
+  rmSync(join(root, "scratch.tmp"));
+
+  // Modified tracked file must fail clean_worktree
+  writeRepoFile(root, "src/calc.mjs", "// dirty\n");
+  const dirtyOut = [];
+  const dirtyExit = runPrePushCli(["--repo-root", root, "--base", "main", "--route", "feature", "--offline", "--json"], {
+    stdout: (s) => dirtyOut.push(s),
+    stderr: () => {},
+  });
+  assert.equal(dirtyExit, 1);
+  assert.equal(JSON.parse(dirtyOut.join("\n")).failures[0]?.code, "dirty_worktree");
+  git(root, ["checkout", "--", "src/calc.mjs"]);
+
+  // Invalid CLI route exits 2
+  const errLines = [];
+  assert.equal(
+    runPrePushCli(["--repo-root", root, "--route", "invalid-route"], {
+      stdout: () => {},
+      stderr: (s) => errLines.push(s),
+    }),
+    2
+  );
+  assert.match(errLines.join("\n"), /--route/i);
+
+  // --help exits 0
+  const helpLines = [];
+  assert.equal(runPrePushCli(["--help"], { stdout: (s) => helpLines.push(s), stderr: () => {} }), 0);
+  assert.match(helpLines.join("\n"), /--route/);
+});
+
+test("M1-T2: signature-based no_sha_chase_commit blocks SHA-chasing plan commits while allowing legitimate prose fixes and initial plan commits", (t) => {
+  const { root } = makeFixtureRepo(t);
+
+  // 1. Initial plan commit BEFORE any code commit passes
+  writeRepoFile(
+    root,
+    "docs/superpowers/plans/2026-12-28-calc.md",
+    "| Case | Status | Tested identity |\n| --- | --- | --- |\n| T1 | not run | none |\n"
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "docs(plan): save initial acceptance record"]);
+  assert.equal(runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true }).ok, true);
+
+  // 2. Real code commit passes
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  return b === 0 ? null : a / b;\n}\n");
+  git(root, ["add", "src/calc.mjs"]);
+  git(root, ["commit", "-m", "feat: return null on zero"]);
+  const codeSha = git(root, ["rev-parse", "HEAD"]);
+  assert.equal(runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true }).ok, true);
+
+  // 3. Legitimate reviewer-requested prose edit in docs/superpowers/plans/ MUST pass
+  writeRepoFile(
+    root,
+    "docs/superpowers/plans/2026-12-28-calc.md",
+    "Clarify scope boundary for zero denominator.\n\n| Case | Status | Tested identity |\n| --- | --- | --- |\n| T1 | not run | none |\n"
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "docs(plan): clarify scope boundary"]);
+  const proseRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(proseRes.ok, true, `legitimate plan prose edit must pass: ${JSON.stringify(proseRes.failures)}`);
+
+  // 4. Trailing SHA-chase commit referencing prior branch commit SHA fails with sha_chase_commit
+  writeRepoFile(
+    root,
+    "docs/superpowers/plans/2026-12-28-calc.md",
+    `Clarify scope boundary for zero denominator.\n\n| Case | Status | Tested identity |\n| --- | --- | --- |\n| T1 | passed | \`${codeSha.slice(0, 7)}\` |\n`
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-m", "docs(plan): record step-6 evidence"]);
+  const chaseRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(chaseRes.ok, false);
+  assert.ok(chaseRes.failures.some((f) => f.code === "sha_chase_commit"));
+});
+
+test("M1-T3: route-aware size_budget enforces 400-line feature/bug ceiling, refactor move budget, and 0-line trivial ceiling", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // 1. Trivial route with >0 prod lines fails
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  return b === 0 ? 0 : a / b;\n}\n");
+  git(root, ["add", "src/calc.mjs"]);
+  git(root, ["commit", "-m", "fix: change code"]);
+  const trivialFail = runPrePushCheck({ repoRoot: root, base: "main", route: "trivial", offline: true });
+  assert.equal(trivialFail.ok, false);
+  assert.ok(trivialFail.failures.some((f) => f.code === "size_budget_exceeded"));
+
+  // 2. Feature route with 405 added prod lines fails
+  git(root, ["checkout", "-B", "feature/oversized", baseSha]);
+  const bigLines = Array.from({ length: 405 }, (_, i) => `export const v${i} = ${i};`).join("\n") + "\n";
+  writeRepoFile(root, "src/big.mjs", bigLines);
+  git(root, ["add", "src/big.mjs"]);
+  git(root, ["commit", "-m", "feat: add 405 lines"]);
+  const featureFail = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", offline: true });
+  assert.equal(featureFail.ok, false);
+  assert.ok(featureFail.failures.some((f) => f.code === "size_budget_exceeded"));
+
+  // 3. Refactor route moving 260 lines (520 changed lines > 400 standard) + 10 glue lines passes move budget
+  git(root, ["checkout", "-B", "main-refactor-base", baseSha]);
+  const movedBody = Array.from({ length: 260 }, (_, i) => `export function helper_${i}(x) { return x + ${i} * 3; }`).join("\n") + "\n";
+  writeRepoFile(root, "src/legacy.mjs", movedBody);
+  git(root, ["add", "src/legacy.mjs"]);
+  git(root, ["commit", "-m", "seed legacy file"]);
+  const refactorBase = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["checkout", "-b", "refactor/move-helpers"]);
+  rmSync(join(root, "src/legacy.mjs"));
+  writeRepoFile(root, "src/helpers.mjs", `${movedBody}\nexport const extraGlue = true;\n`);
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "refactor: move helpers"]);
+  const refactorPass = runPrePushCheck({ repoRoot: root, base: refactorBase, route: "refactor", offline: true });
+  assert.equal(refactorPass.ok, true, JSON.stringify(refactorPass.failures));
+  assert.equal(refactorPass.checks.sizeBudget.withinBudget, true);
+});
+
+test("M1-T4: review_round_cap handles no_open_pr, deduplicates Copilot commit OIDs, enforces 3-round cap, and fails closed on gh errors unless --offline", (t) => {
+  const { root } = makeFixtureRepo(t);
+  writeRepoFile(root, "src/calc.mjs", "export function divide(a, b) {\n  return b ? a / b : 0;\n}\n");
+  git(root, ["add", "src/calc.mjs"]);
+  git(root, ["commit", "-m", "feat: safe divide"]);
+
+  const ghBin = makeFakeGh(
+    t,
+    `const mode = process.env.FAKE_GH_MODE || "no_pr";
+if (mode === "no_pr") {
+  process.stderr.write("no pull requests found for branch \\"feature/topic\\"\\n");
+  process.exit(1);
+}
+if (mode === "auth_err") {
+  process.stderr.write("HTTP 401: Bad credentials (https://api.github.com/graphql)\\n");
+  process.exit(1);
+}
+if (mode === "two_rounds") {
+  process.stdout.write(JSON.stringify({
+    number: 101,
+    state: "OPEN",
+    headRefOid: "ccc3333",
+    reviews: [
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "aaa1111" } },
+      { author: { login: "copilot-pull-request-reviewer" }, state: "COMMENTED", commit: { oid: "aaa1111" } },
+      { author: { login: "human-reviewer" }, state: "COMMENTED", commit: { oid: "bbb2222" } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "ccc3333" } }
+    ]
+  }));
+  process.exit(0);
+}
+if (mode === "three_rounds") {
+  process.stdout.write(JSON.stringify({
+    number: 101,
+    state: "OPEN",
+    headRefOid: "ddd4444",
+    reviews: [
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "aaa1111" } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "bbb2222" } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "ccc3333" } }
+    ]
+  }));
+  process.exit(0);
+}`
+  );
+
+  // 1. No open PR -> pass (status: no_open_pr)
+  process.env.FAKE_GH_MODE = "no_pr";
+  t.after(() => delete process.env.FAKE_GH_MODE);
+  const noPr = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", ghBin });
+  assert.equal(noPr.ok, true);
+  assert.equal(noPr.checks.reviewRounds.status, "no_open_pr");
+
+  // 2. Two deduplicated Copilot rounds -> pass (copilotRounds === 2)
+  process.env.FAKE_GH_MODE = "two_rounds";
+  const twoRounds = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", ghBin });
+  assert.equal(twoRounds.ok, true);
+  assert.equal(twoRounds.checks.reviewRounds.copilotRounds, 2);
+
+  // 3. Three Copilot rounds -> fail unless ownerExtraRound
+  process.env.FAKE_GH_MODE = "three_rounds";
+  const threeFail = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", ghBin });
+  assert.equal(threeFail.ok, false);
+  assert.ok(threeFail.failures.some((f) => f.code === "review_round_cap_reached"));
+
+  const threeOverride = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "feature",
+    ghBin,
+    ownerExtraRound: true,
+  });
+  assert.equal(threeOverride.ok, true);
+  assert.equal(threeOverride.checks.reviewRounds.status, "owner_extra_round");
+
+  // 4. gh auth error fails closed unless --offline
+  process.env.FAKE_GH_MODE = "auth_err";
+  const authFail = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", ghBin });
+  assert.equal(authFail.ok, false);
+  assert.ok(authFail.failures.some((f) => f.code === "review_lookup_failed"));
+
+  const authOffline = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", ghBin, offline: true });
+  assert.equal(authOffline.ok, true);
+  assert.equal(authOffline.checks.reviewRounds.status, "offline_skipped");
+});
+
+test("M1-T5: revert_to_red proves base failure, rejects 0-test bug diffs, weak tests, runner errors/timeouts, and symlink escapes, and cleans up temp worktrees", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // (a) Bug route with 0 test files changed fails missing_bug_regression_test
+  writeRepoFile(
+    root,
+    "src/calc.mjs",
+    'export function divide(a, b) {\n  if (b === 0) throw new RangeError("zero divisor");\n  return a / b;\n}\n'
+  );
+  git(root, ["add", "src/calc.mjs"]);
+  git(root, ["commit", "-m", "fix: throw RangeError on zero divisor"]);
+  const noTestRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test",
+    offline: true,
+  });
+  assert.equal(noTestRes.ok, false);
+  assert.ok(noTestRes.failures.some((f) => f.code === "missing_bug_regression_test"));
+
+  // (b) Explicit --skip-revert-to-red reason passes
+  const skipRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    skipRevertToRed: "Instruction-only fix without executable runtime",
+    offline: true,
+  });
+  assert.equal(skipRes.ok, true);
+  assert.equal(skipRes.checks.revertToRed.status, "skipped_with_reason");
+
+  // (c) Real regression test (plus deleting obsolete test/old.test.mjs) fails on base (exit 1) and passes on HEAD
+  rmSync(join(root, "test/old.test.mjs"));
+  writeRepoFile(
+    root,
+    "test/calc.test.mjs",
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { existsSync } from "node:fs";',
+      'import { divide } from "../src/calc.mjs";',
+      'test("throws RangeError on zero and removes old.test.mjs", () => {',
+      '  assert.equal(existsSync(new URL("./old.test.mjs", import.meta.url)), false);',
+      '  assert.throws(() => divide(4, 0), RangeError);',
+      "});",
+      "",
+    ].join("\n")
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "test: add zero-divisor regression test and remove obsolete test"]);
+
+  // Missing --test-cmd fails missing_revert_to_red_cmd
+  const noCmdRes = runPrePushCheck({ repoRoot: root, base: "main", route: "bug", offline: true });
+  assert.equal(noCmdRes.ok, false);
+  assert.ok(noCmdRes.failures.some((f) => f.code === "missing_revert_to_red_cmd"));
+
+  // Valid Revert-to-Red passes with proven_red_on_base and leaves live repo untouched + 1 worktree
+  const provenRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/calc.test.mjs",
+    offline: true,
+  });
+  assert.equal(provenRes.ok, true, JSON.stringify(provenRes.failures));
+  assert.equal(provenRes.checks.revertToRed.status, "proven_red_on_base");
+  assert.equal(git(root, ["status", "--porcelain", "--untracked-files=all"]), "");
+  const wtBlocks = git(root, ["worktree", "list", "--porcelain"])
+    .split("\n\n")
+    .filter((b) => b.trim());
+  assert.equal(wtBlocks.length, 1, "temporary detached worktree must be removed");
+
+  // (d) Runner error (exit 127) and timeout must fail with revert_to_red_runner_error (never pass as false red!)
+  const missingBinRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "definitely-nonexistent-runner-cmd-999",
+    offline: true,
+  });
+  assert.equal(missingBinRes.ok, false);
+  assert.ok(missingBinRes.failures.some((f) => f.code === "revert_to_red_runner_error"));
+
+  const timeoutRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
+    timeoutMs: 120,
+    offline: true,
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.ok(timeoutRes.failures.some((f) => f.code === "revert_to_red_runner_error"));
+
+  // (e) Weak test that passes on base (exit 0) fails revert_to_red_passed_on_base
+  writeRepoFile(
+    root,
+    "test/calc.test.mjs",
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { divide } from "../src/calc.mjs";\ntest("weak", () => assert.equal(divide(4, 2), 2));\n'
+  );
+  git(root, ["add", "test/calc.test.mjs"]);
+  git(root, ["commit", "-m", "test: weaken test"]);
+  const weakRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test test/calc.test.mjs",
+    offline: true,
+  });
+  assert.equal(weakRes.ok, false);
+  assert.ok(weakRes.failures.some((f) => f.code === "revert_to_red_passed_on_base"));
+
+  // (f) Symlinked test file in HEAD fails closed with revert_to_red_unsafe_path
+  git(root, ["checkout", "-B", "bug/symlink", baseSha]);
+  writeRepoFile(root, "src/calc.mjs", "export const divide = () => 0;\n");
+  symlinkSync("/etc/hosts", join(root, "test/escape.test.mjs"));
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "test: add symlink test"]);
+  const symRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: "node --test",
+    offline: true,
+  });
+  assert.equal(symRes.ok, false);
+  assert.ok(symRes.failures.some((f) => f.code === "revert_to_red_unsafe_path"));
+});
