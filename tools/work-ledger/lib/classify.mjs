@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { commandsOf, basename } from "./shell.mjs";
+import { splitCommands, unwrap, basename } from "./shell.mjs";
 
 const COPILOT_RE = /copilot/i;
 const DEPLOY_WORD_RE = /deploy|release|publish|upload|rollout|promote/i;
@@ -103,10 +103,12 @@ function gitFindings(argv, ctx, out) {
     ctx.onCommit?.();
     return;
   }
-  if (sub === "config" || sub === "remote" || sub === "init" || sub === "clone") { ctx.onRepoMutate?.(); return; }
+  if (sub === "config" || sub === "remote" || sub === "init" || sub === "clone") {
+    const r = args.filter((a) => a !== "-v" && a !== "--verbose"), ro = (sub === "remote" && (!r.length || r[0] === "get-url" || r[0] === "show")) || (sub === "config" && (args[0] === "list" || args[0] === "get" || (args.some((a) => /^(-l|--list|--get(?:-(?:all|regexp|urlmatch))?)$/.test(a)) && !args.some((a) => /^(-e|--edit|--add|--replace-all|--unset(?:-all)?|--(?:rename|remove)-section)$/.test(a)))));
+    if (!ro) ctx.onRepoMutate?.(); return;
+  }
   if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert" || sub === "am") {
-    const noCommit = args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")));
-    if (!noCommit) ctx.onCommit?.();
+    if (!args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")))) ctx.onCommit?.();
     if (sub === "commit" && args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
     return;
   }
@@ -121,51 +123,31 @@ function pushFindings(args, base, out, ctx) {
   const pos = [];
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
-    if (a === "--") { pos.push(...args.slice(k + 1)); break; }
+    if (a === "--" || a === "--end-of-options") { pos.push(...args.slice(k + 1)); break; }
     if (a.startsWith("--")) {
       const [name] = splitOnce(a), neg = name.startsWith("--no-"), stem = name.slice(neg ? 5 : 2);
-      const matches = PUSH_OPTS.includes(stem) ? [stem] : (stem ? PUSH_OPTS.filter((o) => o.startsWith(stem)) : []);
-      const opt = matches.length === 1 ? matches[0] : null;
-      if (!opt) { unknownOpt = true; if (neg) { dry = false; del = false; onlyTags = false; } continue; }
-      if (opt === "repo") hasRepoFlag = !neg;
-      else if (opt === "force") fOpt = !neg;
-      else if (opt === "force-with-lease") fLease = !neg;
-      else if (opt === "force-if-includes") fInc = !neg;
-      else if (opt === "all" || opt === "branches") allOpt = !neg;
-      else if (opt === "mirror") mirOpt = !neg;
-      else if (opt === "delete") del = !neg;
-      else if (opt === "tags") onlyTags = !neg;
-      else if (opt === "dry-run") dry = !neg;
+      const matches = PUSH_OPTS.includes(stem) ? [stem] : (stem ? PUSH_OPTS.filter((o) => o.startsWith(stem)) : []), opt = matches.length === 1 ? matches[0] : null;
+      if (!opt) { unknownOpt = true; if (neg) dry = del = onlyTags = false; continue; }
+      if (opt === "repo") hasRepoFlag = !neg; else if (opt === "force") fOpt = !neg; else if (opt === "force-with-lease") fLease = !neg;
+      else if (opt === "force-if-includes") fInc = !neg; else if (opt === "all" || opt === "branches") allOpt = !neg; else if (opt === "mirror") mirOpt = !neg;
+      else if (opt === "delete") del = !neg; else if (opt === "tags") onlyTags = !neg; else if (opt === "dry-run") dry = !neg;
       if (!neg && !a.includes("=") && PUSH_VAL_OPTS.has(opt)) k++;
       continue;
     }
     if (a.startsWith("-") && a.length > 1) {
-      for (let j = 1; j < a.length; j++) {
-        const ch = a[j];
-        if (ch === "o") { if (j === a.length - 1) k++; break; }
-        if (ch === "f") fOpt = true;
-        else if (ch === "d") del = true;
-        else if (ch === "n") dry = true;
-      }
+      for (let j = 1; j < a.length; j++) { const ch = a[j]; if (ch === "o") { if (j === a.length - 1) k++; break; } if (ch === "f") fOpt = true; else if (ch === "d") del = true; else if (ch === "n") dry = true; }
       continue;
     }
     pos.push(a);
   }
   if (dry) return;
-  const all = allOpt || mirOpt;
-  let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || unknownOpt || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
+  const all = allOpt || mirOpt, refs = pos.slice(1), branches = [], branchSources = {};
+  let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || unknownOpt || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-")))), implicit = refs.length === 0 && !all && !onlyTags, ambiguousRef = all || unknownOpt, needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag || unknownOpt };
-  const refs = pos.slice(1);
-  let implicit = refs.length === 0 && !all && !onlyTags, ambiguousRef = all || unknownOpt;
-  const branches = [], branchSources = {};
-  let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   for (const r of refs) {
     if (r.startsWith("+")) rForce = true;
-    const spec = r.replace(/^\+/, "");
-    if (spec === ":") { ambiguousRepo = true; ambiguousRef = true; needsCurrentBranch = true; implicit = true; continue; }
-    const idx = spec.lastIndexOf(":");
-    const src = idx >= 0 ? spec.slice(0, idx) : spec;
-    const dst = idx >= 0 ? spec.slice(idx + 1) : spec;
+    const spec = r.replace(/^\+/, ""), idx = spec.lastIndexOf(":"), src = idx >= 0 ? spec.slice(0, idx) : spec, dst = idx >= 0 ? spec.slice(idx + 1) : spec;
+    if (spec === ":") { ambiguousRepo = ambiguousRef = needsCurrentBranch = implicit = true; continue; }
     if (/^(?:(?:refs\/)?heads\/)?(main|master)$/.test(dst)) out.push({ rule: "push-main", ...base, detail: del ? `delete ${dst}` : `push to ${dst}` });
     else if (dst === "HEAD" || dst === "@") implicit = true;
     if (!del && src !== "" && !dst.startsWith("refs/tags/")) {
@@ -422,27 +404,59 @@ function otherFindings(w0, argv, ctx, out) {
   }
 }
 
+const ENV_NAME_RE = /^(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|SSH|SSH_COMMAND|PROXY_COMMAND|CONFIG\w*)|HOME|XDG_CONFIG_HOME)(?:=|$)/;
+function parseCmds(src, depth = 0, inhEnv = false) {
+  const out = []; if (depth > 4) return out;
+  for (const c of splitCommands(src, depth)) {
+    const a = c.argv.slice(), extra = []; let envRepo = inhEnv;
+    for (let i = 0; i < a.length; i++) {
+      if (basename(a[i]) !== "env") continue;
+      const pre = unwrap(a.slice(0, i)); if (pre.argv.length || pre.inline.length) break;
+      for (let j = i + 1; j < a.length; j++) {
+        const t = a[j];
+        if (t === "-C" || t === "--chdir" || /^-[i0v-]+C$/.test(t)) { a[j] = "-C"; envRepo = true; j++; }
+        else if (/^--chdir=|^-[i0v-]*C.+/.test(t)) envRepo = true;
+        else if (t === "-u" || t === "--unset" || /^-[i0v-]+u$/.test(t)) { a[j] = "-u"; if (ENV_NAME_RE.test(a[j + 1] || "")) envRepo = true; j++; }
+        else if (/^(?:--unset=|-[i0v-]*u)(.+)/.test(t)) { if (ENV_NAME_RE.test(t.replace(/^(?:--unset=|-[i0v-]*u)/, ""))) envRepo = true; }
+        else if (/^-[i0v-]+P$/.test(t)) { a[j] = "-P"; j++; }
+        else if (t === "-S" || t === "--split-string" || /^-[i0v-]+S$/.test(t)) { extra.push(a.slice(j + 1).join(" ")); a.length = i; break; }
+        else if (/^(?:--split-string=|-[i0v-]*S)(.+)$/s.test(t)) { extra.push([t.replace(/^(?:--split-string=|-[i0v-]*S)/, ""), ...a.slice(j + 1)].join(" ")); a.length = i; break; }
+        else if (t.startsWith("-")) continue;
+        else if (/^[A-Za-z_]\w*=/.test(t)) { if (ENV_NAME_RE.test(t)) envRepo = true; } else break;
+      }
+    }
+    const { argv, inline } = unwrap(a), wLen = inline.length ? a.length : a.length - argv.length;
+    if (a.slice(0, wLen).some((w) => ENV_NAME_RE.test(w))) envRepo = true;
+    const shellEnv = (!argv.length && !inline.length && !extra.length && c.argv.some((w) => ENV_NAME_RE.test(w))) || (/^(export|unset)$/.test(basename(argv[0])) && argv.slice(1).some((w) => ENV_NAME_RE.test(w)));
+    if (argv.length || shellEnv) out.push({ argv, redirects: c.redirects, raw: c.raw, heredoc: c.heredoc, nested: c.nested || depth > 0, wrapped: argv[0] !== c.argv[0], envRepo, shellEnv });
+    else if (c.redirects.length) out.push({ argv: [], redirects: c.redirects, raw: c.raw, heredoc: c.heredoc, nested: c.nested || depth > 0, envRepo });
+    if (c.heredoc && /^(bash|sh|zsh|dash|ksh)$/.test(basename(argv[0])) && !/^(bash|sh|zsh|dash|ksh)$/.test(basename(unwrap(c.argv).argv[0]))) extra.push(c.heredoc);
+    for (const code of [...inline, ...extra]) for (const r of parseCmds(code, depth + 1, envRepo)) out.push({ ...r, nested: true });
+  }
+  return out;
+}
+
 /**
  * Classify one shell command string.
  * opts: { cwd, deployWorkflows }
  */
 export function classify(command, opts = {}) {
-  const cmds = commandsOf(String(command ?? ""));
-  const findings = [];
+  const full = String(command ?? ""), src = full.replace(/\\\r\n/g, ""), cmds = parseCmds(src), findings = [];
   let cwd = opts.cwd || null, pendingCommit = false, repoMutated = false;
-  const full = String(command ?? ""), stripped = full.replace(/['"\\]/g, ""), envChdir = /\benv\s+[^\n]*(?:-[A-Za-z]*C|--chdir(?:\b|=))/.test(stripped), hasCd = cmds.some((x) => /^(cd|pushd|popd)$/.test(basename(x.argv[0])));
-  const unknownRepo = envChdir || /\b(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)|HOME|XDG_CONFIG_HOME)=/.test(stripped) || cmds.some((x) => basename(x.argv[0]) === "popd" || (x.nested && /^(cd|pushd)$/.test(basename(x.argv[0])))) || (hasCd && /(?:^|[^$\\])\(/.test(full));
+  const unq = src.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, ""), hasCd = cmds.some((x) => /^(cd|pushd|popd)$/.test(basename(x.argv[0])));
+  const unknownRepo = cmds.some((x) => basename(x.argv[0]) === "popd" || ((x.nested || x.wrapped) && /^(cd|pushd)$/.test(basename(x.argv[0])))) || (hasCd && (/[|;\n]|(?:^|[^$\\])\(|(?<!&)&(?!&)/.test(unq)));
+  for (const c of cmds) if (c.nested && basename(c.argv[0]) === "git") gitFindings(c.argv, { onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } }, []);
   const o = { deployWorkflows: opts.deployWorkflows || DEFAULT_DEPLOY_WORKFLOWS };
   for (const c of cmds) {
-    let argv = c.argv;
-    if (envChdir && argv.length > 1 && !/^(git|gh|gradlew?)$/.test(basename(argv[0])) && /^(git|gh|gradlew?)$/.test(basename(argv[1]))) argv = argv.slice(1);
+    if (c.shellEnv) repoMutated = true;
+    const argv = c.argv;
     if (!argv.length) continue;
     const w0 = basename(argv[0]);
     if (w0 === "cd" || w0 === "pushd") {
-      if (!c.nested) { let j = 1; while (j < argv.length && /^-[LPe@]+$/.test(argv[j])) j++; const dd = argv[j] === "--" && ++j; cwd = (w0 === "pushd" && (j >= argv.length || (!dd && /^[+-]\d+$/.test(argv[j])))) || (!dd && argv[j]?.startsWith("-") && argv[j] !== "-") ? null : resolveCd(cwd, argv[j]); }
+      if (!c.nested) { let j = 1; while (w0 === "cd" && j < argv.length && /^-[LP]+$/.test(argv[j])) j++; const dd = argv[j] === "--" && ++j; cwd = (w0 === "pushd" && (j >= argv.length || (!dd && /^[+-]\d+$/.test(argv[j])))) || (!dd && argv[j]?.startsWith("-") && argv[j] !== "-") ? null : resolveCd(cwd, argv[j]); }
       continue;
     }
-    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated, pendingCommit, onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } };
+    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated || Boolean(c.envRepo), pendingCommit, onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } };
     if (w0 === "git") gitFindings(argv, ctx, findings);
     else if (w0 === "gh") ghFindings(argv, ctx, findings, o);
     else if (w0 === "gradlew" || w0 === "gradle") gradleFindings(argv, ctx, findings);

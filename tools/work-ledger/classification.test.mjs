@@ -246,6 +246,33 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("git remote set-url --push origin https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git config remote.origin.pushurl https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git push origin config")[0].ambiguousRepo, false);
+
+  // SJ4-1..SJ4-4: env -iC/--chdir wrappers, --end-of-options, \\\n continuations, read-only git remote/config, quoted strings, and conditional cd/pushd
+  assert.equal(pushBranch("env -iC /tmp FOO=1 git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("env --chdir /tmp bash -c 'git push origin feat'")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("env --chdir /tmp command git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(classify("env --chdir /tmp firebase deploy", { cwd: "/repo" }).findings.some((f) => f.rule === "deploy"), true);
+  assert.equal(pushBranch("env -iC /tmp/git git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(classify("env -C /tmp true && echo git push origin feat", { cwd: "/repo" }).findings.length, 0);
+
+  const eooMain = classify("git push --end-of-options origin +HEAD:main --dry-run", { cwd: "/repo" }).findings;
+  assert.equal(eooMain.some((f) => f.rule === "push-main"), true);
+  assert.equal(eooMain.some((f) => f.rule === "force-push"), true);
+  const eooFeat = pushBranch("git push --end-of-options origin feat");
+  assert.equal(eooFeat[0]?.ambiguousRepo, false);
+  assert.equal(eooFeat[0]?.ambiguousRef, false);
+  assert.deepEqual(eooFeat[0]?.branches, ["feat"]);
+
+  assert.equal(pushBranch("GIT_\\\nDIR=/other/.git git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("GIT_SSH_COMMAND='ssh -o HostName=github.com' git push ssh://git@example.invalid/o/r.git feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("true $(git remote set-url --push origin https://github.com/o/r.git) && git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch('git commit -m "Fix HOME=/tmp and env -C dir" && git push origin feat')[0]?.ambiguousRepo, false);
+  assert.equal(pushBranch("git remote -v && git config --get user.name && git push origin feat")[0]?.ambiguousRepo, false);
+
+  assert.equal(pushBranch("pushd -P /tmp; git push origin feat")[0]?.cwd, null);
+  assert.equal(pushBranch("pushd -P /tmp; git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("cd /tmp | true && git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("if false; then cd /tmp; fi; git push origin feat")[0]?.ambiguousRepo, true);
 });
 
 

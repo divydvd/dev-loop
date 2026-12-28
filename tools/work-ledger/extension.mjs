@@ -120,14 +120,15 @@ async function runOutageCheck(rawErr, workingDir) {
 }
 const queueOutageCheck = (rawErr, workingDir) => { outageChain = outageChain.then(() => runOutageCheck(rawErr, workingDir)).catch((err) => ledger.error(`outage: ${err?.stack || err}`)); return outageChain; };
 
-function remember(id, cmds, posts) {
+function remember(id, cwd, cmds, posts) {
   const now = Date.now(), ks = new Set(cmds.filter(Boolean));
-  for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (id ? postQueue[i].id === id : !posts && !postQueue[i].id && [...ks].some((k) => postQueue[i].ks.has(k)))) postQueue.splice(i, 1);
-  if (postQueue.push({ id: id || null, ks, posts, at: now }) > 200) postQueue.shift();
+  for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (id && postQueue[i].id === id)) postQueue.splice(i, 1);
+  if (postQueue.push({ id: id || null, cwd: cwd || null, ks, posts, at: now }) > 200) postQueue.shift();
 }
-function takePosts(id, cmd) {
+function takePosts(id, cwd, cmd) {
   let idx = id ? postQueue.findLastIndex((e) => e.id === id) : -1;
-  if (idx < 0) idx = postQueue.findLastIndex((e) => (!id || !e.id) && e.ks.has(cmd));
+  if (idx < 0 && cwd) idx = postQueue.findLastIndex((e) => (!id || !e.id) && e.cwd === cwd && e.ks.has(cmd));
+  if (idx < 0) idx = postQueue.findLastIndex((e) => (!id || !e.id) && (!cwd || !e.cwd) && e.ks.has(cmd));
   return idx >= 0 ? postQueue.splice(idx, 1)[0].posts : null;
 }
 
@@ -176,7 +177,7 @@ async function preToolUse(input, inv) {
     else if (call.toolName === "bash") pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], null]);
     if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
   }
-  for (const [id, cmds, items] of pendingPosts) remember(id, cmds, items);
+  for (const [id, cmds, items] of pendingPosts) remember(id, input.workingDirectory || input.cwd || null, cmds, items);
   if (singleModified) {
     ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
     return { modifiedArgs: singleModified.modifiedArgs };
@@ -185,16 +186,17 @@ async function preToolUse(input, inv) {
 }
 
 async function postToolUse(input) {
-  const tool = String(input.toolName || "");
-  if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
-  const postCwd = input.workingDirectory || input.cwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
+  const tool = String(input.toolName || ""); if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
+  const rawCwd = input.workingDirectory || input.cwd || null, postCwd = rawCwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
   const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text), effCode = tool === "stop_bash" ? -1 : code;
-  const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, cmd) : (shId ? shellPosts.get(shId) || null : null);
+  const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, rawCwd, cmd) : (shId ? shellPosts.get(shId) || null : null);
   if (!posts) {
     if (tool === "bash" && (code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
     return undefined;
   }
-  const runningSh = tool !== "stop_bash" && code === null ? (text.match(/<[^>\n]*\bshellId:\s*([^\s>]+)[^>]*\b(?:still running|moved to background)\b[^>]*>\s*$/i)?.[1] || (tool === "read_bash" && input.toolResult?.resultType !== "failure" ? shId : null)) : null;
+  if (tool !== "bash" && code === null && input.toolResult?.resultType === "failure") return undefined;
+  const last = text.trimEnd().split("\n").at(-1)?.trim() || "", mRun = tool !== "stop_bash" && code === null ? last.match(/^<.*\bshellId:\s*(.+?)\s+(?:is\s+)?(?:still running|moved to background)\b.*>$/i) : null;
+  const runningSh = mRun ? (tool === "bash" && shId ? shId : mRun[1]) : (tool === "read_bash" && code === null ? shId : null);
   if (runningSh) { shellPosts.set(runningSh, posts); for (const p of posts) if (p.grantId) grantLeases.set(p.grantId, Date.now() + 660000); return undefined; }
   if (tool !== "bash" && shId) shellPosts.delete(shId);
   const at = new Date().toISOString(), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
@@ -204,12 +206,10 @@ async function postToolUse(input) {
       const h = await lookups.prHead(p.repo, p.pr);
       if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
       else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); }
-    } else if (p.kind === "review-upgrade" && (effCode === null || effCode === 0)) {
-      const h = await lookups.prHead(p.repo, p.pr), exp = await localSha(p);
-      if (h?.sha && exp && !sameSha(h.sha, exp) && (!p.remoteSha || sameSha(h.sha, p.remoteSha))) continue;
-      ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at));
-    } else if (p.kind === "review" && (effCode === null || effCode === 0)) {
-      ledger.update((d) => applyReviewPost(d, p, effCode, at));
+    } else if (p.kind === "review-upgrade" || p.kind === "review") {
+      const h = await lookups.prHead(p.repo, p.pr), ghNew = Boolean(h && ((!p.wasReq && h.copilotRequested) || (h.copilotReviewTotal ?? 0) > (p.prevTotal ?? 0))), unmaskedOk = (effCode === null || effCode === 0) && !p.masked;
+      if (p.kind === "review") { if (ghNew || (unmaskedOk && (!h || h.copilotRequested !== false))) ledger.update((d) => applyReviewPost(d, p, 0, at)); }
+      else { const exp = await localSha(p), unch = Boolean(h?.sha && p.remoteSha && sameSha(h.sha, p.remoteSha)); if (ghNew || (!unch ? ((effCode === null || effCode === 0) && (!p.masked || !h || h.copilotRequested !== false)) : (unmaskedOk && (!exp || sameSha(h?.sha, exp)) && (!h || h.copilotRequested !== false)))) ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, 0, at)); }
     } else if (p.kind === "merge" && (effCode === null || effCode === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);

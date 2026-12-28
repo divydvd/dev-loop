@@ -73,7 +73,7 @@ process.exit(1);
   assert.equal(ok.pr?.state, "OPEN");
   assert.equal(ok.pr?.copilotRounds, 2);
   const seenArgs = JSON.parse(fs.readFileSync(argsFile, "utf8"));
-  assert.deepEqual(seenArgs, ["pr", "view", "open-feat", "-R", "example/project", "--json", "number,headRefOid,state,headRefName,url,reviews"]);
+  assert.deepEqual(seenArgs, ["pr", "view", "open-feat", "-R", "example/project", "--json", "number,headRefOid,state,headRefName,url,reviews,reviewRequests"]);
 
   // prHead also populates copilotRounds and copilotReviews from reviews JSON
   const headInfo = await lookups.prHead("example/project", "open-feat");
@@ -1211,6 +1211,173 @@ console.log("sj3 lifecycle passed");
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj3 lifecycle passed/);
+});
+
+test("SJ4 regressions: non-git pushRepos, decoupled push||review, dynamic masked failure, stop_bash review, shellId edge cases, and un-ID'd postQueue cwd isolation", async (t) => {
+  const { decide, DEFAULT_CONFIG } = await import("./lib/policy.mjs");
+  const { emptyLedger } = await import("./lib/store.mjs");
+  const { spawnSync, execFileSync } = await import("node:child_process");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+
+  // SJ4-7a: decoupled push/review chains (||, ;, (push || true) && review) do not share pushRoundGrants to bypass dup review
+  const r1 = "1111111111111111111111111111111111111111", r2 = "2222222222222222222222222222222222222222";
+  const prInfo = { pr: 42, number: 42, repo: "example/project", state: "OPEN", sha: r1, copilotRounds: 1, copilotReviews: [{ sha: r1, state: "COMMENTED" }] };
+  const lookups = {
+    scopeRepo: async () => "example/project",
+    remoteRepo: async () => "example/project",
+    pushRemote: async () => "origin",
+    gitBranch: async () => "feat",
+    gitRev: async () => r2,
+    gitHead: async () => r2,
+    gitDirty: async () => false,
+    prPushState: async () => ({ status: "ok", pr: prInfo }),
+    prHead: async () => prInfo,
+  };
+  for (const cmd of [
+    "(git push origin feat || true) && gh pr edit 42 -R example/project --add-reviewer @copilot",
+    "git push origin feat || gh pr edit 42 -R example/project --add-reviewer @copilot",
+    "git push origin feat; gh pr edit 42 -R example/project --add-reviewer @copilot",
+  ]) {
+    const res = await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, { data: emptyLedger(), lookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [], lockFile: "/tmp/g.lock" });
+    assert.match(res.deny || "", /already requested/i, cmd);
+  }
+
+  // Runtime lifecycle for SJ4-4, SJ4-5, SJ4-6, and SJ4-7b/c
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj4-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger"), repoDir = path.join(tmp, "repo"), repoB = path.join(tmp, "repoB"), nonGitDir = path.join(tmp, "nongit"), binDir = path.join(tmp, "bin");
+  for (const d of [homeDir, ledgerDir, repoDir, repoB, nonGitDir, binDir]) fs.mkdirSync(d);
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") cleanEnv[k] = v;
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "--quiet", "--template=", "-b", "feat"], { cwd: repoDir, env: gitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd: repoDir, env: gitEnv });
+  execFileSync("git", ["init", "--quiet", "--template=", "-b", "feat"], { cwd: repoB, env: gitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://gitlab.com/example/other.git"], { cwd: repoB, env: gitEnv });
+  const shas = [];
+  for (let i = 1; i <= 3; i++) {
+    fs.writeFileSync(path.join(repoDir, "a.txt"), `r${i}\n`);
+    execFileSync("git", ["add", "a.txt"], { cwd: repoDir, env: gitEnv });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", `r${i}`], { cwd: repoDir, env: gitEnv });
+    shas.push(execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, env: gitEnv, encoding: "utf8" }).trim());
+  }
+  const stateFile = path.join(tmp, "state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ head: shas[2], requested: false }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "view") {
+  const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+  const base = ${JSON.stringify(shas)};
+  const all = base.includes(st.head) ? base : [...base, st.head];
+  process.stdout.write(JSON.stringify({
+    number: 42, headRefOid: st.head, state: "OPEN", headRefName: "feat",
+    url: "https://github.com/example/project/pull/42",
+    reviews: all.map((oid) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid } })),
+    reviewRequests: st.requested ? [{ login: "copilot-pull-request-reviewer[bot]" }] : [],
+  }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(tmp, "sj4-driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+await import(${JSON.stringify(pathToFileURL(path.join(root, "extension.mjs")).href)});
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+const setGh = (patch) => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")), ...patch }));
+const pre = (command, extra = {}) => options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command, ...(extra.toolArgs || {}) }, workingDirectory: extra.cwd || process.cwd(), ...(extra.toolCallId ? { toolCallId: extra.toolCallId } : {}) }, { sessionId: session.sessionId });
+const post = (command, text, extra = {}) => options.hooks.onPostToolUse({ toolName: "bash", toolArgs: { command, ...(extra.toolArgs || {}) }, toolResult: { textResultForLlm: text, ...(extra.toolResult || {}) }, workingDirectory: extra.cwd || process.cwd(), ...(extra.toolCallId ? { toolCallId: extra.toolCallId } : {}) });
+
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "init", data: { content: "start" } });
+await pre("true");
+
+// 1. SJ4-4: cd into existing non-git directory fails closed via pushRepos git-dir check
+const nonGitPush = await pre("cd " + ${JSON.stringify(nonGitDir)} + " && git push origin feat");
+assert.equal(nonGitPush?.permissionDecision, "deny", "existing non-git directory must fail closed");
+
+// 2. SJ4-7b: masked failed push with dynamic srcRef or failed commit preserves grant
+callbacks.get("user.message")({ id: "g1", data: { content: "review again #42" } });
+await pre("true");
+for (const maskedCmd of [
+  "(git push origin $(git rev-parse HEAD):feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true",
+  '(git commit -m "fail" && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true',
+]) {
+  assert.equal(await pre(maskedCmd), undefined, maskedCmd);
+  await post(maskedCmd, "<shellId: 1 completed with exit code 0>");
+  assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked failure must preserve grant: " + maskedCmd);
+}
+
+// 3. SJ4-7c & SJ4-6: timed-out review with caller shellId 'foo>bar' where gh pr edit already requested @copilot consumes grant on stop_bash
+const revSleep = "gh pr edit 42 -R example/project --add-reviewer @copilot && sleep 60";
+assert.equal(await pre(revSleep, { toolArgs: { shellId: "foo>bar" } }), undefined);
+setGh({ requested: true });
+await post(revSleep, "<command with shellId: foo>bar is still running...>", { toolArgs: { shellId: "foo>bar" } });
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "grant lease must stay locked for shellId foo>bar");
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolArgs: { shellId: "foo>bar" }, toolResult: { textResultForLlm: "stopped" }, workingDirectory: process.cwd() });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "stop_bash after @copilot review was requested on GitHub must consume grant");
+setGh({ requested: false });
+
+// 4. SJ4-6: stdout spoofing '<shellId: evil' + whitespace shellId 'my push' + failed read_bash keeps lease until real completion
+callbacks.get("user.message")({ id: "g2", data: { content: "review again #42" } });
+await pre("true");
+fs.writeFileSync("a.txt", "r4\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r4"]);
+const r4Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+assert.equal(await pre("git push origin feat", { toolArgs: { shellId: "my push" } }), undefined);
+await post("git push origin feat", "<shellId: evil\\n<command with shellId: my push is still running...>", { toolArgs: { shellId: "my push" } });
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolArgs: { shellId: "evil" }, toolResult: { textResultForLlm: "stopped" }, workingDirectory: process.cwd() });
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "spoofed shellId evil must not unlock my push");
+await options.hooks.onPostToolUse({ toolName: "read_bash", toolArgs: { shellId: "my push" }, toolResult: { resultType: "failure", textResultForLlm: "temporary error" }, workingDirectory: process.cwd() });
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "failed read_bash must keep shellPosts and grantLeases active");
+setGh({ head: r4Sha });
+await options.hooks.onPostToolUse({ toolName: "read_bash", toolArgs: { shellId: "my push" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: my push completed with exit code 0>" }, workingDirectory: process.cwd() });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "real completion on my push consumes grant");
+
+// 5. SJ4-5: concurrent un-ID'd bash call in repoB (posts: null) does not splice in-flight un-ID'd push in repoDir
+callbacks.get("user.message")({ id: "g3", data: { content: "review again #42" } });
+await pre("true");
+fs.writeFileSync("a.txt", "r5\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r5"]);
+const r5Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+assert.equal(await pre("git push origin feat", { cwd: ${JSON.stringify(repoDir)} }), undefined);
+assert.equal(await pre("git push origin feat", { cwd: ${JSON.stringify(repoB)} }), undefined);
+await post("git push origin feat", "<shellId: 90 completed with exit code 0>", { cwd: ${JSON.stringify(repoB)} });
+setGh({ head: r5Sha });
+await post("git push origin feat", "<shellId: 91 completed with exit code 0>", { cwd: ${JSON.stringify(repoDir)} });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "concurrent un-ID'd push in repoB must not splice repoDir postQueue entry");
+console.log("sj4 lifecycle passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj4-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 45000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj4 lifecycle passed/);
 });
 
 
