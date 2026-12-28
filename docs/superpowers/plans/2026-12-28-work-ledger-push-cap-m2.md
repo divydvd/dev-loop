@@ -47,8 +47,8 @@
   - Per-task `Core Rule 7` independent reviews on risky tasks (`Task 2`, `Task 3`) plus Step-5 `panel` + `skeptic-judge` review at final `HEAD`
   - No device test (`AGENTS.md`: this repo has no app).
 - **Test matrix:** Saved below before implementation under `skills/dev-loop/references/testing.md`.
-- **Regression selection:** `tools/work-ledger/guard-policy.test.mjs`, `policy.test.mjs`, `classify.test.mjs`, `owner-install.test.mjs`, `package.test.mjs`, `baseline.test.mjs`, `fixtures/real-host-acceptance.py`, and repo-wide `node scripts/check.mjs`.
-- **Size estimate:** Initial estimate `~125` prod lines; actual after Task 2 & Task 3 independent review hardenings (SSH/URL remote parsing, multi-push grant reservation, compound `git commit && git push` post-SHA resolution, no-op push grant preservation, and batched `toolCalls` tracking): `338` insertions / `42` deletions across `extension.mjs` and `lib/{classify,gh,policy}.mjs` (`<= 400`, `Core Rule 11`).
+- **Regression selection:** `tools/work-ledger/guard-policy.test.mjs`, `policy.test.mjs`, `classification.test.mjs`, `owner-install.test.mjs`, `package.test.mjs`, `baseline.test.mjs`, `fixtures/real-host-acceptance.py`, and repo-wide `node scripts/check.mjs`.
+- **Size estimate:** Initial estimate `~125` prod lines; actual after Task 2, Task 3, and Step-5 `skeptic-judge` hardenings (SSH/URL/`pushInsteadOf` remote parsing, `--no-*`/`-o<val>`/`heads/`/`ambiguousRef` push classification, async/detach push-branch/review-request/merge guard, `grantLeases` concurrent reservation, `toolCallId` postQueue eviction, `prHead`-first post-push verification, and `40`-hex SHA filtering): `390` production diff lines across `extension.mjs` and `lib/{classify,gh,policy}.mjs` (`<= 400`, `Core Rule 11`).
 - **Milestone selection:** Milestone `M2` of 2 independent `main`-based milestones (`M1` in `dev-loop` plugin, `M2` in `tools/work-ledger`); zero shared source files with `M1`, executed in its own isolated git worktree off `main`.
 - **Out of scope:** Installing `work-ledger` by default for external community users, Claude/Gemini hook adapters, and plugin `pre-push-check.mjs` / `Revert-to-Red` (delivered in independent Milestone `M1`).
 - **Risky area:** Yes — modifies runtime push/review stop rules and `tools/work-ledger` guard manifests (`AGENTS.md`: *"The approval points and the finish rules: they decide when an agent stops or merges"*). Requires `Core Rule 6` owner plan approval before implementation and `Core Rule 7` independent review on risky tasks (`Task 2`, `Task 3`) plus Step-5 `panel` + `skeptic-judge`.
@@ -61,21 +61,21 @@
 | Milestone ID | Observable result | Acceptance checks / evidence | Dependencies / evidence | Branch / base / reason | Remaining behavior / compatibility limits | Status | Tested / reviewed identity | PR / next action |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `M1` | `dev-loop pre-push` (`pre-push-check.mjs` + `Revert-to-Red`) and no-SHA-chase contract (`docs/superpowers/plans/2026-12-28-pre-push-revert-to-red-m1.md`) | `M1-T1`..`M1-T8`, `node scripts/check.mjs`, `npm test`, temp `COPILOT_HOME` smoke test | None | `divydvd-stunning-sniffle` against `main` (independent) | Runtime `work-ledger` push blocking ships in `M2` | planned | none | Not published; awaiting `Core Rule 6` plan approval |
-| `M2` | Hard `tools/work-ledger` runtime `git push` block on open PRs at `>= 3` Copilot review rounds | `M2-T1`..`M2-T7`, `node --test tools/work-ledger/*.test.mjs`, `real-host-acceptance.py`, `node scripts/check.mjs` | None (`tools/work-ledger/` has zero imports from `skills/dev-loop/`) | Dedicated worktree branch against `main` (independent) | Plugin `Revert-to-Red` and Step-6/7 skill instructions ship in `M1` | planned | none | Not published; awaiting `Core Rule 6` plan approval |
+| `M2` | Hard `tools/work-ledger` runtime `git push` block on open PRs at `>= 3` Copilot review rounds | `M2-T1`..`M2-T7`, `node --test tools/work-ledger/*.test.mjs`, `real-host-acceptance.py`, `node scripts/check.mjs` | None (`tools/work-ledger/` has zero imports from `skills/dev-loop/`) | `divydvd-work-ledger-push-review-cap-m2` against `main` (independent) | Plugin `Revert-to-Red` and Step-6/7 skill instructions ship in `M1` | implemented & verified | branch `HEAD` | Ready for Step-7 PR against `main` |
 
-- Overall assignment: `planned` (`2` independent milestones, `M1` and `M2`; `0` merged yet).
+- Overall assignment: `in_progress` (`M2` implemented & verified in dedicated worktree; `M1` owned by parent session).
 
 ### Compact test matrix
 
 | Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `M2-T1` | `pushFindings` branch classification (`push-branch`) & exemptions | yes | `git push`, `git push origin feat`, `git push origin HEAD:refs/heads/feat`, `git push --dry-run origin feat`, `git push -n`, `git push origin --delete feat`, `git push origin :feat`, `git push origin --tags`, `git push origin v1.0.0` (`refs/tags/v1.0.0`) | Branch pushes emit `push-branch` with exact `remote`, `branches`, and `needsCurrentBranch`; `--dry-run`, `-n`, `--delete`, `:feat`, and tag-only pushes do **not** emit `push-branch`; existing `push-main`/`force-push`/`push-implicit` findings stay unchanged | automated | `tools/work-ledger/classify.test.mjs` | not run | none | none |
-| `M2-T2` | `makeLookups().prPushState` Copilot review deduplication & `ok` / `none` / `error` status | yes | Stub `gh` outputs: (a) `OPEN` PR with `2` comments on SHA `a1` + `1` review on SHA `b2` by `copilot-pull-request-reviewer[bot]` + `1` human review, (b) `"no pull requests found for branch"`, (c) `"HTTP 401: Bad credentials"` | (a) `status === "ok"`, `copilotRounds === 2`; (b) `status === "none"`, `pr === null`; (c) `status === "error"`, `pr === null` | automated | `tools/work-ledger/policy.test.mjs` | not run | none | none |
-| `M2-T3` | `onPushBranch` lifecycle (`0..2` rounds allowed, `>= 3` denied, `status: "none"` allowed, `status: "error"` fail-closed, remote scoping, `review-limit` pause) | yes | `decide()` on `git push` across `none`, `CLOSED` PR, `OPEN` PR with `0`, `2`, and `3` Copilot rounds, `status: "error"`, non-GitHub named remote `backup`, direct URL `https://github.com/o/r.git`, and scoped/global `review-limit` pauses | `none`, `CLOSED`, and `0..2` rounds allowed; `>= 3` rounds denied with `"review again #<N>"` guidance and pending `{ kind: "review" }`; `status: "error"` denied fail-closed unless `review-limit` paused; non-GitHub `backup` remote allowed without touching `origin`; scoped pause requires explicit remote (`!f.unknownRepo`) | automated | `tools/work-ledger/policy.test.mjs`, `tools/work-ledger/guard-policy.test.mjs` | not run | none | none |
-| `M2-T4` | Single `"review again #<N>"` grant covers full round (`git push` + optional explicit `--add-reviewer @copilot`) and blocks a second push | yes | Ledger with `3` rounds + `1` active `"review again #42"` grant: run `git push origin feat` (`exit 0`), then `gh pr edit 42 --add-reviewer @copilot`, then a second `git push origin feat`; also test chained `git push origin feat && gh pr edit 42 --add-reviewer @copilot` | First push + one explicit `@copilot` request at pushed SHA both allowed on that single grant; second push denied (`4` rounds, grant already consumed); seeded multi-step transition sequence checks `rounds`/`usedAt` invariants | automated + stateful sequence | `tools/work-ledger/policy.test.mjs` | not run | none | none |
-| `M2-T5` | `postToolUse` preserves grant on failed `git push` (`exit !== 0`), `write_bash` blocks branch pushes, and `RISKY` fails closed on internal error | yes | Simulated `postToolUse` with `exit code: 128` vs `exit code: 0`; `decide({ toolName: "write_bash", args: { input: "git push origin feat{enter}" } })`; `RISKY.test('bash {"command":"git push origin feat"}')` | Non-zero exit leaves `grant.usedAt` unset; `exit 0` sets `usedAt` and appends `{ sha, at, via: "push" }`; `write_bash` push denied; `RISKY` matches plain `git push` | automated | `tools/work-ledger/policy.test.mjs` | not run | none | none |
-| `M2-T6` | Provenance manifests (`BASELINE.sha256` frozen, `PREVIOUS.sha256`, `SOURCE.sha256`, `PACKAGE.sha256`) & read-only upgrade | yes | Copy pre-edit `SOURCE.sha256` -> `PREVIOUS.sha256`, regenerate `SOURCE.sha256` & `PACKAGE.sha256`, run `baseline.test.mjs`, `package.test.mjs`, and `owner-install.test.mjs` | All three suites pass; `BASELINE.sha256` has `0` diff lines; `owner-install.mjs` upgrades cleanly from `PREVIOUS.sha256` to new `SOURCE.sha256` | automated | `tools/work-ledger/baseline.test.mjs`, `package.test.mjs`, `owner-install.test.mjs` | not run | none | none |
-| `M2-T7` | Real Copilot host acceptance (`real-host-acceptance.py`), `CHANGELOG.md`, `node scripts/check.mjs`, and full CI suites | yes | Run `python3 tools/work-ledger/fixtures/real-host-acceptance.py`, `node scripts/check.mjs`, and `npm test` | `survivors_after_exit === []`, `check: no faults`, all `work-ledger` and root test suites pass, `0` diff lines in `core.mdc`, `AGENTS.md`, `BASELINE.sha256`, and `plugin.json` | e2e + automated | `tools/work-ledger/fixtures/real-host-acceptance.py`, `scripts/check.mjs` | not run | none | none |
+| `M2-T1` | `pushFindings` branch classification (`push-branch`) & exemptions | yes | `git push`, `git push origin feat`, `git push origin HEAD:refs/heads/feat`, `git push origin HEAD:heads/feat`, `-o<val>`, `--no-dry-run`, `--no-tags`, `--no-delete`, `$BR`/glob/`--all`/`--mirror` `ambiguousRef`, `--dry-run`, `-n`, `--delete`, `:feat`, `--tags`, `refs/tags/v1.0.0` | Branch pushes emit `push-branch` with exact `remote`, `branches`, `needsCurrentBranch`, and `ambiguousRef`; `--dry-run`, `-n`, `--delete`, `:feat`, and tag-only pushes do **not** emit `push-branch`; existing `push-main`/`force-push`/`push-implicit` findings stay unchanged | automated | `tools/work-ledger/classification.test.mjs` | passed | `node --test tools/work-ledger/classification.test.mjs` (`50 passed, 0 failed`) | branch `HEAD` |
+| `M2-T2` | `makeLookups().prPushState` Copilot review deduplication & `ok` / `none` / `error` status | yes | Stub `gh` outputs: (a) `OPEN` PR with `2` comments on SHA `a1` + `1` review on SHA `b2` by `copilot-pull-request-reviewer[bot]` + `1` human review + `"unknown"` fallback SHA, (b) `"no pull requests found for branch"`, (c) `"HTTP 401: Bad credentials"` | (a) `status === "ok"`, `copilotRounds === 2` (`40`-hex SHA dedup); (b) `status === "none"`, `pr === null`; (c) `status === "error"`, `pr === null` | automated | `tools/work-ledger/policy.test.mjs` | passed | `node --test tools/work-ledger/policy.test.mjs` (`100 passed, 0 failed`) | branch `HEAD` |
+| `M2-T3` | `onPushBranch` lifecycle (`0..2` rounds allowed, `>= 3` denied, `status: "none"` allowed, `status: "error"` fail-closed, remote scoping, `review-limit` pause) | yes | `decide()` on `git push` across `none`, `CLOSED` PR, `OPEN` PR with `0`, `2`, and `3` Copilot rounds, `status: "error"`, non-GitHub named remote `backup`, slashed remote `upstream/github`, `url.*.pushInsteadOf`, percent-encoded HTTPS/SSH URLs, `ambiguousRef`, and scoped/global `review-limit` pauses | `none`, `CLOSED`, and `0..2` rounds allowed; `>= 3` rounds denied with `"review again #<N>"` guidance and pending `{ kind: "review" }`; `status: "error"` and `ambiguousRef` denied fail-closed unless `review-limit` paused; non-GitHub `backup` remote allowed without touching `origin` | automated | `tools/work-ledger/policy.test.mjs`, `tools/work-ledger/guard-policy.test.mjs` | passed | `node --test tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs` (`127 passed, 0 failed`) | branch `HEAD` |
+| `M2-T4` | Single `"review again #<N>"` grant covers full round (`git push` + optional explicit `--add-reviewer @copilot`) and blocks a second push | yes | Ledger with `2` or `3` rounds + `1` active `"review again #42"` grant: run `git push origin feat` (`exit 0`), `gh pr edit 42 --add-reviewer @copilot`, second `git push`, chained `git push && git push`, concurrent `preToolUse` `grantLeases`, and 60-step seeded transition sequence | First push + one explicit `@copilot` request at pushed SHA both allowed on single grant; second push, `cap-1` double-push, and concurrent unbatched second push denied; seeded sequence holds `pushesAboveCap <= grantsIssued` | automated + stateful sequence | `tools/work-ledger/policy.test.mjs` | passed | `node --test tools/work-ledger/policy.test.mjs` (`100 passed, 0 failed`) | branch `HEAD` |
+| `M2-T5` | `postToolUse` preserves grant on failed `git push` (`exit !== 0`), checks `prHead` on `git push || true` / `git checkout`, blocks `async`/`detach` & `write_bash`, and `RISKY` fails closed | yes | Simulated `postToolUse` across `exit 128`, `Everything up-to-date`, `git push || true` (remote advanced), `git commit && git push && git checkout HEAD~1`, `mode: "async"`, `write_bash`, and `DISABLED` sentinel | Failed/no-op push preserves `grant.usedAt`; remote advancement consumes grant regardless of trailing `|| true` or `git checkout`; `mode: "async"`, `detach: true`, and `write_bash` push denied; `RISKY` fails closed unless `DISABLED` exists | automated | `tools/work-ledger/policy.test.mjs` | passed | `node --test tools/work-ledger/policy.test.mjs` (`100 passed, 0 failed`) | branch `HEAD` |
+| `M2-T6` | Provenance manifests (`BASELINE.sha256` frozen, `PREVIOUS.sha256`, `SOURCE.sha256`, `PACKAGE.sha256`) & read-only upgrade | yes | Copy pre-edit `SOURCE.sha256` -> `PREVIOUS.sha256`, regenerate `SOURCE.sha256` & `PACKAGE.sha256`, run `baseline.test.mjs`, `package.test.mjs`, and `owner-install.test.mjs` | All three suites pass; `BASELINE.sha256` has `0` diff lines; `owner-install.mjs` upgrades cleanly from `PREVIOUS.sha256` to new `SOURCE.sha256` | automated | `tools/work-ledger/baseline.test.mjs`, `package.test.mjs`, `owner-install.test.mjs` | passed | `node --test tools/work-ledger/baseline.test.mjs tools/work-ledger/package.test.mjs tools/work-ledger/owner-install.test.mjs` (`35 passed, 0 failed`) | branch `HEAD` |
+| `M2-T7` | Real Copilot host acceptance (`real-host-acceptance.py`), `CHANGELOG.md`, `node scripts/check.mjs`, and full CI suites | yes | Run `python3 tools/work-ledger/fixtures/real-host-acceptance.py` (`--layout user` and `--layout project`), `node scripts/check.mjs`, and `npm test` | `passed === true` (`16/16` checks on both layouts), `check: no faults`, all `work-ledger` (`277 passed`) and root test suites pass, `0` diff lines in `core.mdc`, `AGENTS.md`, `BASELINE.sha256`, and `plugin.json` | e2e + automated | `tools/work-ledger/fixtures/real-host-acceptance.py`, `scripts/check.mjs` | passed | `real-host-acceptance.py` (`user` & `project`: `passed: true`), `node scripts/check.mjs` (`check: no faults`), `npm test` | branch `HEAD` |
 
 - Category assessment:
   - `boundaries and invalid input` -> `M2-T1`, `M2-T2`, `M2-T3` (`2` vs `3` rounds, `--dry-run`, `--delete`, `:branch`, tag refspecs, missing `commit.oid`).
@@ -87,7 +87,7 @@
 - Owner waivers: none.
 - Required blockers: none (`Core Rule 6` plan approval `approval=approve_both` confirmed with owner in parent session).
 - Optional limits: none.
-- Reassessment: expanded `M2-T3`, `M2-T4`, and `M2-T5` during `Core Rule 7` Task 2 and Task 3 reviews to cover SSH/custom-port GitHub remotes, multi-push grant reservation across chained commands and batched `toolCalls`, compound `git commit && git push` post-command SHA resolution, non-`HEAD` refspec SHA resolution, no-op `Everything up-to-date` grant preservation, and multiline `RISKY` fail-closed handling.
+- Reassessment: expanded `M2-T1`..`M2-T5` during `Core Rule 7` Task 2/Task 3 reviews and Step-5 `skeptic-judge` review (`SJ-1`..`SJ-6`) to cover SSH/custom-port/percent-encoded/`pushInsteadOf`/slashed-remote GitHub resolution, `--no-*`/`-o<val>`/`heads/`/`ambiguousRef` push parsing, `cap-1` double-push and concurrent `grantLeases` reservation, `mode: "async"`/`detach: true` guard enforcement, `prHead`-first post-push verification across `git push || true` and `git commit && git push && git checkout`, `40`-hex SHA filtering, and `DISABLED` sentinel handling.
 
 ---
 
@@ -96,7 +96,7 @@
 **Files:**
 - Modify: `tools/work-ledger/lib/classify.mjs:110-150`
 - Modify: `tools/work-ledger/lib/gh.mjs:55-90`
-- Test: `tools/work-ledger/classify.test.mjs`, `tools/work-ledger/policy.test.mjs`
+- Test: `tools/work-ledger/classification.test.mjs`, `tools/work-ledger/policy.test.mjs`
 
 **Interfaces:**
 - Consumes: Existing `pushFindings(args, base, out)` in `lib/classify.mjs` and `run(bin, args, opts)` / `normRepo` in `lib/gh.mjs`.
@@ -105,28 +105,28 @@
   - `parseCopilotReviews(reviews)`: returns `{ copilotRounds: number, copilotReviews: Array<{ sha: string | null, state: string | null }> }` matching `/^copilot-pull-request-reviewer(?:\[bot\])?$/i` and deduplicating non-empty `commit.oid` values.
   - `makeLookups().prPushState(repo, branch, cwd)`: queries `gh pr view <branch> [-R <repo>] --json number,headRefOid,state,headRefName,url,reviews` and returns `{ status: "ok", pr }` | `{ status: "none", pr: null }` (when stderr matches `/no pull requests found|could not resolve to a PullRequest/i`) | `{ status: "error", pr: null }`.
 
-- [ ] **Step 1: Write failing tests in `tools/work-ledger/classify.test.mjs` and `tools/work-ledger/policy.test.mjs` (`M2-T1`, `M2-T2`)**
+- [x] **Step 1: Write failing tests in `tools/work-ledger/classification.test.mjs` and `tools/work-ledger/policy.test.mjs` (`M2-T1`, `M2-T2`)**
 
 Assert exact `push-branch` findings across bare `git push`, `git push origin feat`, `git push origin HEAD:refs/heads/feat`, `--dry-run`, `-n`, `--delete`, `:feat`, and `--tags`, plus `prPushState` `ok` / `none` / `error` and `commit.oid` deduplication using a temporary stub `gh` script.
 
-- [ ] **Step 2: Run tests to verify `RED`**
+- [x] **Step 2: Run tests to verify `RED`**
 
-Run: `node --test tools/work-ledger/classify.test.mjs tools/work-ledger/policy.test.mjs`
+Run: `node --test tools/work-ledger/classification.test.mjs tools/work-ledger/policy.test.mjs`
 Expected: FAIL (`push-branch` and `prPushState` missing).
 
-- [ ] **Step 3: Implement `push-branch` in `lib/classify.mjs` and `prPushState` + `parseCopilotReviews` in `lib/gh.mjs`**
+- [x] **Step 3: Implement `push-branch` in `lib/classify.mjs` and `prPushState` + `parseCopilotReviews` in `lib/gh.mjs`**
 
-Keep existing `push-main`, `force-push`, and `push-implicit` findings untouched so all existing `classify.test.mjs` and `guard-policy.test.mjs` cases pass without edits. Note: bare `git push origin v1.0.0` where a ref lacks `refs/tags/` is only skipped when `--tags` is set without branch refs or the ref starts with `refs/tags/`; if a tag name is pushed without `refs/tags/`, `prPushState` safely returns `{ status: "none", pr: null }` so tag pushes never block!
+Keep existing `push-main`, `force-push`, and `push-implicit` findings untouched so all existing `classification.test.mjs` and `guard-policy.test.mjs` cases pass without edits. Note: bare `git push origin v1.0.0` where a ref lacks `refs/tags/` is only skipped when `--tags` is set without branch refs or the ref starts with `refs/tags/`; if a tag name is pushed without `refs/tags/`, `prPushState` safely returns `{ status: "none", pr: null }` so tag pushes never block!
 
-- [ ] **Step 4: Run tests to verify `GREEN`**
+- [x] **Step 4: Run tests to verify `GREEN`**
 
-Run: `node --test tools/work-ledger/classify.test.mjs tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs`
+Run: `node --test tools/work-ledger/classification.test.mjs tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
-git add tools/work-ledger/lib/classify.mjs tools/work-ledger/lib/gh.mjs tools/work-ledger/classify.test.mjs tools/work-ledger/policy.test.mjs
+git add tools/work-ledger/lib/classify.mjs tools/work-ledger/lib/gh.mjs tools/work-ledger/classification.test.mjs tools/work-ledger/policy.test.mjs
 git commit -m "feat(work-ledger): classify branch pushes and count Copilot review rounds
 
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
@@ -151,25 +151,25 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
     - When `grant` authorizes the push, record `{ kind: "review-push", repo: r, pr, sha: (await deps.lookups.gitHead?.(dir)) || info.sha, grantId: grant.id }` in `res.post`; allow at most one matching `onReview` in the same `decide()` call to share `grant.id`, while denying a second `push-branch` for `(r, pr)` in the same command.
   - `onReview(f, ctx, res)` in `lib/policy.mjs`: if `unit.reviews` has an entry matching `head` with `via === "push"` and `!requested`, allow one explicit `--add-reviewer @copilot` request (`post: { kind: "review-upgrade", repo: r, pr, sha: head }`) without requiring a second owner grant.
 
-- [ ] **Step 1: Write failing tests in `tools/work-ledger/policy.test.mjs` and `tools/work-ledger/guard-policy.test.mjs` (`M2-T3`, `M2-T4`, `write_bash` in `M2-T5`)**
+- [x] **Step 1: Write failing tests in `tools/work-ledger/policy.test.mjs` and `tools/work-ledger/guard-policy.test.mjs` (`M2-T3`, `M2-T4`, `write_bash` in `M2-T5`)**
 
 Include unit tests for `0`, `2`, and `3` rounds, `status: "none"` vs `status: "error"`, `backup` non-GitHub remote vs `origin` vs HTTPS/SSH GitHub URLs, scoped vs global `review-limit` pauses, `write_bash` `"git push origin feat{enter}"` denial, chained `git push && gh pr edit --add-reviewer @copilot`, and a seeded 50-step PRNG state-machine invariant check (`M2-T4`).
 
-- [ ] **Step 2: Run tests to verify `RED`**
+- [x] **Step 2: Run tests to verify `RED`**
 
 Run: `node --test tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs`
 Expected: FAIL (`git push` at `3` rounds is currently allowed).
 
-- [ ] **Step 3: Implement `onPushBranch`, `onReview` push-round upgrade, and `case "push-branch":` in `lib/policy.mjs`**
+- [x] **Step 3: Implement `onPushBranch`, `onReview` push-round upgrade, and `case "push-branch":` in `lib/policy.mjs`**
 
 Keep `push-branch` unfiltered in the `write_bash` check (`policy.mjs:372`). Ensure existing tests in `policy.test.mjs` and `guard-policy.test.mjs` that do not stub `prPushState` default cleanly via `prForBranch` fallback.
 
-- [ ] **Step 4: Run tests to verify `GREEN`**
+- [x] **Step 4: Run tests to verify `GREEN`**
 
 Run: `node --test tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs`
 Expected: PASS (`0` failures).
 
-- [ ] **Step 5: Commit Task 2 and run `Core Rule 7` independent task review**
+- [x] **Step 5: Commit Task 2 and run `Core Rule 7` independent task review**
 
 ```bash
 git add tools/work-ledger/lib/policy.mjs tools/work-ledger/policy.test.mjs tools/work-ledger/guard-policy.test.mjs
@@ -202,23 +202,23 @@ Then dispatch one fresh independent reviewer subagent on Task 2's commit (`Core 
     - Updates `postToolUse`: when `p.kind === "review-push"` and `(code === null || code === 0)`, pushes `{ sha: p.sha, at, sessionId: p.sessionId, via: "push", requested: false }` to `u.reviews` and sets `g.usedAt = at` (leaving `g.usedAt` untouched when `code !== null && code !== 0`!); when `p.kind === "review-upgrade"` and `(code === null || code === 0)`, sets `requested = true` on the matching `u.reviews` entry.
   - Updated `PREVIOUS.sha256` (exact copy of pre-M2 `SOURCE.sha256`), `SOURCE.sha256`, and `PACKAGE.sha256` (`BASELINE.sha256` untouched!).
 
-- [ ] **Step 1: Copy pre-edit `SOURCE.sha256` to `PREVIOUS.sha256` and write failing `postToolUse` / `RISKY` tests (`M2-T5`)**
+- [x] **Step 1: Copy pre-edit `SOURCE.sha256` to `PREVIOUS.sha256` and write failing `postToolUse` / `RISKY` tests (`M2-T5`)**
 
 Before modifying `extension.mjs`, save `git show origin/main:tools/work-ledger/SOURCE.sha256 > tools/work-ledger/PREVIOUS.sha256`. Add tests verifying `review-push` grant preservation on `exit code: 128` vs consumption on `exit code: 0`, `review-upgrade` marking `requested: true`, and `RISKY` matching `git push origin feat`.
 
-- [ ] **Step 2: Run tests to verify `RED`**
+- [x] **Step 2: Run tests to verify `RED`**
 
 Run: `node --test tools/work-ledger/policy.test.mjs`
 Expected: FAIL on the new `postToolUse` / `RISKY` assertions.
 
-- [ ] **Step 3: Update `extension.mjs`, `tools/work-ledger/README.md`, `CHANGELOG.md`, `SOURCE.sha256`, and `PACKAGE.sha256`**
+- [x] **Step 3: Update `extension.mjs`, `tools/work-ledger/README.md`, `CHANGELOG.md`, `SOURCE.sha256`, and `PACKAGE.sha256`**
 
 1. Extract a small exported helper `applyReviewPost(data, p, code, at)` (or export from `lib/policy.mjs` / `lib/units.mjs` if cleaner — keep `SOURCE.sha256` limited to the existing 11 runtime files so `owner-install.mjs` needs zero file-list changes!) and call it from `extension.mjs` `postToolUse`.
 2. Update `RULES`, `RULES_SHORT`, and `tools/work-ledger/README.md` (`review-limit` description).
 3. Add the `M2` entry at the bottom of `## 0.5.36` in `CHANGELOG.md` (`What`, `Why`, `Check`) without bumping `plugin.json` (`tools/work-ledger` is outside the published plugin manifests, and placing the bullet at the bottom of `## 0.5.36` avoids any merge conflict with `M1`'s `## 0.5.37` header).
 4. Regenerate `tools/work-ledger/SOURCE.sha256` first, then `tools/work-ledger/PACKAGE.sha256` second.
 
-- [ ] **Step 4: Commit all `M2` changes and `M2` plan before final Step-6 verification**
+- [x] **Step 4: Commit all `M2` changes and `M2` plan before final Step-6 verification**
 
 ```bash
 git add tools/work-ledger/extension.mjs tools/work-ledger/README.md tools/work-ledger/PREVIOUS.sha256 tools/work-ledger/SOURCE.sha256 tools/work-ledger/PACKAGE.sha256 tools/work-ledger/policy.test.mjs CHANGELOG.md docs/superpowers/plans/2026-12-28-work-ledger-push-cap-m2.md

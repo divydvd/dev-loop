@@ -489,20 +489,9 @@ test("M2-T5: real extension.mjs preToolUse/postToolUse preserves grant on exit 1
   const fakeGh = path.join(binDir, "gh");
   fs.writeFileSync(
     fakeGh,
-    `#!/usr/bin/env node
-import fs from "node:fs";
-const head = fs.readFileSync(${JSON.stringify(stateFile)}, "utf8").trim();
-console.log(JSON.stringify({
-  number: 42,
-  headRefOid: head,
-  state: "OPEN",
-  headRefName: "feat",
-  reviews: [
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } },
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "2".repeat(40) } },
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "3".repeat(40) } },
-  ],
-}));
+    `#!/bin/sh
+head=$(cat "${stateFile}")
+printf '{"number":42,"headRefOid":"%s","state":"OPEN","headRefName":"feat","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"1111111111111111111111111111111111111111"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"2222222222222222222222222222222222222222"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"3333333333333333333333333333333333333333"}}]}\\n' "$head"
 `,
     { mode: 0o755 },
   );
@@ -578,7 +567,7 @@ console.log("extension push lifecycle passed");
         COPILOT_HOME: path.join(homeDir, ".copilot"),
       },
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 45000,
     },
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
@@ -644,20 +633,9 @@ test("M2-T5: commit-before-push, non-HEAD/no-op pushes, multiline RISKY fallback
   const fakeGh = path.join(binDir, "gh");
   fs.writeFileSync(
     fakeGh,
-    `#!/usr/bin/env node
-import fs from "node:fs";
-const head = fs.readFileSync(${JSON.stringify(stateFile)}, "utf8").trim();
-console.log(JSON.stringify({
-  number: 42,
-  headRefOid: head,
-  state: "OPEN",
-  headRefName: "feat",
-  reviews: [
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } },
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "2".repeat(40) } },
-    { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: ${JSON.stringify(r3Sha)} } },
-  ],
-}));
+    `#!/bin/sh
+head=$(cat "${stateFile}")
+printf '{"number":42,"headRefOid":"%s","state":"OPEN","headRefName":"feat","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"1111111111111111111111111111111111111111"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"2222222222222222222222222222222222222222"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${r3Sha}"}}]}\\n' "$head"
 `,
     { mode: 0o755 },
   );
@@ -788,9 +766,13 @@ assert.equal(await pre(noopChainCmd), undefined);
 await post(noopChainCmd, 0);
 assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "chained no-op push + @copilot review must consume shared grant");
 
-// G. Denied toolCalls batch must not leak postQueue entries for earlier calls in the batch
+// G. Denied toolCalls batch must not leak postQueue entries, and subsequent paused push clears stale key (using real DISABLED sentinel + new SHA)
 callbacks.get("user.message")({ id: "g5", data: { content: "review again #42" } });
 await pre("true");
+fs.writeFileSync("a.txt", "round7\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r7"]);
+const r7Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const rejectedBatch = await options.hooks.onPreToolUse({
   toolCalls: [
     { name: "bash", args: { command: "git push origin feat" } },
@@ -799,12 +781,49 @@ const rejectedBatch = await options.hooks.onPreToolUse({
   workingDirectory: process.cwd(),
 }, { sessionId: session.sessionId });
 assert.equal(rejectedBatch?.permissionDecision, "deny");
-// Pause review-limit globally via .disabled sentinel; subsequent allowed push must NOT consume g5 from stale postQueue
-fs.writeFileSync(path.join(${JSON.stringify(ledgerDir)}, ".disabled"), "paused\\n");
+fs.writeFileSync(path.join(${JSON.stringify(ledgerDir)}, "DISABLED"), "paused\\n");
 assert.equal(await pre("git push origin feat"), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, r7Sha);
 await post("git push origin feat", 0);
-fs.unlinkSync(path.join(${JSON.stringify(ledgerDir)}, ".disabled"));
-assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "denied batch must not leak postQueue entry");
+fs.unlinkSync(path.join(${JSON.stringify(ledgerDir)}, "DISABLED"));
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "denied batch must not leak postQueue entry under DISABLED");
+
+// H. Async/detached bash denied on push; 'git push || true' preserves grant when prHead unchanged; commit+push+checkout HEAD~1 consumes grant; concurrent preToolUse leases grant
+const asyncDeny = await options.hooks.onPreToolUse({
+  toolName: "bash",
+  toolArgs: { command: "git push origin feat", mode: "async" },
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+assert.equal(asyncDeny?.permissionDecision, "deny", "async bash git push must be denied");
+
+// Concurrent unbatched preToolUse calls with 1 active grant (g5): only one can succeed
+const [concA, concB] = await Promise.all([pre("git push origin feat || true"), pre("git push origin HEAD:feat")]);
+assert.equal([concA, concB].filter((x) => x?.permissionDecision === "deny").length, 1, "concurrent unbatched preToolUse calls must not double-spend 1 grant");
+
+// 'git push origin feat || true' exited 0, but remote stateFile is still r7Sha (no advancement) -> grant g5 preserved & lease released!
+await post("git push origin feat || true", 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked failed push (|| true) without remote advancement must preserve grant");
+
+// Commit + push + checkout HEAD~1: remote advances to r8Sha, local HEAD returns to r7Sha -> prHead check still consumes grant g5!
+const checkoutBackCmd = 'git commit -m "r8" && git push origin HEAD:feat && git checkout --quiet HEAD~1';
+assert.equal(await pre(checkoutBackCmd), undefined);
+fs.writeFileSync("a.txt", "round8\\n");
+execFileSync("git", ["add", "a.txt"]);
+execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "r8"]);
+const r8Sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+execFileSync("git", ["checkout", "--quiet", "HEAD~1"]);
+fs.writeFileSync(${JSON.stringify(stateFile)}, r8Sha);
+await post(checkoutBackCmd, 0);
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "commit+push+checkout HEAD~1 must consume grant via prHead");
+assert.equal(read().units["example/project#42"].reviews.at(-1).sha, r8Sha);
+
+// Slashed remote and pushInsteadOf URL rewrite enforce reviewCap
+execFileSync("git", ["checkout", "--quiet", "feat"]);
+execFileSync("git", ["remote", "add", "team/origin", "https://github.com/example/project.git"]);
+execFileSync("git", ["config", "url.https://github.com/.pushInsteadOf", "gh:"]);
+assert.equal((await pre("git push team/origin feat"))?.permissionDecision, "deny", "slashed remote name must enforce reviewCap");
+assert.equal((await pre("git push gh:example/project.git feat"))?.permissionDecision, "deny", "pushInsteadOf URL rewrite must enforce reviewCap");
+assert.equal((await pre("git push https://%67ithub.com/example/project.git feat"))?.permissionDecision, "deny", "percent-encoded github.com URL must enforce reviewCap");
 console.log("compound push lifecycle passed");
 `,
   );
@@ -823,11 +842,40 @@ console.log("compound push lifecycle passed");
         COPILOT_HOME: path.join(homeDir, ".copilot"),
       },
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 45000,
     },
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /compound push lifecycle passed/);
+});
+
+test("SJ-3 & SJ-5: below-cap chained push+review uses pushed SHA, cap-1 double push denies, and unknown SHA does not inflate uniqueShas", async () => {
+  // Below cap (rounds = 1 at 1111..., local = 2222...): chained push + @copilot allowed and targets 2222...
+  const fBelow = makePushFixture({ ghRounds: 1, localSha: "2".repeat(40), prSha: "1".repeat(40) });
+  const chainedBelow = await fBelow.call("git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot");
+  assert.equal(chainedBelow.deny, null, "chained push + @copilot below cap with new local commit must be allowed");
+  assert.deepEqual(chainedBelow.post, [{ kind: "review-upgrade", repo: "example/project", pr: 42, sha: "2".repeat(40) }]);
+
+  // Duplicate push in one command at rounds = cap - 1 (2) denied without grant
+  const fCapMinus1 = makePushFixture({ ghRounds: 2, localSha: "3".repeat(40), prSha: "2".repeat(40) });
+  const dupBelow = await fCapMinus1.call("git commit -m a && git push origin feat && git commit -m b && git push origin feat");
+  assert.match(dupBelow.deny || "", /A second git push for #42 in the same command is not allowed/);
+
+  // SJ-1 ambiguousRef fails closed
+  const fAmbig = makePushFixture({ ghRounds: 0 });
+  assert.match((await fAmbig.call('git push origin "$BR"')).deny || "", /Cannot verify exact destination branch/);
+
+  // SJ-5: "unknown" fallback SHA in unit.reviews does not inflate uniqueShas once GitHub records real 40-hex OID
+  const fUnknown = makePushFixture({ ghRounds: 2, localSha: "3".repeat(40), prSha: "2".repeat(40) });
+  fUnknown.data.units["example/project#42"] = {
+    repo: "example/project",
+    pr: 42,
+    reviews: [
+      { sha: "1".repeat(40), at: new Date(NOW).toISOString(), sessionId: "s1" },
+      { sha: "unknown", at: new Date(NOW).toISOString(), sessionId: "s1", via: "push", requested: false },
+    ],
+  };
+  assert.equal((await fUnknown.call("git push origin feat")).deny, null, "'unknown' placeholder SHA must not inflate 2 rounds into 3");
 });
 
 

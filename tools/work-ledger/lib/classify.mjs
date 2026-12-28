@@ -119,22 +119,24 @@ function pushFindings(args, base, out, ctx) {
     const a = args[k];
     if (a === "--") { pos.push(...args.slice(k + 1)); break; }
     if (a.startsWith("--")) {
-      const [name] = splitOnce(a);
-      if (name === "--force" || name === "--force-with-lease" || name === "--force-if-includes") force = true;
-      else if (name === "--mirror" || name === "--all" || name === "--branches") all = true;
-      else if (name === "--delete") del = true;
-      else if (name === "--tags") { tags = true; onlyTags = true; }
-      else if (name === "--follow-tags") tags = true;
-      else if (name === "--dry-run") dry = true;
-      else if (!a.includes("=") && ["--repo", "--receive-pack", "--exec", "--push-option", "--upload-pack"].includes(name)) k++;
+      const [name] = splitOnce(a), neg = name.startsWith("--no-"), opt = neg ? `--${name.slice(5)}` : name;
+      if (opt === "--force" || opt === "--force-with-lease" || opt === "--force-if-includes") force = !neg;
+      else if (opt === "--mirror" || opt === "--all" || opt === "--branches") all = !neg;
+      else if (opt === "--delete") del = !neg;
+      else if (opt === "--tags") { tags = !neg; onlyTags = !neg; }
+      else if (opt === "--follow-tags") tags = !neg;
+      else if (opt === "--dry-run") dry = !neg;
+      else if (!neg && !a.includes("=") && ["--repo", "--receive-pack", "--exec", "--push-option", "--upload-pack", "--recurse-submodules"].includes(name)) k++;
       continue;
     }
     if (a.startsWith("-") && a.length > 1) {
-      const letters = a.slice(1);
-      if (letters.includes("f")) force = true;
-      if (letters.includes("d")) del = true;
-      if (letters.includes("n")) dry = true;
-      if (letters.endsWith("o")) k++;
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j];
+        if (ch === "o") { if (j === a.length - 1) k++; break; }
+        if (ch === "f") force = true;
+        else if (ch === "d") del = true;
+        else if (ch === "n") dry = true;
+      }
       continue;
     }
     pos.push(a);
@@ -144,20 +146,21 @@ function pushFindings(args, base, out, ctx) {
   let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag };
   const refs = pos.slice(1);
-  let implicit = refs.length === 0 && !all && !tags;
+  let implicit = refs.length === 0 && !all && !tags, ambiguousRef = all;
   const branches = [], branchSources = {};
   let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   for (const r of refs) {
     if (r.startsWith("+")) force = true;
     const spec = r.replace(/^\+/, "");
-    if (spec === ":") { ambiguousRepo = true; needsCurrentBranch = true; implicit = true; continue; }
+    if (spec === ":") { ambiguousRepo = true; ambiguousRef = true; needsCurrentBranch = true; implicit = true; continue; }
     const idx = spec.lastIndexOf(":");
     const src = idx >= 0 ? spec.slice(0, idx) : spec;
     const dst = idx >= 0 ? spec.slice(idx + 1) : spec;
-    if (/^(refs\/heads\/)?(main|master)$/.test(dst)) out.push({ rule: "push-main", ...base, detail: del ? `delete ${dst}` : `push to ${dst}` });
+    if (/^(?:(?:refs\/)?heads\/)?(main|master)$/.test(dst)) out.push({ rule: "push-main", ...base, detail: del ? `delete ${dst}` : `push to ${dst}` });
     else if (dst === "HEAD" || dst === "@") implicit = true;
     if (!del && !spec.startsWith(":") && !dst.startsWith("refs/tags/")) {
-      const branch = dst.replace(/^refs\/heads\//, "");
+      if (/[$\`*?\[\\]/.test(dst) || dst.startsWith("-")) { ambiguousRef = true; continue; }
+      const branch = dst.replace(/^(?:refs\/)?heads\//, "");
       if (branch === "HEAD" || branch === "@" || branch === "") {
         needsCurrentBranch = true;
         if (src) branchSources.HEAD = src;
@@ -170,8 +173,8 @@ function pushFindings(args, base, out, ctx) {
   if (force) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
   if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null });
-  if (!del && (branches.length > 0 || needsCurrentBranch)) {
-    out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo });
+  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) {
+    out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo, ambiguousRef });
   }
 }
 

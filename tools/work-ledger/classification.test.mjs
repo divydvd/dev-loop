@@ -172,6 +172,20 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(tagToHead[0].needsCurrentBranch, true);
   assert.equal(tagToHead[0].branchSources.HEAD, "v1.2.3");
 
+  // SJ-1: attached -o<val>, negated flags, --recurse-submodules <mode>, heads/ shorthand, and ambiguousRef
+  assert.deepEqual(pushBranch("git push -onotify=false origin feat")[0]?.branches, ["feat"], "-onotify must not trigger -n dry-run");
+  assert.deepEqual(pushBranch("git push -odraft origin feat")[0]?.branches, ["feat"], "-odraft must not trigger -d delete");
+  assert.equal(pushBranch("git push -oo origin feat")[0]?.remote, "origin", "-oo must not consume remote arg");
+  assert.deepEqual(pushBranch("git push -n --no-dry-run origin feat")[0]?.branches, ["feat"], "--no-dry-run clears -n");
+  assert.deepEqual(pushBranch("git push -d --no-delete origin feat")[0]?.branches, ["feat"], "--no-delete clears -d");
+  assert.equal(pushBranch("git push --tags --no-tags origin")[0]?.needsCurrentBranch, true, "--no-tags clears --tags");
+  assert.equal(pushBranch("git push --recurse-submodules check origin feat")[0]?.remote, "origin", "--recurse-submodules <mode> takes value");
+  assert.deepEqual(pushBranch("git push origin HEAD:heads/feat")[0]?.branches, ["feat"], "heads/ shorthand normalized");
+  assert.equal(classify("git push origin HEAD:heads/main", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"), true, "heads/main hits push-main");
+  assert.equal(pushBranch('git push origin "$BR"')[0]?.ambiguousRef, true, "shell-expanded dst sets ambiguousRef");
+  assert.equal(pushBranch("git push origin 'refs/heads/fea*:refs/heads/fea*'")[0]?.ambiguousRef, true, "glob dst sets ambiguousRef");
+  assert.equal(pushBranch("git push --all origin")[0]?.ambiguousRef, true, "--all sets ambiguousRef");
+
   for (const skipped of [
     "git push --dry-run origin feat",
     "git push -n origin feat",

@@ -46,7 +46,7 @@ const processed = new Set();
 let ready = Promise.resolve();
 let approvalWork = Promise.resolve();
 let outageChain = Promise.resolve();
-const postQueue = new Map();
+const postQueue = new Map(), grantLeases = new Map();
 const blockedStops = new Set();
 const outageTimers = new Map();
 const clearOutageTimer = (sid) => { const e = outageTimers.get(sid); if (e) { clearTimeout(e.timer); outageTimers.delete(sid); } };
@@ -126,8 +126,8 @@ function remember(keys, posts) {
   for (const k of keys) if (k) postQueue.set(k, { posts, at: now });
   while (postQueue.size > 200) postQueue.delete(postQueue.keys().next().value);
 }
-function takePosts(cmd) {
-  const v = postQueue.get(cmd);
+function takePosts(id, cmd) {
+  const v = (id && postQueue.get(`id:${id}`)) || postQueue.get(cmd);
   if (!v) return null;
   for (const [k, x] of postQueue) if (x === v) postQueue.delete(k);
   return v.posts;
@@ -135,45 +135,57 @@ function takePosts(cmd) {
 
 async function preToolUse(input, inv) {
   ackHydratedOutage();
-  cwdNow = input.workingDirectory || input.cwd || cwdNow;
-  if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: cwdNow });
+  const callCwd = input.workingDirectory || input.cwd || cwdNow;
+  cwdNow = callCwd;
+  if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: callCwd });
   await waitFor(approvalWork, 10000);
   const calls = Array.isArray(input.toolCalls)
-    ? input.toolCalls.map((c) => ({ toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
-    : [{ toolName: input.toolName, args: parseArgs(input.toolArgs) }];
+    ? input.toolCalls.map((c) => ({ toolCallId: c.id ?? c.toolCallId ?? null, toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
+    : [{ toolCallId: input.toolCallId ?? input.id ?? null, toolName: input.toolName, args: parseArgs(input.toolArgs) }];
   const data = ledger.read();
   const globalPause = ledger.isDisabled();
   const sid = inv?.sessionId || input.sessionId || mySessionId();
-  const claimedGrantIds = new Set(), pushRoundGrants = new Map(), pendingPosts = [];
+  const now0 = Date.now(), batchClaimed = new Set(), pushRoundGrants = new Map(), pendingPosts = [];
+  for (const [id, exp] of grantLeases) if (exp <= now0) grantLeases.delete(id);
+  const denyPre = (reason) => { for (const id of batchClaimed) grantLeases.delete(id); return { permissionDecision: "deny", permissionDecisionReason: reason }; };
+  const claimedGrantIds = {
+    has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()),
+    add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 120000); },
+  };
   let singleModified = null;
   for (const call of calls) {
     let res;
     try {
-      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants });
+      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
       let text = String(call.toolName || "");
       try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; }
-      catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return { permissionDecision: "deny", permissionDecisionReason: `${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.` }; }
-      if (RISKY.test(text)) return { permissionDecision: "deny", permissionDecisionReason: `${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.` };
+      catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); }
+      if (RISKY.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`);
       continue;
     }
     for (const n of res.notes) ledger.history({ type: "note", sessionId: sid, note: n });
     if (res.deny) {
       if (res.pending.length) { try { ledger.update((d) => res.pending.forEach((p) => addPending(d, p))); } catch (e) { ledger.error(`pending: ${e?.message || e}`); } }
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason: res.deny, command: String(call.args.command ?? "").slice(0, 400) });
-      return { permissionDecision: "deny", permissionDecisionReason: res.deny };
+      return denyPre(res.deny);
     }
     if (res.localMaven && Array.isArray(input.toolCalls)) {
       const reason = `${TAG} Run verified local Maven as one separate bash call so the shared Gradle lock wrapper can be applied.`;
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
-      return { permissionDecision: "deny", permissionDecisionReason: reason };
+      return denyPre(reason);
     }
     const original = String(call.args.command ?? "");
-    if (res.post.length) pendingPosts.push([[original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    const keys = [call.toolCallId ? `id:${call.toolCallId}` : null, original, res.modifiedArgs?.command];
+    if (res.post.length) pendingPosts.push([keys, res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    else if (call.toolName === "bash") pendingPosts.push([keys, null]);
     if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
   }
-  for (const [keys, items] of pendingPosts) remember(keys, items);
+  for (const [keys, items] of pendingPosts) {
+    if (items) remember(keys, items);
+    else for (const k of keys) if (k) postQueue.delete(k);
+  }
   if (singleModified) {
     ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
     return { modifiedArgs: singleModified.modifiedArgs };
@@ -183,34 +195,36 @@ async function preToolUse(input, inv) {
 
 async function postToolUse(input) {
   if (input.toolName !== "bash") return undefined;
+  const postCwd = input.workingDirectory || input.cwd || cwdNow;
   const args = parseArgs(input.toolArgs), cmd = String(args.command ?? "");
-  const posts = takePosts(cmd);
+  const posts = takePosts(input.toolCallId ?? input.id, cmd);
   if (!posts) {
     const code = exitCodeOf(String(input.toolResult?.textResultForLlm ?? ""));
-    if ((code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(cwdNow);
+    if ((code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
     return undefined;
   }
   const text = String(input.toolResult?.textResultForLlm ?? "");
   const code = exitCodeOf(text);
   const at = new Date().toISOString();
   for (const p of posts) {
-    if (p.kind === "review" || p.kind === "review-push" || p.kind === "review-upgrade") {
-      if (code === null || code === 0) {
-        let post = p;
-        if (!post.sha && p.cwd) {
-          const ref = p.srcRef || "HEAD";
-          const rev = (await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null);
-          if (rev) post = { ...post, sha: rev };
-        }
-        if (!post.sha && (p.kind === "review-push" || p.kind === "review-upgrade")) {
-          const h = await lookups.prHead(p.repo, p.pr);
-          post = { ...post, sha: h?.sha || (p.kind === "review-push" ? "unknown" : null) };
-        }
-        ledger.update((d) => applyReviewPost(d, post, code, at));
-      } else if (p.kind === "review-push" && p.remoteSha) {
-        const h = await lookups.prHead(p.repo, p.pr);
-        if (h?.sha && !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at));
+    if (p.grantId) grantLeases.delete(p.grantId);
+    if (p.kind === "review-push") {
+      const h = await lookups.prHead(p.repo, p.pr);
+      if (h?.sha) {
+        if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at));
+      } else if (code === null || code === 0) {
+        const ref = p.srcRef || "HEAD";
+        const sha = p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || "unknown";
+        ledger.update((d) => applyReviewPost(d, { ...p, sha }, code, at));
       }
+    } else if ((p.kind === "review" || p.kind === "review-upgrade") && (code === null || code === 0)) {
+      let sha = p.sha;
+      if (!sha && p.cwd) {
+        const ref = p.srcRef || "HEAD";
+        sha = (await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null);
+      }
+      if (!sha && p.kind === "review-upgrade") sha = (await lookups.prHead(p.repo, p.pr))?.sha || null;
+      ledger.update((d) => applyReviewPost(d, { ...p, sha }, code, at));
     } else if (p.kind === "merge" && (code === null || code === 0)) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
