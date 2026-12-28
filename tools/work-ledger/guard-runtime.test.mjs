@@ -95,6 +95,14 @@ test("branch push checks effective push remote and fails closed on multi-destina
   assert.equal(pureNonGhBare.deny, null);
   const pureNonGhExplicit = await decide({ toolName: "bash", args: { command: "git push origin topic" }, cwd: dir, sessionId: "s1" }, makeDeps());
   assert.equal(pureNonGhExplicit.deny, null);
+
+  // 4. Single-destination credentialed GitHub remote allows pushes below cap (new branch) and blocks at cap (topic)
+  git("remote", "set-url", "origin", "https://x-access-token:tok@GitHub.com/example/project.git/");
+  git("remote", "set-url", "--push", "origin", "https://x-access-token:tok@GitHub.com/example/project.git/");
+  const credNewBranch = await decide({ toolName: "bash", args: { command: "git push origin fresh-branch" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.equal(credNewBranch.deny, null, "credentialed single-URL GitHub remote must allow new branch push");
+  const credAtCap = await decide({ toolName: "bash", args: { command: "git push origin topic" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.match(credAtCap.deny || "", /#42 already had 3 Copilot review rounds/);
 });
 
 test("symlink plus parent traversal cannot transfer a pause through lexical path normalization", async (t) => {

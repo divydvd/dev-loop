@@ -35,7 +35,7 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
 const branch = args[2];
-if (branch === "open-feat") {
+if (branch === "open-feat" || branch === "42") {
   process.stdout.write(JSON.stringify({
     number: 42,
     headRefOid: "abcdef1234567890abcdef1234567890abcdef12",
@@ -74,6 +74,15 @@ process.exit(1);
   assert.equal(ok.pr?.copilotRounds, 2);
   const seenArgs = JSON.parse(fs.readFileSync(argsFile, "utf8"));
   assert.deepEqual(seenArgs, ["pr", "view", "open-feat", "-R", "example/project", "--json", "number,headRefOid,state,headRefName,url,reviews"]);
+
+  // prHead also populates copilotRounds and copilotReviews from reviews JSON
+  const headInfo = await lookups.prHead("example/project", "open-feat");
+  assert.equal(headInfo?.copilotRounds, 2);
+  assert.equal(headInfo?.copilotReviews?.length, 2);
+
+  // Numeric branch name "42" must not collide with PR #42 whose headRefName is "open-feat"
+  assert.deepEqual(await lookups.prPushState("example/project", "42", dir), { status: "none", pr: null });
+  assert.equal(await lookups.prForBranch("example/project", "42", dir), null);
 
   assert.deepEqual(await lookups.prPushState("example/project", "no-pr", dir), { status: "none", pr: null });
   assert.deepEqual(await lookups.prPushState("example/project", "graphql-miss", dir), { status: "none", pr: null });
@@ -193,7 +202,7 @@ test("one review-again grant covers one push plus at most one explicit @copilot 
   f.addGrant("g1");
 
   const doublePush = await f.call("git push origin feat && git push origin feat");
-  assert.match(doublePush.deny || "", /#42 already had 3 Copilot review rounds/);
+  assert.match(doublePush.deny || "", /A second git push for #42 in the same command is not allowed/);
 
   const doubleReview = await f.call("git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot && gh pr edit 42 -R example/project --add-reviewer @copilot");
   assert.ok(doubleReview.deny);
@@ -313,4 +322,68 @@ test("seeded 50-step state machine preserves extra-round grant invariants across
     assert.ok(extraPushesSucceeded <= grantsIssued, `step ${step}: extra pushes cannot exceed issued grants`);
   }
 });
+
+test("review-cap edge cases: onReview counts GitHub auto-reviews, port/ssh.github.com URLs enforce cap, and compound duplicate push denies with 2 grants", async () => {
+  // 1. After 3 automatic push reviews (0 ledger entries), explicit --add-reviewer @copilot is blocked
+  const fAuto = makePushFixture({ ghRounds: 3, localSha: "4".repeat(40), prSha: "4".repeat(40) });
+  fAuto.deps.lookups.prHead = async (repo, pr) => ({
+    repo,
+    pr,
+    number: pr,
+    sha: "4".repeat(40),
+    state: "OPEN",
+    copilotRounds: 3,
+    copilotReviews: [
+      { sha: "1".repeat(40), state: "COMMENTED" },
+      { sha: "2".repeat(40), state: "COMMENTED" },
+      { sha: "3".repeat(40), state: "COMMENTED" },
+    ],
+  });
+  const blockedReview = await fAuto.call("gh pr edit 42 -R example/project --add-reviewer @copilot");
+  assert.match(blockedReview.deny || "", /#42 already had 3 Copilot review rounds/);
+
+  // 2. If GitHub already auto-reviewed the pushed commit (copilotReviews includes head), pushUpgrade does not allow a duplicate review
+  fAuto.data.units["example/project#42"] = {
+    repo: "example/project",
+    pr: 42,
+    reviews: [{ sha: "4".repeat(40), at: new Date(NOW).toISOString(), sessionId: "s1", via: "push", requested: false }],
+  };
+  fAuto.deps.lookups.prHead = async (repo, pr) => ({
+    repo,
+    pr,
+    number: pr,
+    sha: "4".repeat(40),
+    state: "OPEN",
+    copilotRounds: 4,
+    copilotReviews: [
+      { sha: "1".repeat(40), state: "COMMENTED" },
+      { sha: "2".repeat(40), state: "COMMENTED" },
+      { sha: "3".repeat(40), state: "COMMENTED" },
+      { sha: "4".repeat(40), state: "COMMENTED" },
+    ],
+  });
+  const dupAutoReview = await fAuto.call("gh pr edit 42 -R example/project --add-reviewer @copilot");
+  assert.match(dupAutoReview.deny || "", /already requested for #42/);
+
+  // 3. Port, ssh.github.com, git+ssh://, and malformed github.com literal URLs enforce cap or fail closed
+  const fUrls = makePushFixture({ ghRounds: 3 });
+  for (const url of [
+    "ssh://git@ssh.github.com:443/example/project.git",
+    "ssh://git@github.com:22/example/project.git",
+    "https://github.com:443/example/project.git",
+    "git+ssh://git@github.com/example/project.git",
+    "https://github.com/unparseable-single-segment",
+  ]) {
+    const r = await fUrls.call(`git push ${url} feat`);
+    assert.ok(r.deny, `expected literal GitHub URL to block: ${url}`);
+  }
+
+  // 4. Compound duplicate push is denied even when 2 unconsumed grants exist
+  const fTwo = makePushFixture({ ghRounds: 3 });
+  fTwo.addGrant("g1");
+  fTwo.addGrant("g2");
+  const dupWithTwoGrants = await fTwo.call("git push origin feat && git push origin feat");
+  assert.ok(dupWithTwoGrants.deny, "second push in same command must be denied even with two grants");
+});
+
 
