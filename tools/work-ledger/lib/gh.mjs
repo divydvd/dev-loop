@@ -57,7 +57,7 @@ function existingDir(d) {
 const COPILOT_REVIEWER_RE = /^copilot-pull-request-reviewer(?:\[bot\])?$/i;
 const NO_PR_RE = /no pull requests found|could not resolve to a PullRequest/i;
 const GH_REMOTE_PARSE_RE = /^(?:(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/(?:[^/@\s]+@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[^/@\s]+@)?(?:ssh\.)?github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
-const GH_HOST_MENTION_RE = /(?:^|[@./:])github\.com(?:[:/]|$)/i;
+const GH_HOST_MENTION_RE = /(?:^|[@./:])github\.com\.?(?:[:/?#]|$)/i;
 
 export function parseGithubRemoteUrl(url) {
   const s = typeof url === "string" ? url.trim() : "";

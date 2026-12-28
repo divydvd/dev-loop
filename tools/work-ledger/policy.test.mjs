@@ -105,7 +105,15 @@ function makePushFixture({ ghRounds = 3, state = "OPEN", status = "ok", localSha
       if (remote === "upstream") return "example/upstream";
       return null;
     },
-    prHead: async (repo, pr) => ({ repo, pr, number: pr, sha: prSha, state }),
+    prHead: async (repo, pr) => ({
+      repo,
+      pr,
+      number: pr,
+      sha: prSha,
+      state,
+      copilotRounds: ghRounds,
+      copilotReviews: Array.from({ length: ghRounds }, (_, i) => ({ sha: String(i + 1).repeat(40), state: "COMMENTED" })),
+    }),
     prPushState: async (repo, branch) => {
       prCalls.push({ repo, branch });
       if (status !== "ok") return { status, pr: null };
@@ -372,6 +380,7 @@ test("review-cap edge cases: onReview counts GitHub auto-reviews, port/ssh.githu
     "ssh://git@github.com:22/example/project.git",
     "https://github.com:443/example/project.git",
     "git+ssh://git@github.com/example/project.git",
+    "git@github.com.:example/project.git",
     "https://github.com/unparseable-single-segment",
   ]) {
     const r = await fUrls.call(`git push ${url} feat`);

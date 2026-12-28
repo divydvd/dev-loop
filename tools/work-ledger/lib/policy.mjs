@@ -289,7 +289,8 @@ async function onReview(f, ctx, res) {
   const ghReviews = Array.isArray(info.copilotReviews) ? info.copilotReviews : [];
   const ghAtHead = ghReviews.some((x) => x?.sha && sameSha(x.sha, head));
   const shared = ctx.pushRoundGrants.get(prKey);
-  if (shared && !shared.reviewShared && !ghAtHead) {
+  const ghAtShared = shared ? ghReviews.some((x) => x?.sha && sameSha(x.sha, shared.sha)) : false;
+  if (shared && !shared.reviewShared && !ghAtShared) {
     shared.reviewShared = true;
     ctx.requestedPrs.add(prKey);
     res.post.push({ kind: "review-upgrade", repo: r, pr, sha: shared.sha });
