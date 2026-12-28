@@ -46,7 +46,7 @@ const processed = new Set();
 let ready = Promise.resolve();
 let approvalWork = Promise.resolve();
 let outageChain = Promise.resolve();
-const postQueue = new Map(), grantLeases = new Map();
+const postQueue = [], shellPosts = new Map(), grantLeases = new Map();
 const blockedStops = new Set();
 const outageTimers = new Map();
 const clearOutageTimer = (sid) => { const e = outageTimers.get(sid); if (e) { clearTimeout(e.timer); outageTimers.delete(sid); } };
@@ -120,24 +120,22 @@ async function runOutageCheck(rawErr, workingDir) {
 }
 const queueOutageCheck = (rawErr, workingDir) => { outageChain = outageChain.then(() => runOutageCheck(rawErr, workingDir)).catch((err) => ledger.error(`outage: ${err?.stack || err}`)); return outageChain; };
 
-function remember(keys, posts) {
-  const now = Date.now();
-  for (const [k, v] of postQueue) if (now - v.at > 2 * 3600000) postQueue.delete(k);
-  for (const k of keys) if (k) postQueue.set(k, { posts, at: now });
-  while (postQueue.size > 200) postQueue.delete(postQueue.keys().next().value);
+function remember(id, cmds, posts) {
+  const now = Date.now(), ks = new Set(cmds.filter(Boolean));
+  for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (!posts && !id && !postQueue[i].id && [...ks].some((k) => postQueue[i].ks.has(k)))) postQueue.splice(i, 1);
+  if (posts && postQueue.push({ id: id || null, ks, posts, at: now }) > 200) postQueue.shift();
 }
 function takePosts(id, cmd) {
-  const v = (id && postQueue.get(`id:${id}`)) || postQueue.get(cmd);
-  if (!v) return null;
-  for (const [k, x] of postQueue) if (x === v) postQueue.delete(k);
-  return v.posts;
+  let idx = id ? postQueue.findIndex((e) => e.id === id) : -1;
+  if (idx < 0) idx = postQueue.findIndex((e) => (!id || !e.id) && e.ks.has(cmd));
+  return idx >= 0 ? postQueue.splice(idx, 1)[0].posts : null;
 }
 
 async function preToolUse(input, inv) {
   ackHydratedOutage();
-  const callCwd = input.workingDirectory || input.cwd || cwdNow;
-  cwdNow = callCwd;
-  if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: callCwd });
+  cwdNow = input.workingDirectory || input.cwd || cwdNow;
+  if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: cwdNow });
+  const callCwd = cwdNow;
   await waitFor(approvalWork, 10000);
   const calls = Array.isArray(input.toolCalls)
     ? input.toolCalls.map((c) => ({ toolCallId: c.id ?? c.toolCallId ?? null, toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
@@ -145,18 +143,15 @@ async function preToolUse(input, inv) {
   const data = ledger.read();
   const globalPause = ledger.isDisabled();
   const sid = inv?.sessionId || input.sessionId || mySessionId();
-  const now0 = Date.now(), batchClaimed = new Set(), pushRoundGrants = new Map(), pendingPosts = [];
+  const now0 = Date.now(), batchClaimed = new Set(), pushRoundGrants = new Map(), upgradedReviews = new Set(), requestedPrs = new Set(), newReviewPrs = new Set(), pendingPosts = [];
   for (const [id, exp] of grantLeases) if (exp <= now0) grantLeases.delete(id);
   const denyPre = (reason) => { for (const id of batchClaimed) grantLeases.delete(id); return { permissionDecision: "deny", permissionDecisionReason: reason }; };
-  const claimedGrantIds = {
-    has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()),
-    add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 120000); },
-  };
+  const claimedGrantIds = { has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()), add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 660000); } };
   let singleModified = null;
   for (const call of calls) {
     let res;
     try {
-      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants });
+      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
       let text = String(call.toolName || "");
@@ -177,15 +172,11 @@ async function preToolUse(input, inv) {
       return denyPre(reason);
     }
     const original = String(call.args.command ?? "");
-    const keys = [call.toolCallId ? `id:${call.toolCallId}` : null, original, res.modifiedArgs?.command];
-    if (res.post.length) pendingPosts.push([keys, res.post.map((p) => ({ ...p, sessionId: sid }))]);
-    else if (call.toolName === "bash") pendingPosts.push([keys, null]);
+    if (res.post.length) pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    else if (call.toolName === "bash") pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], null]);
     if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
   }
-  for (const [keys, items] of pendingPosts) {
-    if (items) remember(keys, items);
-    else for (const k of keys) if (k) postQueue.delete(k);
-  }
+  for (const [id, cmds, items] of pendingPosts) remember(id, cmds, items);
   if (singleModified) {
     ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
     return { modifiedArgs: singleModified.modifiedArgs };
@@ -194,37 +185,37 @@ async function preToolUse(input, inv) {
 }
 
 async function postToolUse(input) {
-  if (input.toolName !== "bash") return undefined;
-  const postCwd = input.workingDirectory || input.cwd || cwdNow;
-  const args = parseArgs(input.toolArgs), cmd = String(args.command ?? "");
-  const posts = takePosts(input.toolCallId ?? input.id, cmd);
-  if (!posts) {
-    const code = exitCodeOf(String(input.toolResult?.textResultForLlm ?? ""));
-    if ((code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
+  const tool = String(input.toolName || "");
+  if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
+  const postCwd = input.workingDirectory || input.cwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
+  const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text);
+  if (tool === "stop_bash") {
+    const held = shId ? shellPosts.get(shId) : null;
+    if (held) { shellPosts.delete(shId); for (const p of held) if (p.grantId) grantLeases.delete(p.grantId); }
     return undefined;
   }
-  const text = String(input.toolResult?.textResultForLlm ?? "");
-  const code = exitCodeOf(text);
-  const at = new Date().toISOString();
+  const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, cmd) : (shId ? shellPosts.get(shId) || null : null);
+  if (!posts) {
+    if (tool === "bash" && (code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
+    return undefined;
+  }
+  const runningSh = code === null ? (text.match(/<shellId:\s*([^\s>]+)/)?.[1] || (tool === "read_bash" ? shId : null)) : null;
+  if (runningSh) { shellPosts.set(runningSh, posts); for (const p of posts) if (p.grantId) grantLeases.set(p.grantId, Date.now() + 660000); return undefined; }
+  if (tool === "read_bash" && shId) shellPosts.delete(shId);
+  const at = new Date().toISOString(), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
   for (const p of posts) {
     if (p.grantId) grantLeases.delete(p.grantId);
     if (p.kind === "review-push") {
       const h = await lookups.prHead(p.repo, p.pr);
-      if (h?.sha) {
-        if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at));
-      } else if (code === null || code === 0) {
-        const ref = p.srcRef || "HEAD";
-        const sha = p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || "unknown";
-        ledger.update((d) => applyReviewPost(d, { ...p, sha }, code, at));
-      }
-    } else if ((p.kind === "review" || p.kind === "review-upgrade") && (code === null || code === 0)) {
-      let sha = p.sha;
-      if (!sha && p.cwd) {
-        const ref = p.srcRef || "HEAD";
-        sha = (await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null);
-      }
-      if (!sha && p.kind === "review-upgrade") sha = (await lookups.prHead(p.repo, p.pr))?.sha || null;
+      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
+      else if (code === null || code === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, code, at)); }
+    } else if (p.kind === "review-upgrade" && (code === null || code === 0)) {
+      const h = await lookups.prHead(p.repo, p.pr);
+      if (h?.sha && (p.sha ? !sameSha(h.sha, p.sha) : (p.remoteSha && sameSha(h.sha, p.remoteSha)))) continue;
+      const sha = h?.sha || (await localSha(p));
       ledger.update((d) => applyReviewPost(d, { ...p, sha }, code, at));
+    } else if (p.kind === "review" && (code === null || code === 0)) {
+      ledger.update((d) => applyReviewPost(d, p, code, at));
     } else if (p.kind === "merge" && (code === null || code === 0)) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
@@ -247,7 +238,7 @@ async function postToolUse(input) {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
     }
   }
-  await checkOutageProgress(cwdNow);
+  await checkOutageProgress(postCwd);
   return undefined;
 }
 

@@ -292,44 +292,31 @@ async function onReview(f, ctx, res) {
   const reviews = findUnit(deps.data, r, pr)?.reviews || [], shared = ctx.pushRoundGrants.get(prKey);
   const ghAtShared = shared?.sha ? (shared.grantId ? (!(shared.remoteSha && sameSha(shared.sha, shared.remoteSha)) && ghReviews.some((x) => x?.sha && sameSha(x.sha, shared.sha))) : [...ghReviews, ...reviews].some((x) => x?.sha && sameSha(x.sha, shared.sha))) : false;
   if (shared && !shared.reviewShared && !ghAtShared) {
-    shared.reviewShared = true;
-    ctx.requestedPrs.add(prKey);
-    const upg = shared.sha ? { kind: "review-upgrade", repo: r, pr, sha: shared.sha } : { kind: "review-upgrade", repo: r, pr, sha: null, cwd: shared.cwd, srcRef: shared.srcRef };
-    if (shared.grantId) upg.grantId = shared.grantId;
-    res.post.push(upg);
+    shared.reviewShared = true; ctx.requestedPrs.add(prKey);
+    res.post.push({ kind: "review-upgrade", repo: r, pr, sha: shared.sha || null, remoteSha: shared.remoteSha, ...(shared.sha ? {} : { cwd: shared.cwd, srcRef: shared.srcRef }), ...(shared.grantId ? { grantId: shared.grantId } : {}) });
     return res;
   }
   const upgradeKey = `${prKey}@${String(head).toLowerCase()}`;
   if (!ghAtHead && !ctx.upgradedReviews.has(upgradeKey) && !ctx.requestedPrs.has(prKey) && reviews.find((x) => sameSha(x.sha, head) && x.via === "push" && !x.requested)) {
-    ctx.upgradedReviews.add(upgradeKey);
-    ctx.requestedPrs.add(prKey);
-    res.post.push({ kind: "review-upgrade", repo: r, pr, sha: head });
-    return res;
+    ctx.upgradedReviews.add(upgradeKey); ctx.requestedPrs.add(prKey); res.post.push({ kind: "review-upgrade", repo: r, pr, sha: head }); return res;
   }
   const atHead = reviews.filter((x) => sameSha(x.sha, head));
   const uniqueShas = new Set([...reviews, ...ghReviews].map((x) => x?.sha?.toLowerCase()).filter((s) => typeof s === "string" && /^[0-9a-f]{40}$/i.test(s)));
   const totalRounds = Math.max(reviews.length, shared?.rounds ?? 0, Number(info.copilotRounds ?? 0), uniqueShas.size);
-  const grant = approvalsFor(deps.data, deps.now, (a) => a.kind === "review" && a.pr === pr && sameRepo(a.repo, r) && !ctx.claimedGrantIds.has(a.id))[0];
-  const cap = deps.config.reviewCap ?? 3;
-  const pending = { kind: "review", sessionId, repo: r, pr, sha: head };
+  const cap = deps.config.reviewCap ?? 3, pending = { kind: "review", sessionId, repo: r, pr, sha: head };
   const paused = (!!ctx.deps.globalPause || !!f.repo) && await guardPaused("review-limit", f, ctx, res, r);
-  if (!paused && !grant && (atHead.length || ghAtHead || ctx.requestedPrs.has(prKey))) return deny(res, `A Copilot review was already requested for #${pr} at head ${short(head)}. Wait for it, fix its findings in a new commit, then request again. For an extra review of the same commit, ask the owner to type "review again #${pr}".`, pending);
-  if (!paused && !grant && totalRounds >= cap) return deny(res, `#${pr} already had ${totalRounds} Copilot review rounds (cap ${cap}). Fix the open findings yourself and report to the owner. For one more round, ask the owner to type "review again #${pr}".`, pending);
-  if (!paused && grant) ctx.claimedGrantIds.add(grant.id);
-  ctx.requestedPrs.add(prKey);
-  res.post.push({ kind: "review", repo: r, pr, sha: head, grantId: paused ? null : (grant?.id || null) });
+  const dup = Boolean(atHead.length || ghAtHead || ctx.requestedPrs.has(prKey)), needGrant = !paused && (dup || totalRounds >= cap);
+  const grant = needGrant ? approvalsFor(deps.data, deps.now, (a) => a.kind === "review" && a.pr === pr && sameRepo(a.repo, r) && !ctx.claimedGrantIds.has(a.id))[0] : null;
+  if (needGrant && !grant && dup) return deny(res, `A Copilot review was already requested for #${pr} at head ${short(head)}. Wait for it, fix its findings in a new commit, then request again. For an extra review of the same commit, ask the owner to type "review again #${pr}".`, pending);
+  if (needGrant && !grant) return deny(res, `#${pr} already had ${totalRounds} Copilot review rounds (cap ${cap}). Fix the open findings yourself and report to the owner. For one more round, ask the owner to type "review again #${pr}".`, pending);
+  if (grant) ctx.claimedGrantIds.add(grant.id);
+  ctx.requestedPrs.add(prKey); ctx.newReviewPrs.add(prKey);
+  res.post.push({ kind: "review", repo: r, pr, sha: head, grantId: grant?.id || null });
   return res;
 }
 
-async function lookupPushState(deps, repo, branch, dir) {
-  if (typeof deps.lookups?.prPushState === "function") return deps.lookups.prPushState(repo, branch, dir);
-  const pr = typeof deps.lookups?.prForBranch === "function" ? await deps.lookups.prForBranch(repo, branch, dir) : null;
-  return pr ? { status: "ok", pr } : { status: "none", pr: null };
-}
-
 async function onPushBranch(f, ctx, res) {
-  const { deps, cwd, sessionId } = ctx;
-  const dir = f.cwd === undefined ? cwd : f.cwd;
+  const { deps, cwd, sessionId } = ctx, dir = f.cwd === undefined ? cwd : f.cwd;
   const branches = (f.branches || []).filter((b) => b && !/^(main|master)$/i.test(b));
   let curBranch = null, unknownBranch = false;
   if (f.needsCurrentBranch) {
@@ -339,11 +326,8 @@ async function onPushBranch(f, ctx, res) {
   }
   if (!branches.length && !unknownBranch && !f.ambiguousRef) return res;
   if (!f.remote && !dir) return (await guardPaused("review-limit", f, ctx, res)) ? res : deny(res, "Cannot verify the working directory for git push, so the Copilot review-round check stays blocked (fail closed).");
-
-  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin";
-  const fEff = { ...f, remote: effRemote };
+  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin", fEff = { ...f, remote: effRemote };
   if (f.ambiguousRepo) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the target GitHub repository for git push, so the Copilot review-round check stays blocked (fail closed). Push through a configured named remote without repository overrides.");
-
   const parsedUrl = parseGithubRemoteUrl(effRemote);
   let repo = parsedUrl.repo;
   if (!repo && (parsedUrl.mentionsGithub || effRemote.startsWith("-"))) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Cannot verify the target GitHub repository for "${effRemote}", so git push stays blocked (fail closed).`);
@@ -358,10 +342,9 @@ async function onPushBranch(f, ctx, res) {
   }
   if (f.ambiguousRef) return (await guardPaused("review-limit", fEff, ctx, res, repo)) ? res : deny(res, `Cannot verify exact destination branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch name.`);
   if (unknownBranch) return !deps.lookups?.prPushState && !deps.lookups?.prForBranch ? res : ((await guardPaused("review-limit", fEff, ctx, res, repo)) ? res : deny(res, `Cannot read the current branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch refspec, for example git push origin HEAD:<branch>.`));
-
   const cap = deps.config.reviewCap ?? 3;
   for (const branch of branches) {
-    const state = await lookupPushState(deps, repo, branch, dir);
+    const state = typeof deps.lookups?.prPushState === "function" ? await deps.lookups.prPushState(repo, branch, dir) : ((pr) => (pr ? { status: "ok", pr } : { status: "none", pr: null }))(await deps.lookups?.prForBranch?.(repo, branch, dir));
     if (!state || state.status === "none") continue;
     if (state.status === "error" || !state.pr) {
       if (await guardPaused("review-limit", fEff, ctx, res, repo)) continue;
@@ -371,8 +354,8 @@ async function onPushBranch(f, ctx, res) {
     if (info.state && info.state !== "OPEN") continue;
     const pr = info.pr ?? info.number, r = info.repo || repo, ghReviews = Array.isArray(info.copilotReviews) ? info.copilotReviews : [];
     const ghRounds = Number.isInteger(info.copilotRounds) ? info.copilotRounds : ghReviews.length, ledgerReviews = findUnit(deps.data, r, pr)?.reviews || [];
-    const uniqueShas = new Set([...ledgerReviews, ...ghReviews].map((x) => x?.sha?.toLowerCase()).filter((s) => typeof s === "string" && /^[0-9a-f]{40}$/i.test(s)));
-    const rounds = Math.max(ghRounds, ledgerReviews.length, uniqueShas.size), prKey = `${String(r).toLowerCase()}#${pr}`;
+    const uniqueShas = new Set([...ledgerReviews, ...ghReviews].map((x) => x?.sha?.toLowerCase()).filter((s) => typeof s === "string" && /^[0-9a-f]{40}$/i.test(s))), prKey = `${String(r).toLowerCase()}#${pr}`;
+    const rounds = Math.max(ghRounds, ledgerReviews.length, uniqueShas.size) + (ctx.newReviewPrs.has(prKey) ? 1 : 0);
     if (await guardPaused("review-limit", fEff, ctx, res, r)) continue;
     if (ctx.pushRoundGrants.has(prKey)) return deny(res, `A second git push for #${pr} in the same command is not allowed. Push once per review round.`);
     const srcRef = f.branchSources?.[branch] || f.branchSources?.HEAD || "HEAD";
@@ -458,17 +441,7 @@ export async function decide(call, deps) {
   const args = call.args && typeof call.args === "object" ? call.args : {};
   const cwd = call.cwd || null;
   const dirs = deps.protectedDirs || [];
-  const ctx = {
-    deps,
-    cwd,
-    sessionId: call.sessionId || null,
-    args,
-    command: String(args.command ?? ""),
-    claimedGrantIds: deps.claimedGrantIds || new Set(),
-    pushRoundGrants: deps.pushRoundGrants || new Map(),
-    upgradedReviews: new Set(),
-    requestedPrs: new Set(),
-  };
+  const ctx = { deps, cwd, sessionId: call.sessionId || null, args, command: String(args.command ?? ""), claimedGrantIds: deps.claimedGrantIds || new Set(), pushRoundGrants: deps.pushRoundGrants || new Map(), upgradedReviews: deps.upgradedReviews || new Set(), requestedPrs: deps.requestedPrs || new Set(), newReviewPrs: deps.newReviewPrs || new Set() };
 
   if (/^(write_bash|write_shell|write_powershell|send_input)$/i.test(toolName) && typeof args.input === "string") {
     const text = args.input.replace(/\{(enter|tab|up|down|left|right|backspace)\}/gi, "\n");
@@ -575,13 +548,9 @@ export function applyReviewPost(data, p, code, at = new Date().toISOString()) {
   if ((code !== null && code !== 0) || !["review", "review-push", "review-upgrade"].includes(p.kind)) return false;
   if (p.kind !== "review" && (!p.sha || (p.kind === "review-push" && p.remoteSha && sameSha(p.sha, p.remoteSha)))) return false;
   const u = findUnit(data, p.repo, p.pr) || ensureUnit(data, p.repo, p.pr);
-  if (p.kind === "review") u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
-  else if (p.kind === "review-push") u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId, via: "push", requested: false });
-  else {
-    const hit = u.reviews.findLast((x) => x.via === "push" && sameSha(x.sha, p.sha) && !x.requested);
-    if (hit) hit.requested = true;
-    else u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
-  }
+  const hit = p.kind === "review-upgrade" ? u.reviews.findLast((x) => x.via === "push" && sameSha(x.sha, p.sha) && !x.requested) : null;
+  if (hit) hit.requested = true;
+  else u.reviews.push(p.kind === "review-push" ? { sha: p.sha, at, sessionId: p.sessionId, via: "push", requested: false } : { sha: p.sha, at, sessionId: p.sessionId });
   u.updatedAt = at;
   const g = p.grantId ? data.approvals.find((a) => a.id === p.grantId) : null;
   if (g && (p.kind !== "review-upgrade" || !g.usedAt)) g.usedAt = at;

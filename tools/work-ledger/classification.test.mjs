@@ -200,5 +200,32 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   ]) {
     assert.deepEqual(pushBranch(skipped), [], skipped);
   }
+
+  // SJ2-1: abbreviated long options match Git parse-options
+  const abbrForceMain = classify("git push -n --no-dry --force origin main", { cwd: "/repo" }).findings.map((f) => f.rule);
+  assert.deepEqual(abbrForceMain, ["push-main", "force-push", "push-branch"]);
+  const pushOptSub = pushBranch("git push --push-opt ci.skip --recurse-sub check origin feat");
+  assert.equal(pushOptSub.length, 1);
+  assert.equal(pushOptSub[0].remote, "origin");
+  assert.deepEqual(pushOptSub[0].branches, ["feat"]);
+  assert.equal(pushOptSub[0].ambiguousRepo, false);
+  assert.equal(pushOptSub[0].ambiguousRef, false);
+  assert.equal(pushBranch("git push --rep=https://github.com/o/r.git feat")[0].ambiguousRepo, true);
+
+  // SJ2-2: dash-prefixed branch after stripping refs/heads/ or heads/ marks ambiguousRef; parsePrRef("-w") is unknown
+  assert.equal(pushBranch("git push origin 'HEAD:refs/heads/--jq=.'")[0].ambiguousRef, true);
+  assert.deepEqual(pushBranch("git push origin HEAD:heads/-w")[0].branches, []);
+
+  // SJ2-4: commit-search refspec ':/.:refs/heads/feat' is classified as push-branch
+  const searchSpec = classify("git push origin ':/.:refs/heads/feat'", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.deepEqual(searchSpec?.branches, ["feat"]);
+  assert.equal(searchSpec?.branchSources?.feat, ":/.");
+
+  // SJ2-5: subshell cd, GIT_DIR=, and env -C mark unknownRepo/ambiguousRepo while $(git rev-parse HEAD) stays false
+  assert.equal(pushBranch("(cd /non-github && true) && git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("GIT_DIR=/other/.git git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("env -C /other git push origin feat")[0].ambiguousRepo, true);
+  assert.equal(pushBranch("git push origin $(git rev-parse HEAD):feat")[0].ambiguousRepo, false);
 });
+
 
