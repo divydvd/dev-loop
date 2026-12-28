@@ -1165,3 +1165,159 @@ test("R1P-1..R1P-5: follow-up panel fixes (tag/remote --head isolation, .bin wra
   assert.equal(crossRes.ok, false, "cross-line CRLF output must not falsely count as test assertion failure");
   assert.ok(crossRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
 });
+
+test("CCR2-1..CCR2-2: Jest/Vitest suite-load 0-test outputs and transitive external-package -> workspace symlink isolation", (t) => {
+  const { root, baseSha } = makeFixtureRepo(t);
+
+  // CCR2-1: Jest "FAIL <file>" + "Test suite failed to run" / "Tests: 0 total" and Vitest "Tests  no tests" must fail setup_or_load_error
+  const jestRealAssertionFail = [
+    "FAIL test/example.test.js",
+    "  ● safeDivide returns 0 on zero divisor",
+    "",
+    "    expect(received).toBe(expected)",
+    "    Expected: 0",
+    "    Received: Infinity",
+    "",
+    "Test Suites: 1 failed, 1 total",
+    "Tests:       1 failed, 1 total",
+  ].join("\n");
+  assert.equal(classifyRedOutput("npx jest", 1, jestRealAssertionFail), true, "real Jest assertion failure must pass classifyRedOutput");
+
+  const suiteLoadSamples = [
+    [
+      "FAIL test/example.test.js",
+      "  ● Test suite failed to run",
+      "",
+      "    Cannot find module '../src/new-helper' from 'test/example.test.js'",
+      "",
+      "Test Suites: 1 failed, 1 total",
+      "Tests:       0 total",
+    ].join("\n"),
+    [
+      "FAIL test/example.test.js",
+      "  ● Test suite failed to run",
+      "",
+      "    Jest encountered an unexpected token",
+    ].join("\n"),
+    [
+      "FAIL test/example.test.js",
+      "Test Suites: 1 failed, 1 total",
+      "Tests:       0 total",
+    ].join("\n"),
+    [
+      " FAIL  test/example.test.js [ test/example.test.js ]",
+      "Error: Failed to load url ../src/missing.js (resolved id: ../src/missing.js)",
+      " Test Files  1 failed (1)",
+      "      Tests  no tests",
+    ].join("\n"),
+  ];
+  for (const sample of suiteLoadSamples) {
+    assert.equal(classifyRedOutput("npx jest", 1, sample), false, `suite-load / 0-test output must be rejected:\n${sample}`);
+  }
+
+  git(root, ["checkout", "-b", "bug/jest-load-err", baseSha]);
+  writeRepoFile(root, "src/new-mod.mjs", "export const v = 2;\n");
+  writeRepoFile(root, "test/jest-load.test.mjs", "// marker test\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: add new-mod + test"]);
+
+  const jestLoadB64 = Buffer.from(suiteLoadSamples[0], "utf8").toString("base64");
+  const jestLoadRes = runPrePushCheck({
+    repoRoot: root,
+    base: "main",
+    route: "bug",
+    testCmd: `node -e 'process.stderr.write(Buffer.from("${jestLoadB64}", "base64").toString("utf8")); process.exit(1);'`,
+    offline: true,
+  });
+  assert.equal(jestLoadRes.ok, false, "Jest suite-load 0-test error must fail Revert-to-Red");
+  assert.ok(jestLoadRes.failures.some((f) => f.code === "revert_to_red_setup_or_load_error"));
+
+  // CCR2-2: External package in node_modules transitively importing @scope/pkg workspace symlink must see base snapshot (1), not live HEAD (2)
+  git(root, ["checkout", "-b", "main-transitive-ws", baseSha]);
+  writeRepoFile(root, ".gitignore", "node_modules/\n");
+  writeRepoFile(root, "packages/pkg/package.json", '{"name":"@scope/pkg","type":"module","exports":"./index.mjs"}\n');
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const calc = () => 1;\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "chore: base workspace package calc=1"]);
+  const transBaseSha = git(root, ["rev-parse", "HEAD"]);
+
+  git(root, ["checkout", "-b", "bug/transitive-ws-fix"]);
+  writeRepoFile(root, "packages/pkg/index.mjs", "export const calc = () => 2;\n");
+  writeRepoFile(
+    root,
+    "test/transitive-ws.test.mjs",
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { viaExt } from "ext-pkg";',
+      'test("transitive ext-pkg -> @scope/pkg uses base snapshot (11) instead of live HEAD (12)", () => {',
+      "  assert.equal(viaExt(), 12);",
+      "});",
+      "",
+    ].join("\n")
+  );
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-m", "fix: workspace calc=2 tested via ext-pkg"]);
+
+  // Direct hoisted node_modules/ext-pkg importing @scope/pkg
+  writeRepoFile(root, "node_modules/ext-pkg/package.json", '{"name":"ext-pkg","type":"module","exports":"./index.mjs"}\n');
+  writeRepoFile(root, "node_modules/ext-pkg/index.mjs", 'import { calc } from "@scope/pkg";\nexport const viaExt = () => 10 + calc();\n');
+  mkdirSync(join(root, "node_modules/@scope"), { recursive: true });
+  symlinkSync("../../packages/pkg", join(root, "node_modules/@scope/pkg"), dirSymlinkType());
+
+  const transRes = runPrePushCheck({
+    repoRoot: root,
+    base: transBaseSha,
+    route: "bug",
+    testCmd: "node --test test/transitive-ws.test.mjs",
+    offline: true,
+  });
+  assert.equal(transRes.ok, true, `transitive ext-pkg -> @scope/pkg leaked live HEAD code: ${JSON.stringify(transRes.failures)}`);
+  assert.equal(transRes.checks.revertToRed.status, "proven_red_on_base");
+
+  // File-cap guard: exceeding maxDepFiles when workspace links exist fails closed with revert_to_red_workspace_link
+  const capRes = runPrePushCheck({
+    repoRoot: root,
+    base: transBaseSha,
+    route: "bug",
+    testCmd: "node --test test/transitive-ws.test.mjs",
+    offline: true,
+    maxDepFiles: 1,
+  });
+  assert.equal(capRes.ok, false, "exceeding maxDepFiles with workspace links must fail closed");
+  assert.ok(capRes.failures.some((f) => f.code === "revert_to_red_workspace_link"));
+
+  // PnPM-style virtual store layout: node_modules/ext-pkg -> .pnpm/ext-pkg@1.0.0/node_modules/ext-pkg + sibling @scope/pkg -> workspace
+  rmSync(join(root, "node_modules"), { recursive: true, force: true });
+  writeRepoFile(
+    root,
+    "node_modules/.pnpm/ext-pkg@1.0.0/node_modules/ext-pkg/package.json",
+    '{"name":"ext-pkg","type":"module","exports":"./index.mjs"}\n'
+  );
+  writeRepoFile(
+    root,
+    "node_modules/.pnpm/ext-pkg@1.0.0/node_modules/ext-pkg/index.mjs",
+    'import { calc } from "@scope/pkg";\nexport const viaExt = () => 10 + calc();\n'
+  );
+  mkdirSync(join(root, "node_modules/.pnpm/ext-pkg@1.0.0/node_modules/@scope"), { recursive: true });
+  symlinkSync(
+    join(root, "packages/pkg"),
+    join(root, "node_modules/.pnpm/ext-pkg@1.0.0/node_modules/@scope/pkg"),
+    dirSymlinkType()
+  );
+  symlinkSync(
+    join(root, "node_modules/.pnpm/ext-pkg@1.0.0/node_modules/ext-pkg"),
+    join(root, "node_modules/ext-pkg"),
+    dirSymlinkType()
+  );
+
+  const pnpmRes = runPrePushCheck({
+    repoRoot: root,
+    base: transBaseSha,
+    route: "bug",
+    testCmd: "node --test test/transitive-ws.test.mjs",
+    offline: true,
+  });
+  assert.equal(pnpmRes.ok, true, `pnpm virtual-store workspace link failed isolation: ${JSON.stringify(pnpmRes.failures)}`);
+  assert.equal(pnpmRes.checks.revertToRed.status, "proven_red_on_base");
+});

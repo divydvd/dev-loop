@@ -15,13 +15,13 @@ const SHA_EVIDENCE_RE = /(?:\b(?:passed|failed|tested)\s+at\s+(?:`?[0-9a-f]{7,40
 const SETUP_OR_LOAD_ERR_RE = new RegExp([
   "Error \\[(?:ERR_MODULE_NOT_FOUND|ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_LOAD_ESMODULE|ERR_UNKNOWN_FILE_EXTENSION)\\]",
   "\\bcode:[ \\t]*['\"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)['\"]",
-  "^[ \\t]*Error: Cannot find (?:module|package) ['\"]",
+  "^[ \\t]*(?:Error:[ \\t]+)?Cannot find (?:module|package) ['\"]",
   "^[ \\t]*(?:E[ \\t]+)?SyntaxError:",
-  "Failed to resolve import ['\"]|^Could not find ['\"]",
+  "Failed to (?:resolve import|load url) ['\"]?|^Could not find ['\"]",
   "^[ \\t]*at TestHook\\.run\\b|^[ \\t]*(?:error:[ \\t]*)?'test failed'[ \\t]*$",
   "^[ \\t]*TypeError(?:[ \\t]*\\[Error\\])?: [^\\n]*is not a function[ \\t]*\\n[ \\t]*at [^\\n]*(?:\\.(?:test|spec)\\.[A-Za-z0-9]+|[/\\\\](?:test|tests|__tests__)[/\\\\])",
   "^[ \\t]*(?:E[ \\t]+)?(?:ImportError|ModuleNotFoundError):|^[ \\t]*(?:E[ \\t]+)?AttributeError: module ['\"][^\\n]+['\"] has no attribute ['\"]",
-  "^(?:ERROR collecting |collected 0 items\\b|(?:ℹ|#) tests 0\\b)|^[ \\t]*(?:No tests? (?:suite )?found|no test files)\\b",
+  "^(?:ERROR collecting |collected 0 items\\b|(?:ℹ|#) tests 0\\b)|^[ \\t]*(?:(?:●[ \\t]+)?Test suite failed to run[ \\t]*$|Tests:?[ \\t]+(?:0 total|no tests)\\b|(?:Error:[ \\t]*)?(?:No tests? (?:suite )?found|no test files)\\b)",
   "^npm (?:ERR!|error) Missing script:|\\[(?:build|setup) failed\\][ \\t]*$",
   "^error(?:\\[E\\d+\\])?: could not compile\\b|^> Task :(?=[^\\s]*compile)[^\\s]+ FAILED\\b|\\bCOMPILATION ERROR\\b",
   ":\\d+:(?:\\d+:)?[ \\t]*error:[ \\t]*(?:cannot find symbol|Unresolved reference:)|: error CS\\d+:|\\berror TS(?:2304|2305|2307|2339):",
@@ -140,68 +140,74 @@ function prepareSafeSnapshotTarget(wtRoot, relPath, isDelete = false) {
   return resolve(wtRoot, relPath).startsWith(`${wtRoot}${sep}`);
 }
 
-function linkIgnoredDeps(realRoot, absRoot, wtRoot) {
+function linkIgnoredDeps(realRoot, absRoot, wtRoot, maxDepFiles = 10_000) {
   const isInside = (p, dir) => p === dir || p.startsWith(`${dir}${sep}`);
   const normEd = (s) => { let d = s; try { d = decodeURIComponent(s); } catch {} const u = d.replace(/\\+/g, "/"); return process.platform === "win32" ? u.toLowerCase() : u; };
   const rootNeedles = [...new Set([realRoot, absRoot].filter(Boolean).map(normEd))];
+  const linkFail = (msg) => ({ ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `${msg}; pass --skip-revert-to-red <reason>.` });
   for (const depDir of ["node_modules", ".venv", "vendor"]) {
     const srcDep = join(realRoot, depDir), dstDep = join(wtRoot, depDir);
     if (!lstatOrNull(srcDep)?.isDirectory() || lstatOrNull(dstDep)) continue;
     if (spawnSync("git", ["check-ignore", "-q", "--", depDir], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status !== 0) continue;
-    const repoLinks = new Map(), stack = [""];
+    const repoLinks = new Map(), internalLinks = new Map(), externalLinks = new Map(), dirs = [], files = [], stack = [""];
     while (stack.length) {
       const relDir = stack.pop(), absDir = relDir ? join(srcDep, relDir) : srcDep;
       for (const ent of readdirSync(absDir, { withFileTypes: true })) {
         const rel = relDir ? `${relDir}/${ent.name}` : ent.name, full = join(absDir, ent.name);
         if (ent.isSymbolicLink()) {
-          let target = "";
-          try { target = realpathSync(full); } catch { try { target = resolve(dirname(full), readlinkSync(full)); } catch {} }
-          if (target && isInside(target, realRoot) && !isInside(target, srcDep)) repoLinks.set(rel, target);
-        } else if (ent.isDirectory()) stack.push(rel);
-        else if (ent.isFile() && (/\.(?:pth|egg-link)$/i.test(ent.name) || /^(?:__editable__|_editable_impl_).*\.py$/i.test(ent.name) || /^direct_url\.json$/i.test(ent.name))) {
-          const txt = readFileSync(full, "utf8");
-          if (/^direct_url\.json$/i.test(ent.name) && !/"editable"\s*:\s*true/.test(txt)) continue;
-          const nt = normEd(txt);
-          if (rootNeedles.some((n) => nt.includes(n))) return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Ignored ${depDir} contains editable path link (${sanitizeSecretText(rel, 120)}) into live checkout; pass --skip-revert-to-red <reason>.` };
-        }
+          let target = "", exists = true;
+          try { target = realpathSync(full); } catch { exists = false; try { target = resolve(dirname(full), readlinkSync(full)); } catch {} }
+          if (!target) continue;
+          if (isInside(target, srcDep)) { if (exists) internalLinks.set(rel, target); }
+          else if (isInside(target, realRoot)) repoLinks.set(rel, target);
+          else if (exists) externalLinks.set(rel, target);
+        } else if (ent.isDirectory()) { dirs.push(rel); stack.push(rel); }
+        else if (ent.isFile()) {
+          files.push(rel);
+          if (/\.(?:pth|egg-link)$/i.test(ent.name) || /^(?:__editable__|_editable_impl_).*\.py$/i.test(ent.name) || /^direct_url\.json$/i.test(ent.name)) {
+            const txt = readFileSync(full, "utf8");
+            if (/^direct_url\.json$/i.test(ent.name) && !/"editable"\s*:\s*true/.test(txt)) continue;
+            if (rootNeedles.some((n) => normEd(txt).includes(n))) return linkFail(`Ignored ${depDir} contains editable path link (${sanitizeSecretText(rel, 120)}) into live checkout`);
+          }
+        } else return linkFail(`Unsupported special entry (${sanitizeSecretText(rel, 120)}) in ${depDir}`);
       }
     }
     if (!repoLinks.size) { symlinkSync(srcDep, dstDep, dirSymlinkType()); continue; }
-    for (const rel of repoLinks.keys()) {
-      const parts = rel.split("/");
-      if (parts.length > 2 || (parts.length === 2 && !parts[0].startsWith("@") && parts[0] !== ".bin")) {
-        return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Ignored ${depDir} contains nested workspace link (${sanitizeSecretText(rel, 120)}) into live checkout; pass --skip-revert-to-red <reason>.` };
-      }
-    }
-    const linkEntry = (srcEntry, dstEntry, repoTarget, srcIsSymlink, inBin) => {
-      if (inBin && !repoTarget && !srcIsSymlink) { const st = lstatOrNull(srcEntry); if (st?.isFile()) { copyFileSync(srcEntry, dstEntry); chmodSync(dstEntry, st.mode & 0o777); return true; } }
-      const target = repoTarget ? join(wtRoot, relative(realRoot, repoTarget)) : srcEntry;
-      if (repoTarget && !lstatOrNull(target)) return true;
-      let realTarget = target, isDir = false;
-      try { realTarget = realpathSync(target); isDir = statSync(realTarget).isDirectory(); } catch { return true; }
-      if (repoTarget && !isInside(realTarget, wtRoot)) return true;
-      if (isDir) { symlinkSync(realTarget, dstEntry, dirSymlinkType()); return true; }
-      try { symlinkSync(realTarget, dstEntry, "file"); return true; } catch { if (!repoTarget && !srcIsSymlink) { copyFileSync(realTarget, dstEntry); return true; } return false; }
-    };
+    if (depDir !== "node_modules") return linkFail(`Ignored ${depDir} contains workspace link into live checkout`);
+    if (files.length > maxDepFiles) return linkFail(`Ignored ${depDir} has workspace links and exceeds snapshot copy cap (${files.length} > ${maxDepFiles} files)`);
     mkdirSync(dstDep, { recursive: true });
-    for (const ent of readdirSync(srcDep, { withFileTypes: true })) {
-      const prefix = `${ent.name}/`;
-      if (ent.isDirectory() && ((ent.name === ".bin" && depDir === "node_modules") || ((ent.name.startsWith("@") || ent.name === ".bin") && [...repoLinks.keys()].some((k) => k.startsWith(prefix))))) {
-        mkdirSync(join(dstDep, ent.name), { recursive: true });
-        for (const sub of readdirSync(join(srcDep, ent.name), { withFileTypes: true })) {
-          if (!linkEntry(join(srcDep, ent.name, sub.name), join(dstDep, ent.name, sub.name), repoLinks.get(`${ent.name}/${sub.name}`), sub.isSymbolicLink(), ent.name === ".bin")) {
-            return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Cannot rebind file symlink (${sanitizeSecretText(`${ent.name}/${sub.name}`, 120)}) in ${depDir}; pass --skip-revert-to-red <reason>.` };
-          }
-        }
-      } else if (!linkEntry(join(srcDep, ent.name), join(dstDep, ent.name), repoLinks.get(ent.name), ent.isSymbolicLink(), false)) {
-        return { ok: false, code: "revert_to_red_workspace_link", status: "workspace_link", message: `Cannot rebind file symlink (${sanitizeSecretText(ent.name, 120)}) in ${depDir}; pass --skip-revert-to-red <reason>.` };
-      }
+    for (const d of dirs) mkdirSync(join(dstDep, d), { recursive: true });
+    for (const f of files) {
+      const srcFile = join(srcDep, f), dstFile = join(dstDep, f), mode = lstatSync(srcFile).mode & 0o777;
+      copyFileSync(srcFile, dstFile);
+      if (mode & 0o111) chmodSync(dstFile, mode);
+    }
+    const writeLink = (rel, resolvedTarget) => {
+      const dstLink = join(dstDep, rel), isDir = statSync(resolvedTarget).isDirectory();
+      mkdirSync(dirname(dstLink), { recursive: true });
+      if (isDir) { symlinkSync(resolvedTarget, dstLink, dirSymlinkType()); return true; }
+      try { symlinkSync(resolvedTarget, dstLink, "file"); return true; } catch { return false; }
+    };
+    for (const [rel, repoTarget] of repoLinks) {
+      const snapTarget = join(wtRoot, relative(realRoot, repoTarget));
+      if (!lstatOrNull(snapTarget)) continue;
+      let realSnap = "";
+      try { realSnap = realpathSync(snapTarget); } catch { continue; }
+      if (!isInside(realSnap, wtRoot) || !writeLink(rel, realSnap)) return linkFail(`Cannot isolate workspace link (${sanitizeSecretText(rel, 120)}) in ${depDir}`);
+    }
+    for (const [rel, intTarget] of internalLinks) {
+      const snapInt = join(dstDep, relative(srcDep, intTarget));
+      if (!lstatOrNull(snapInt)) continue;
+      if (!writeLink(rel, snapInt)) return linkFail(`Cannot rebind internal link (${sanitizeSecretText(rel, 120)}) in ${depDir}`);
+    }
+    for (const [rel, extTarget] of externalLinks) {
+      if (statSync(extTarget).isDirectory() || !writeLink(rel, extTarget)) return linkFail(`Cannot isolate external link (${sanitizeSecretText(rel, 120)}) in ${depDir}`);
     }
   }
   return { ok: true };
 }
 
-function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs }) {
+function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs, maxDepFiles }) {
   if (skipRevertToRed !== null && skipRevertToRed !== undefined) {
     const reason = String(skipRevertToRed).trim(); if (!reason) throw badArg("--skip-revert-to-red requires a non-empty reason.");
     return { ok: true, status: "skipped_with_reason", reason: sanitizeSecretText(reason, 240) };
@@ -241,7 +247,7 @@ function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testC
       const info = treeInfo.get(item.path); if (!info?.oid) return { ok: false, code: "revert_to_red_unsafe_path", status: "unsafe_path", message: `Missing git blob for test path: ${sanitizeSecretText(item.path, 160)}` };
       mkdirSync(dirname(absTarget), { recursive: true }); writeFileSync(absTarget, runGit(realRoot, ["cat-file", "blob", info.oid], null)); chmodSync(absTarget, info.mode === "100755" ? 0o755 : 0o644);
     }
-    const depRes = linkIgnoredDeps(realRoot, absRoot, wtRoot);
+    const depRes = linkIgnoredDeps(realRoot, absRoot, wtRoot, maxDepFiles);
     if (!depRes.ok) return depRes;
     const [shBin, shArgs] = process.platform === "win32" ? ["cmd.exe", ["/d", "/s", "/c", cmd]] : ["/bin/sh", ["-c", cmd]];
     const res = spawnSync(shBin, shArgs, { cwd: wtRoot, env: cleanSubprocEnv(), shell: false, detached: process.platform !== "win32", timeout: timeoutMs, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
@@ -256,10 +262,11 @@ function runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testC
   }
 }
 
-export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = "HEAD", route, testCmd = null, skipRevertToRed = null, repo = null, pr = null, offline = false, ownerExtraRound = false, timeoutMs = 60_000, ghBin = "gh" } = {}) {
+export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = "HEAD", route, testCmd = null, skipRevertToRed = null, repo = null, pr = null, offline = false, ownerExtraRound = false, timeoutMs = 60_000, maxDepFiles = 10_000, ghBin = "gh" } = {}) {
   if (!repoRoot || !existsSync(repoRoot)) throw badArg(`Repository root does not exist: ${repoRoot}`);
   if (!VALID_ROUTES.has(route)) throw badArg(`Invalid or missing --route (${route}): expected feature|bug|refactor|trivial.`);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw badArg(`Invalid --timeout-ms: ${timeoutMs}`);
+  if (!Number.isSafeInteger(maxDepFiles) || maxDepFiles <= 0) throw badArg(`Invalid maxDepFiles: ${maxDepFiles}`);
   if (repo !== null && (typeof repo !== "string" || repo.startsWith("-") || !/^[\w.-]+\/[\w.-]+$/.test(repo))) throw badArg(`Invalid --repo: ${repo}`);
   if (pr !== null && !/^[1-9]\d*$/.test(String(pr))) throw badArg(`Invalid --pr: ${pr}`);
   const absRoot = resolve(repoRoot), realRoot = realpathSync(absRoot), cleanHead = validateRef(head, "--head"), headSha = resolveCommit(realRoot, cleanHead, "--head");
@@ -282,7 +289,7 @@ export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = 
   if (!sizeOk) failures.push({ code: "size_budget_exceeded", message: `Route "${route}" exceeded production line budget (prodLinesChanged=${ms.prodLinesChanged}, moved=${ms.movedProdLines}, nonMoved=${ms.nonMovedProdLines}).` });
   const reviewRounds = checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin });
   if (!reviewRounds.ok) failures.push({ code: reviewRounds.code, message: reviewRounds.message });
-  const revertToRed = runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs });
+  const revertToRed = runRevertToRed({ realRoot, absRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs, maxDepFiles });
   if (!revertToRed.ok) failures.push({ code: revertToRed.code, message: revertToRed.message });
   return { ok: failures.length === 0, route, base: resolvedBaseRef, mergeBaseSha, headSha, checks: { cleanWorktree, shaChase, sizeBudget, reviewRounds, revertToRed }, failures };
 }
