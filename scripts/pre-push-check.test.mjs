@@ -548,17 +548,25 @@ if (mode === "echo_target") {
     process.stderr.write("expected cleanHead target feature/other-head, got " + target + "\\n");
     process.exit(1);
   }
-  process.stdout.write(JSON.stringify({ number: 15, state: "OPEN", headRefName: "feature/other-head", reviews: [] }));
+  process.stdout.write(JSON.stringify({ number: 15, state: "OPEN", headRefName: "feature/other-head", headRefOid: process.env.FAKE_GH_PR_OID || "", reviews: [] }));
+  process.exit(0);
+}
+if (mode === "detached_pr") {
+  process.stdout.write(JSON.stringify({ number: 16, state: "OPEN", headRefName: "feature/clean-branch", headRefOid: process.env.FAKE_GH_PR_OID || "", reviews: [] }));
   process.exit(0);
 }`
   );
-  t.after(() => delete process.env.FAKE_GH_PR_MODE);
+  t.after(() => {
+    delete process.env.FAKE_GH_PR_MODE;
+    delete process.env.FAKE_GH_PR_OID;
+  });
   for (const badMode of ["not_found", "closed", "wrong_branch", "missing_head_ref"]) {
     process.env.FAKE_GH_PR_MODE = badMode;
     const prRes = runPrePushCheck({ repoRoot: root, base: "main", route: "feature", pr: 12, ghBin: ghPrCheck });
     assert.equal(prRes.ok, false, `explicit --pr mode=${badMode} must fail closed`);
     assert.ok(prRes.failures.some((f) => f.code === "review_lookup_failed"));
   }
+  const cleanHeadSha = git(root, ["rev-parse", "HEAD"]);
   git(root, ["branch", "feature/other-head", "HEAD"]);
   process.env.FAKE_GH_PR_MODE = "echo_target";
   const headTargetRes = runPrePushCheck({
@@ -569,6 +577,27 @@ if (mode === "echo_target") {
     ghBin: ghPrCheck,
   });
   assert.equal(headTargetRes.ok, true, JSON.stringify(headTargetRes.failures));
+
+  // Detached HEAD (--head <sha>) with explicit --pr: valid branch OID passes, baseSha or non-hex OID fails closed
+  process.env.FAKE_GH_PR_MODE = "detached_pr";
+  process.env.FAKE_GH_PR_OID = cleanHeadSha;
+  assert.equal(
+    runPrePushCheck({ repoRoot: root, base: "main", head: cleanHeadSha, route: "feature", pr: 16, ghBin: ghPrCheck }).ok,
+    true
+  );
+  for (const badOid of [baseSha, "main"]) {
+    process.env.FAKE_GH_PR_OID = badOid;
+    const badDetached = runPrePushCheck({
+      repoRoot: root,
+      base: "main",
+      head: cleanHeadSha,
+      route: "feature",
+      pr: 16,
+      ghBin: ghPrCheck,
+    });
+    assert.equal(badDetached.ok, false, `detached --pr with headRefOid=${badOid} must fail closed`);
+    assert.ok(badDetached.failures.some((f) => f.code === "review_lookup_failed"));
+  }
 
   // SJ-3: Bug diff that ONLY deletes test/old.test.mjs must fail missing_bug_regression_test
   git(root, ["checkout", "-B", "bug/delete-only", baseSha]);
@@ -631,37 +660,62 @@ if (mode === "echo_target") {
   });
   assert.equal(vendorRes.ok, true, `tracked vendor/ leaked into base worktree: ${JSON.stringify(vendorRes.failures)}`);
 
+  // POSIX git tree with drive-prefixed test path C:/tests/bad.test.mjs triggers revert_to_red_unsafe_path
+  if (process.platform !== "win32") {
+    git(root, ["checkout", "-B", "bug/drive-prefix-path", baseSha]);
+    writeRepoFile(root, "src/calc.mjs", "export const divide = () => 1;\n");
+    writeRepoFile(root, "C:/tests/bad.test.mjs", "export default 1;\n");
+    git(root, ["add", "-A"]);
+    git(root, ["commit", "-m", "test: add drive-prefixed path"]);
+    const driveRes = runPrePushCheck({
+      repoRoot: root,
+      base: "main",
+      route: "bug",
+      testCmd: "node --test",
+      offline: true,
+    });
+    assert.equal(driveRes.ok, false);
+    assert.ok(driveRes.failures.some((f) => f.code === "revert_to_red_unsafe_path"));
+    git(root, ["checkout", "bug/tracked-vendor"]);
+  }
+
+  const waitForDeadPid = (pid, maxMs = 1500) => {
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+      Atomics.wait(sleepBuf, 0, 0, 25);
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+    return false;
+  };
+
   // SJ-7: Timeout kills detached child process group so background child workers do not survive
   const pidFile = join(mkdtempSync(join(tmpdir(), "dev-loop-pgid-")), "child.pid");
   t.after(() => rmSync(dirname(pidFile), { recursive: true, force: true }));
-  const spawnBgCmd = `${JSON.stringify(process.execPath)} -e 'const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);'`;
+  const spawnBgCmd = `sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(pidFile)}; wait`;
   const pgTimeoutRes = runPrePushCheck({
     repoRoot: root,
     base: "main",
     route: "bug",
     testCmd: spawnBgCmd,
-    timeoutMs: 500,
+    timeoutMs: 1200,
     offline: true,
   });
   assert.equal(pgTimeoutRes.ok, false);
   const childPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
   assert.ok(Number.isSafeInteger(childPid) && childPid > 0, "expected child PID file to be written");
-  let childAlive = true;
-  try {
-    process.kill(childPid, 0);
-  } catch {
-    childAlive = false;
-  }
-  if (childAlive) {
-    try {
-      process.kill(childPid, "SIGKILL");
-    } catch {}
-  }
-  assert.equal(childAlive, false, `grandchild worker PID ${childPid} must be killed on Revert-to-Red timeout`);
+  assert.equal(waitForDeadPid(childPid), true, `grandchild worker PID ${childPid} must be killed on Revert-to-Red timeout`);
 
   // F-3: Even when --test-cmd exits 1 normally (without timeout), detached background child workers are cleaned up
   const exit1PidFile = join(dirname(pidFile), "exit1-child.pid");
-  const spawnExit1Cmd = `${JSON.stringify(process.execPath)} -e 'const { spawn } = require("node:child_process"); const { writeFileSync } = require("node:fs"); const c = spawn("sleep", ["30"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(exit1PidFile)}, String(c.pid)); process.exit(1);'`;
+  const spawnExit1Cmd = `sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(exit1PidFile)}; exit 1`;
   const exit1Res = runPrePushCheck({
     repoRoot: root,
     base: "main",
@@ -671,18 +725,7 @@ if (mode === "echo_target") {
   });
   assert.equal(exit1Res.ok, true);
   const exit1ChildPid = Number.parseInt(readFileSync(exit1PidFile, "utf8").trim(), 10);
-  let exit1ChildAlive = true;
-  try {
-    process.kill(exit1ChildPid, 0);
-  } catch {
-    exit1ChildAlive = false;
-  }
-  if (exit1ChildAlive) {
-    try {
-      process.kill(exit1ChildPid, "SIGKILL");
-    } catch {}
-  }
-  assert.equal(exit1ChildAlive, false, `background child PID ${exit1ChildPid} must be cleaned up after Revert-to-Red exit 1`);
+  assert.equal(waitForDeadPid(exit1ChildPid), true, `background child PID ${exit1ChildPid} must be cleaned up after Revert-to-Red exit 1`);
 
   // SJ-10: Secret token in --skip-revert-to-red and --test-cmd is redacted from output JSON
   const fakeToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";

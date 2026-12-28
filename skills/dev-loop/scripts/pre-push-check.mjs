@@ -73,7 +73,7 @@ function resolveBranchName(realRoot, cleanHead) {
   } catch { return ""; }
 }
 
-function checkReviewRounds({ realRoot, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin }) {
+function checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin }) {
   if (offline) return { ok: true, status: "offline_skipped", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
   const explicitPr = pr !== null && pr !== undefined, branchName = resolveBranchName(realRoot, cleanHead), target = explicitPr ? String(pr) : branchName;
   if (!target) return { ok: true, status: "detached_head_no_pr", copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
@@ -87,7 +87,9 @@ function checkReviewRounds({ realRoot, cleanHead, headSha, repo, pr, offline, ow
   let data; try { data = JSON.parse(res.stdout || "{}"); } catch { return { ok: false, code: "review_lookup_failed", status: "invalid_json", message: "gh pr view returned invalid JSON." }; }
   if (data?.state !== "OPEN") return explicitPr ? { ok: false, code: "review_lookup_failed", status: "pr_not_open", message: `Explicit --pr #${pr} is ${sanitizeSecretText(String(data?.state ?? "not OPEN"), 40)} (expected OPEN).` } : { ok: true, status: "no_open_pr", prNumber: data?.number ?? null, state: data?.state ?? null, copilotRounds: 0, cap: DEFAULT_REVIEW_CAP };
   const prBranch = typeof data?.headRefName === "string" ? data.headRefName.trim() : "", prOid = typeof data?.headRefOid === "string" ? data.headRefOid.trim() : "";
-  if (explicitPr && (!prBranch || (branchName ? prBranch !== branchName : !prOid || spawnSync("git", ["merge-base", "--is-ancestor", prOid, headSha], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status !== 0))) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} head ("${sanitizeSecretText(prBranch || prOid, 120)}") does not match local head ("${sanitizeSecretText(branchName || headSha.slice(0, 7), 120)}").` };
+  const isAnc = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: realRoot, env: cleanSubprocEnv(), shell: false }).status === 0;
+  const detachedOk = /^[0-9a-f]{7,40}$/i.test(prOid) && isAnc(prOid, headSha) && (headSha === mergeBaseSha || !isAnc(prOid, mergeBaseSha));
+  if (explicitPr && (!prBranch || (branchName ? prBranch !== branchName : !detachedOk))) return { ok: false, code: "review_lookup_failed", status: "pr_branch_mismatch", message: `Explicit --pr #${pr} head ("${sanitizeSecretText(prBranch || prOid, 120)}") does not match local head ("${sanitizeSecretText(branchName || headSha.slice(0, 7), 120)}").` };
   const oids = new Set(); let missingOids = 0;
   for (const rev of Array.isArray(data.reviews) ? data.reviews : []) {
     if (!COPILOT_REVIEWER_RE.test(rev?.author?.login ?? "")) continue;
@@ -184,7 +186,7 @@ export function runPrePushCheck({ repoRoot = process.cwd(), base = null, head = 
   const sizeOk = route === "trivial" ? ms.prodLinesChanged === 0 : route === "refactor" ? ms.sizeBudget.withinBudget : ms.sizeBudget.withinStandardBudget;
   const sizeBudget = { ok: sizeOk, prodLinesChanged: ms.prodLinesChanged, movedProdLines: ms.movedProdLines, nonMovedProdLines: ms.nonMovedProdLines, withinStandardBudget: ms.sizeBudget.withinStandardBudget, withinBudget: ms.sizeBudget.withinBudget };
   if (!sizeOk) failures.push({ code: "size_budget_exceeded", message: `Route "${route}" exceeded production line budget (prodLinesChanged=${ms.prodLinesChanged}, moved=${ms.movedProdLines}, nonMoved=${ms.nonMovedProdLines}).` });
-  const reviewRounds = checkReviewRounds({ realRoot, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin });
+  const reviewRounds = checkReviewRounds({ realRoot, mergeBaseSha, cleanHead, headSha, repo, pr, offline, ownerExtraRound, ghBin });
   if (!reviewRounds.ok) failures.push({ code: reviewRounds.code, message: reviewRounds.message });
   const revertToRed = runRevertToRed({ realRoot, mergeBaseSha, headSha, route, testCmd, skipRevertToRed, timeoutMs });
   if (!revertToRed.ok) failures.push({ code: revertToRed.code, message: revertToRed.message });
