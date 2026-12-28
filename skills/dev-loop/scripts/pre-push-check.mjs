@@ -35,7 +35,7 @@ const TEST_ASSERTION_FAIL_RE = new RegExp([
   "^Failed![ \\t]+-[ \\t]+Failed:[ \\t]*[1-9]\\d*|\\bTests run: [1-9]\\d*, Failures: \\d+, Errors: [1-9]\\d*",
   "(?:✘ )?Test run with [1-9]\\d* tests? failed|\\bExecuted [1-9]\\d* tests?, with [1-9]\\d* failures?",
 ].join("|"), "m");
-export const classifyRedOutput = (cmd, status, raw) => { const out = String(raw || "").replace(/\r\n?/g, "\n"); return status !== 0 && !(status >= 2 && status <= 5 && /\bpytest\b/.test(String(cmd || ""))) && !SETUP_OR_LOAD_ERR_RE.test(out) && TEST_ASSERTION_FAIL_RE.test(out); };
+export const classifyRedOutput = (cmd, status, raw) => { const out = String(raw || "").replace(/\r\n?/g, "\n"); return Number.isInteger(status) && status >= 1 && status <= 125 && !(status >= 2 && status <= 5 && /\bpytest\b/.test(String(cmd || ""))) && !SETUP_OR_LOAD_ERR_RE.test(out) && TEST_ASSERTION_FAIL_RE.test(out); };
 const UNSAFE_ENV_RE = /^(?:NODE_|GIT_|LD_|DYLD_|BASH_FUNC_|BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|ZDOTDIR$|PYTHON(?:STARTUP|PATH|INSPECT)$|RUBY(?:OPT|LIB)$|PERL(?:5OPT|5LIB|LIB)$)/i;
 const badArg = (msg) => Object.assign(new Error(msg), { exitCode: 2 }), lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
 const cleanSubprocEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k === "NODE_EXTRA_CA_CERTS" || !UNSAFE_ENV_RE.test(k))), PYTHONDONTWRITEBYTECODE: "1" });

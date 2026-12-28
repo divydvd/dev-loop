@@ -1130,7 +1130,13 @@ test("R1P-1..R1P-5: follow-up panel fixes (tag/remote --head isolation, .bin wra
   for (const badSample of invalidCompileOrZeroOutputs) {
     assert.equal(classifyRedOutput("runner", 1, badSample.replaceAll("\\n", "\n")), false, `expected setup_or_load_error for sample=${badSample}`);
   }
-  assert.equal(classifyRedOutput("pytest -q", 2, "=== FAILURES ===\nAssertionError: boom"), false, "pytest exit 2 must stay setup_or_load_error");
+  assert.equal(classifyRedOutput("pytest -q", 1, "=== FAILURES ===\nAssertionError: boom"), true, "pytest exit 1 must count as valid red failure");
+  for (const pyExit of [2, 3, 4, 5]) {
+    assert.equal(classifyRedOutput("pytest -q", pyExit, "=== FAILURES ===\nAssertionError: boom"), false, `pytest exit ${pyExit} must stay setup_or_load_error`);
+  }
+  for (const badStatus of [0, null, undefined, -1, 126, 127, 137, Number.NaN]) {
+    assert.equal(classifyRedOutput("runner", badStatus, "AssertionError: boom"), false, `non-1..125 status ${badStatus} must return false`);
+  }
 
   // R1P-5 (SP-1 + F-1): Linear O(L) regex runtime on 80 KiB single-line and CRLF blank-line outputs + end-to-end CRLF & cross-line integration
   const advPayload = `${"\r\n".repeat(40000)}${"=".repeat(80000)}X\nFAILED ${"a".repeat(80000)}\nAssertionError: expected red\r\n`;
