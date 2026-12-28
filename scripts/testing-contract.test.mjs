@@ -1067,3 +1067,62 @@ test("M1-T6: SKILL.md, testing.md, host guides, templates, and check.yml wire pr
   assert.match(workflow, /node --test scripts\/pre-push-check\.test\.mjs/);
 });
 
+test("M1-T8: README, application-checks, CHANGELOG 0.5.37, and all 6 manifests document pre-push-check.mjs and Revert-to-Red without local OS paths", () => {
+  const readme = read("README.md");
+  assert.match(readme, /dev-loop pre-push|scripts\/pre-push-check\.mjs/);
+
+  const appChecks = read("docs/reference/application-checks.md");
+  const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+  assert.match(ruleMap, /skills\/dev-loop\/scripts\/pre-push-check\.mjs/);
+  assert.match(ruleMap, /scripts\/pre-push-check\.test\.mjs/);
+  assert.match(ruleMap, /scripts\/dev-loop-cli\.test\.mjs/);
+
+  const prePushDoc = appChecks.split("## Pre-push checks and Revert-to-Red")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(prePushDoc.length > 0, "application-checks.md must include ## Pre-push checks and Revert-to-Red");
+  assert.match(prePushDoc, /### Abstract/);
+  assert.match(prePushDoc, /### Application checks/);
+  assert.match(prePushDoc, /### Conclusion/);
+  for (const id of ["PP-S1", "PP-S2", "PP-S3"]) {
+    assert.match(prePushDoc, new RegExp(`\\b${id}\\b`), `Pre-push section must document ${id}`);
+  }
+
+  const changelog0537 = read("CHANGELOG.md").split("## 0.5.37 (")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(changelog0537.length > 0, "CHANGELOG.md must include ## 0.5.37");
+  assert.match(changelog0537, /pre-push-check\.mjs/);
+  assert.match(changelog0537, /Revert-to-Red/);
+  assert.match(changelog0537, /SHA-chase/);
+
+  const parseSemver = (v) => String(v).split(".").map((n) => Number.parseInt(n, 10));
+  const atLeast0537 = (v) => {
+    const [maj, min, pat] = parseSemver(v);
+    return maj > 0 || (maj === 0 && (min > 5 || (min === 5 && pat >= 37)));
+  };
+  const pkgVer = JSON.parse(read("package.json")).version;
+  assert.ok(atLeast0537(pkgVer), `package.json version ${pkgVer} must be >= 0.5.37`);
+  for (const rel of ["plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json"]) {
+    assert.equal(JSON.parse(read(rel)).version, pkgVer, `${rel} must match package.json version`);
+  }
+  for (const rel of [".github/plugin/marketplace.json", ".claude-plugin/marketplace.json"]) {
+    const mp = JSON.parse(read(rel));
+    assert.equal(mp.metadata?.version, pkgVer, `${rel} metadata.version must match`);
+    assert.equal(mp.plugins?.[0]?.version, pkgVer, `${rel} plugins[0].version must match`);
+  }
+
+  for (const rel of [
+    "README.md",
+    "CHANGELOG.md",
+    "docs/reference/application-checks.md",
+    "docs/superpowers/specs/2026-12-28-speed-and-revert-to-red-design.md",
+    "docs/superpowers/plans/2026-12-28-pre-push-revert-to-red-m1.md",
+    "skills/dev-loop/SKILL.md",
+    "skills/dev-loop/references/testing.md",
+    "skills/dev-loop/scripts/pre-push-check.mjs",
+  ]) {
+    assert.doesNotMatch(
+      read(rel),
+      /\/(?:Users|home|Volumes)\/[A-Za-z0-9][A-Za-z0-9._-]*|C:\\Users\\[A-Za-z0-9][A-Za-z0-9._-]*/,
+      `${rel} must not contain local machine OS paths`,
+    );
+  }
+});
+
