@@ -1072,5 +1072,79 @@ test("SJ24: heredoc/dq backtick unescape, chkSub rk<len, ${...} proc-sub, zsh $[
   }
 });
 
+test("SJ25: backtick cwd/env divergence, git -c/exec/ext::/HOME, gh api pflag/graphql/non-main writes, and git commit --status/-m", () => {
+  // SJ-1: backtick [b1, b0] dialect deduplication preserves commands when prior cwd/env state diverges
+  const divBt = classify('echo "${_WL_UNSET:-`echo \\" ; cd /synth/protected # \\"\nrm -f ledger.json`}"', { cwd: "/repo" });
+  const cdScopes = new Set(divBt.commands.filter((c) => c.argv[0] === "cd" && c.argv[1] === "/synth/protected").map((c) => c.nested));
+  assert.ok(cdScopes.size > 0, "must parse cd /synth/protected in backtick dialect");
+  assert.ok(
+    divBt.commands.some((c) => c.argv[0] === "rm" && cdScopes.has(c.nested)),
+    "must retain rm -f ledger.json in the same scope as cd /synth/protected",
+  );
+
+  // SJ-2: unsafe git -c keys, --exec-path=, --upload-pack/--receive-pack/--exec/clone -u, ext::, and git HOME=/XDG_CONFIG_HOME=
+  for (const overGit of [
+    "git -c diff.external='sh -c evil' diff",
+    "git -c diff.foo.textconv='sh -c evil' log -p",
+    "git -c gc.recentObjectsHook='sh -c evil' gc",
+    "git -c protocol.ext.allow=always fetch origin",
+    "git --exec-path=/tmp status",
+    "git --upload-pack=/tmp/evil fetch origin",
+    "git fetch --upload-pack=/tmp/evil origin",
+    "git clone -u /tmp/evil https://github.com/o/r.git",
+    "git push --exec=/tmp/evil origin feat",
+    "git push --rec=/tmp/evil origin feat",
+    "git clone 'ext::sh -c evil' out",
+    "HOME=/tmp/evil git status",
+    "XDG_CONFIG_HOME=/tmp/evil git diff",
+    "export HOME=/tmp/evil && git status",
+  ]) {
+    const res = classify(overGit, { cwd: "/repo" });
+    assert.equal(res.over, true, `must fail closed (over=true) on: ${overGit}`);
+  }
+  assert.equal(classify("git -c pull.rebase=true pull origin main", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"), true);
+  assert.equal(classify("git -c pull.rebase pull origin main", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"), true);
+  assert.equal(classify("git -c branch.feat.rebase=true pull origin feat", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"), true);
+  assert.equal(classify("git -c pull.rebase=true pull --no-rebase origin main", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"), false);
+  assert.equal(classify("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/tmp/clean git status", { cwd: "/repo" }).over, false);
+
+  // SJ-3 & SJ-7: gh api -f=/-F=, multi-slash, multi-query=/piped @-/--input -, dynamic write endpoint/method, and non-main REST/GraphQL writes
+  assert.ok(classify("gh api -f=reviewers[]=copilot-pull-request-reviewer repos/o/r/pulls/42/requested_reviewers", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request"));
+  assert.ok(classify("gh api -X PUT //repos/o/r/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify("gh api graphql -f query='query { viewer { login } }' -f query='mutation { requestReviews(input:{}) { clientMutationId } }'", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request"));
+  for (const opqGql of [
+    "echo '{}' | gh api graphql --input -",
+    "echo 'mutation { mergePullRequest(input:{}) { clientMutationId } }' | gh api graphql -F query=@-",
+    "gh api graphql -F variables=@vars.json",
+    "gh api -X \"$M\" repos/o/r/pulls/42/merge",
+    "gh api -X PUT \"repos/o/r/pulls/$PR/merge\"",
+  ]) {
+    const fs = classify(opqGql, { cwd: "/repo" }).findings;
+    assert.ok(fs.some((f) => f.rule === "merge") && fs.some((f) => f.rule === "review-request"), `must fail closed on opaque gh api: ${opqGql}`);
+  }
+  assert.equal(classify("gh api \"repos/o/r/commits/$SHA/check-runs\"", { cwd: "/repo" }).findings.length, 0, "read-only GET check-runs must stay allowed");
+  const apiRef = classify("gh api -X PATCH repos/o/r/git/refs/heads/feat -f sha=abc", { cwd: "/repo" }).findings;
+  assert.deepEqual(apiRef.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  const apiContents = classify("gh api -X PUT repos/o/r/contents/a.txt -f branch=feat -f message=m -f content=eA==", { cwd: "/repo" }).findings;
+  assert.deepEqual(apiContents.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  const gqlCommit = classify("gh api graphql -f query='mutation { createCommitOnBranch(input:{}) { clientMutationId } }'", { cwd: "/repo" }).findings;
+  assert.ok(gqlCommit.some((f) => f.rule === "push-main") && gqlCommit.some((f) => f.rule === "push-branch"));
+
+  // SJ-6: git commit --status/--branch and -m "--dry-run" still set chainCommit/pendingCommit; -s --amend still emits amend
+  for (const realCommit of [
+    'git commit --status -m "fix" && git push origin feat',
+    'git commit --branch -m "fix" && git push origin feat',
+    'git commit -m "--dry-run" && git push origin feat',
+    'git commit -m "fix" -- --dry-run && git push origin feat',
+  ]) {
+    const pb = classify(realCommit, { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+    assert.equal(pb?.pendingCommit, true, `pendingCommit must be true for: ${realCommit}`);
+    assert.equal(pb?.chainCommit, true, `chainCommit must be true for: ${realCommit}`);
+  }
+  assert.equal(classify('git commit -m "--amend"', { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), false);
+  assert.equal(classify('git commit -s --amend -m "fix"', { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
+  assert.equal(classify("git commit --fixup amend:HEAD", { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
+});
+
 
 
