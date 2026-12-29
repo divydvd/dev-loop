@@ -742,3 +742,54 @@ test("SJ18: non-BMP normB offsets, bounded brackEnd POSIX classes/depth, line co
   assert.equal(deepRes.over, true);
   assert.ok(deepRes.findings.some((f) => f.rule === "force-push"));
 });
+
+test("SJ19: foldCont quote/heredoc/backtick/brace desync, O(N) runtime, and zsh clobber redirects", () => {
+  for (const cmd of [
+    'echo "${x:-"a\'b"}"; echo \'"\'; # c \\\ngit push --force origin main',
+    'echo `echo \\\\\'`; echo \'"\'; # c \\\ngit push --force origin main',
+    "cat <<$'EOF'\nok\nEOF\n{git push --force origin main}",
+    'cat <<"E\\"OF"\nok\nE"OF\n{git push --force origin main}',
+    "cat <<EOF\nok\nEO\\\nF\n# c \\\ngit push --force origin main\nEOF",
+    "echo $((1 << 2))\n# c \\\ngit push --force origin main",
+    "((1 << 2))\n# c \\\ngit push --force origin main",
+    "&>|/dev/null {git push --force origin main}",
+    "&>>|/dev/null {git push --force origin main}",
+    ">>|/dev/null {git push --force origin main}",
+    ">!/dev/null {git push --force origin main}",
+    ">>!/dev/null {git push --force origin main}",
+    "&>!/dev/null {git push --force origin main}",
+    "&>>!/dev/null {git push --force origin main}",
+    'echo "$(&>|/dev/null case x in x) echo ")" ;; esac)"; git push --force origin main #"',
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const ambig of [
+    'echo ${x:-{a,"}"}; # c \\\ngit push --force origin main',
+    'echo ${x:-{a,"}"}; git push --force origin main',
+    'echo "${x:-{a,b}}"; # c \\\ngit push --force origin main',
+    'echo "$(case a in a)"; # c \\\ngit push --force origin main\n: ";; esac)"',
+    'cat <<$"EOF"\n"\nEOF\n$EOF\n{git push --force origin main}',
+    "cat <<$'\\x45OF'\n\"\nEOF\n{git push --force origin main}",
+  ]) {
+    const res = classify(ambig, { cwd: "/repo" });
+    assert.ok(res.over || res.findings.some((f) => f.rule === "force-push"), `must flag over or force-push in: ${ambig}`);
+  }
+
+  const safeNestedDq = classify('echo "${x:-"a\'b"}" \\\n&& git push origin feat', { cwd: "/repo" });
+  assert.equal(safeNestedDq.over, false);
+  assert.deepEqual(safeNestedDq.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+
+  const safeSqCont = classify('echo "${x:-\'a\\\nb\'}" && git push origin feat', { cwd: "/repo" });
+  assert.equal(safeSqCont.over, false);
+  assert.deepEqual(safeSqCont.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+
+  const t0 = performance.now();
+  const fast = classify('"$(true)" $(true) '.repeat(15) + "\\\necho ok", { cwd: "/repo" });
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 100, `foldCont took ${elapsed.toFixed(1)}ms (expected < 100ms)`);
+  assert.equal(fast.over, false);
+});
+

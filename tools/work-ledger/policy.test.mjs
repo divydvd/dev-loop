@@ -1539,10 +1539,13 @@ setGh({ failHead: false, requested: false });
 await pre("git status");
 assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked push+review when prHead recovers unchanged must preserve grant");
 
-setGh({ failHead: true, requested: true });
+setGh({ failHead: false, requested: true });
 assert.equal(await pre("gh pr edit 42 -R example/project --add-reviewer @copilot || true", { toolCallId: "mr1" }), undefined);
+setGh({ failHead: true, requested: true });
 await post("gh pr edit 42 -R example/project --add-reviewer @copilot || true", "<shellId: 5 completed with exit code 0>", { toolCallId: "mr1" });
-assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked review when wasReq=true must preserve grant");
+setGh({ failHead: false, requested: true });
+await pre("git status");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked review when wasReq=true and review total unchanged must preserve grant");
 setGh({ failHead: false, requested: false });
 
 // 4. CS-2: Failed stop_bash ("session not found") cleans up shellPosts and releases grantLeases when remote did not advance
@@ -3369,3 +3372,137 @@ console.log("sj18b passed");
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj18b passed/);
 });
+
+test("SJ19a: protected-dir checks block zsh clobber redirects and continuation desync bypasses", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (cmd) => Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/Users/me/projects/app", sessionId: "s1" }, pDeps)).deny);
+  for (const cmd of [
+    "echo pwn &>|/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn &>| /Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn &>>|/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >>|/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >>| /Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >!/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >>!/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn &>!/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn &>>!/Users/me/.copilot/work-ledger/ledger.json",
+    "&>|/dev/null {rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    'echo "${x:-"a\'b"}"; echo \'"\'; # c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json',
+    'echo `echo \\\\\'`; echo \'"\'; # c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json',
+    "cat <<$'EOF'\nok\nEOF\n{rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "cat <<EOF\nok\nEO\\\nF\n# c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json\nEOF",
+    "echo $((1 << 2))\n# c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+    'echo ${x:-{a,"}"}; # c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json',
+    'echo "$(case a in a)"; # c \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json\n: ";; esac)"',
+  ]) {
+    assert.equal(await pCheck(cmd), true, `must block protected write in: ${cmd}`);
+  }
+});
+
+test("SJ19b: settlePosts retains review/review-upgrade grant lease across outage when wasReq=true", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const root = path.dirname(new URL(import.meta.url).pathname);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj19b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.invalid"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "T"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "1\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { env: gitEnv });
+  const shaCur = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  const stateFile = path.join(tmp, "gh-state.json"), fakeGh = path.join(tmp, "fake-gh");
+  fs.writeFileSync(stateFile, JSON.stringify({ failHead42: false, head: shaCur, rounds: 3, req: true }));
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "view") {
+  if (st.failHead42 && args[2] === "42") { process.stderr.write("error connecting to api.github.com\\n"); process.exit(1); }
+  process.stdout.write(JSON.stringify({
+    number: 42, headRefOid: st.head, state: "OPEN", headRefName: "feat", url: "https://github.com/example/project/pull/42",
+    reviews: Array.from({ length: st.rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: String(i + 1).repeat(40) } })),
+    reviewRequests: st.req ? [{ login: "copilot-pull-request-reviewer[bot]" }] : [],
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    { mode: 0o755 },
+  );
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import ${JSON.stringify(path.join(root, "extension.mjs"))};
+await new Promise((r) => setTimeout(r, 60));
+let tOff = 0; const origNow = Date.now.bind(Date); Date.now = () => origNow() + tOff;
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const sendOwner = (id, content) => { const p = globalThis.ledgerTestHost.nextLog(); callbacks.get("user.message")({ id, data: { content } }); return p; };
+const setGh = (p) => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")), ...p }));
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+await options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command: "echo init" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+
+await sendOwner("g-rev", "review again #42");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1);
+
+// Case 1: masked review request with wasReq=true enters prHead(42) outage -> grant lease MUST stay locked (even when branch lookup succeeds!)
+const revCmd = "gh pr edit 42 -R example/project --add-reviewer @copilot || true";
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r1", toolArgs: { command: revCmd }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+setGh({ failHead42: true, req: true });
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "r1", toolArgs: { command: revCmd }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 1 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const conc1 = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "p-conc1", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(conc1?.permissionDecision, "deny", "grant lease must stay locked while wasReq=true postToolUse is deferred across outage");
+
+// Recovery past 5s retry cooldown with unchanged copilotReviewTotal (3) -> preserves grant and releases lease
+tOff += 6000;
+setGh({ failHead42: false, req: true, rounds: 3 });
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "st1", toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "unchanged copilotReviewTotal must preserve grant");
+assert.equal((read().units["example/project#42"]?.reviews || []).length, 0);
+
+// Case 2: masked review-upgrade on unchanged remote SHA with wasReq=true enters prHead(42) outage, then recovers with rounds=4 -> consumes grant
+const upgCmd = "(git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true";
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u1", toolArgs: { command: upgCmd }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+setGh({ failHead42: true, req: true });
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "u1", toolArgs: { command: upgCmd }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 2 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const conc2 = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "p-conc2", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(conc2?.permissionDecision, "deny", "review-upgrade with wasReq=true must keep grant lease locked across outage");
+
+tOff += 6000;
+setGh({ failHead42: false, req: true, rounds: 4 });
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "st2", toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "increased copilotReviewTotal after outage must consume grant");
+assert.equal(read().units["example/project#42"].reviews.length, 1, "new Copilot review round must be recorded in ledger");
+assert.equal(read().units["example/project#42"].reviews[0].sha, ${JSON.stringify(shaCur)});
+console.log("sj19b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj19-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 20000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj19b passed/);
+});
+
