@@ -2995,6 +2995,128 @@ console.log("sj15b passed");
   assert.match(run.stdout, /sj15b passed/);
 });
 
+test("SJ16a: decide blocks function/zsh-brace/case-brace protected writes and capped pushes plus ${X:-} dry-run overrides", async () => {
+  const capped = makePushFixture({ ghRounds: 3 });
+  const deps = { ...capped.deps, protectedDirs: ["/protected", "/Users/me/.copilot/work-ledger"] };
+  const blocked = async (command) =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd: "/project", sessionId: "s1" }, deps)).deny);
+
+  for (const cmd of [
+    "function f { rm -rf /protected/ledger.json; }; f",
+    "{ echo pwn } >/protected/ledger.json",
+    ': "$(case x { x) echo ")"; rm -rf /protected/ledger.json ;; })"',
+    "function f { git push origin feat; }; f",
+    "{ git push }",
+    "{ git push origin }",
+    'X=--no-dry-run; git push -n "${X:-}" origin feat',
+  ]) {
+    assert.equal(await blocked(cmd), true, `must deny: ${cmd}`);
+  }
+});
+
+test("SJ16b: settlePosts defers and retries masked or non-zero synchronous bash push when prHead is transiently offline", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj16b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  const ledgerDir = path.join(tmp, "ledger");
+  const stateFile = path.join(tmp, "gh-state.json");
+  const fakeGh = path.join(tmp, "fake-gh");
+  const driver = path.join(tmp, "driver.mjs");
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, XDG_CONFIG_HOME: path.join(homeDir, ".config"), GIT_CONFIG_NOSYSTEM: "1" };
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv, stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.com"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "T"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "1\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { env: gitEnv, stdio: "ignore" });
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  fs.writeFileSync(stateFile, JSON.stringify({ head: "0".repeat(40), offline: false }));
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (st.offline) process.exit(1);
+const a = process.argv.slice(2);
+if (a[0] === "pr" && a[1] === "view") {
+  const revs = ["1", "2", "3"].map((c) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: c.repeat(40) } }));
+  process.stdout.write(JSON.stringify({ number: 42, state: "OPEN", headRefOid: st.head, url: "https://github.com/example/project/pull/42", reviews: revs, reviewRequests: [] }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "u0", data: { content: "start" } });
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b0", toolArgs: { command: "echo hi" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(path.join(ledgerDir, "ledger.json"))}, "utf8"));
+
+let fakeNow = Date.now();
+const origNow = Date.now;
+Date.now = () => fakeNow;
+
+// 1. Masked "(git push origin feat) || true" with transient gh outage during postToolUse holds lease and consumes grant on retry
+callbacks.get("user.message")({ id: "g1", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "m1", toolArgs: { command: "(git push origin feat) || true" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, offline: true }));
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "m1", toolArgs: { command: "(git push origin feat) || true" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 10 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, offline: false }));
+const immediateSecond = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "m2", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(immediateSecond?.permissionDecision, "deny", "grantLease must stay locked while masked push settlement retry is pending");
+fakeNow += 65000;
+const afterRetry = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "m3", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(afterRetry?.permissionDecision, "deny", "second push must stay denied after retry consumes grant");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "grant must be marked used after retry");
+
+// 2. Non-zero "git push origin feat && false" with transient gh outage also holds lease and consumes grant on retry
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), offline: false }));
+callbacks.get("user.message")({ id: "g2", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "nz1", toolArgs: { command: "git push origin feat && false" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, offline: true }));
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "nz1", toolArgs: { command: "git push origin feat && false" }, toolResult: { resultType: "failure", textResultForLlm: "<shellId: 11 completed with exit code 1>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, offline: false }));
+fakeNow += 65000;
+const afterNzRetry = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "nz2", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+Date.now = origNow;
+assert.equal(afterNzRetry?.permissionDecision, "deny");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0);
+console.log("sj16b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj16-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj16b passed/);
+});
+
+
 
 
 

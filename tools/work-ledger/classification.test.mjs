@@ -653,6 +653,36 @@ test("SJ15c: brace-expanded commands preserve heredocs and catch zsh quoted/esca
   assert.equal(rules("A=g; {$A..g}it push --force origin feat").includes("force-push"), true);
 });
 
+test("SJ16a: classify unwraps function/brace/always groups, zsh short-loop case/repeat $N, and ${X:-} dry-run overrides", () => {
+  for (const cmd of [
+    "function f { git push --force origin main; }; f",
+    "function f g { git push --force origin main; }; f",
+    "function { git push --force origin main; }",
+    "{ echo ok } always { git push --force origin main }",
+    '{ echo ok } always { bash -c "git push --force origin main" }',
+    ': "$(N=1; repeat $N case x in x) echo ")"; git push --force origin main ;; esac)"',
+    ': "$(case x { x) echo ")"; git push --force origin main ;; })"',
+    ': "$(case {a} { {a}) echo ")"; git push --force origin main ;; })"',
+    ': "$(case x {(x) echo ")"; git push --force origin main ;; })"',
+    ': "$(case in in in) echo ")"; git push --force origin main ;; esac)"',
+    'X=--no-dry-run; git push -n "${X:-}" origin main',
+  ]) {
+    const rs = classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+    assert.equal(rs.includes("push-main"), true, `expected push-main on: ${cmd}`);
+  }
+  const bare1 = classify("{ git push }", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.equal(bare1?.remote, null);
+  assert.equal(bare1?.barePush, true);
+  const bare2 = classify("{ git push origin }", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.equal(bare2?.remote, "origin");
+  assert.equal(bare2?.barePush, true);
+  const dynDel = classify('OPT=-no-delete; git push --delete "-$OPT" origin feat', { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.deepEqual(dynDel?.branches, ["feat"]);
+  const dynTags = classify('OPT=-no-tags; git push --tags "-$OPT" origin feat', { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.deepEqual(dynTags?.branches, ["feat"]);
+});
+
+
 
 
 
