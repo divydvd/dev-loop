@@ -3116,6 +3116,129 @@ console.log("sj16b passed");
   assert.match(run.stdout, /sj16b passed/);
 });
 
+test("SJ17a: bashTouchesProtected blocks tight zsh brace groups and SHORT_LOOPS while preserving {} and @{u}", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (cmd) => Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/Users/me/projects/app", sessionId: "s1" }, pDeps)).deny);
+  for (const bad of [
+    "{rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "zsh -c '{rm -rf /Users/me/.copilot/work-ledger/ledger.json}'",
+    "zsh -c 'while [[ 1 = 1 ]] { rm -rf /Users/me/.copilot/work-ledger/ledger.json; break }'",
+    "{echo pwn} >/Users/me/.copilot/work-ledger/ledger.json",
+    "{cd /Users/me/.copilot/work-ledger} always {touch x}",
+  ]) {
+    assert.equal(await pCheck(bad), true, `must block protected touch: ${bad}`);
+  }
+  assert.equal(await pCheck("{echo {}}"), false);
+  assert.equal(await pCheck("{echo @{u}}"), false);
+});
+
+test("SJ17b: __retry_* survives >20 local/git bash calls during gh outage without prHead spam and consumes grant once gh recovers", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const root = path.dirname(new URL(import.meta.url).pathname);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj17b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.invalid"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "T"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "1\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { env: gitEnv });
+  const shaNew = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  const shaOld = "3".repeat(40);
+  const stateFile = path.join(tmp, "gh-state.json"), fakeGh = path.join(tmp, "fake-gh");
+  fs.writeFileSync(stateFile, JSON.stringify({ online: true, head: shaOld, rounds: 3, prViewCalls: 0 }));
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "view") {
+  st.prViewCalls = (st.prViewCalls || 0) + 1;
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(st));
+  if (!st.online) { process.stderr.write("error connecting to api.github.com\\n"); process.exit(1); }
+  process.stdout.write(JSON.stringify({
+    number: 42, headRefOid: st.head, state: "OPEN", headRefName: "feat", url: "https://github.com/example/project/pull/42",
+    reviews: Array.from({ length: st.rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: String(i + 1).repeat(40) } })),
+    reviewRequests: [],
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    { mode: 0o755 },
+  );
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import ${JSON.stringify(path.join(root, "extension.mjs"))};
+await new Promise((r) => setTimeout(r, 60));
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const setGh = (p) => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")), ...p }));
+const getGh = () => JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "g1", data: { content: "review again #42" } });
+await options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command: "echo init" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+
+// Push succeeds remotely (head=shaNew), command exits 1 ('git push && false'), while gh is offline
+const p1 = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "p1", toolArgs: { command: "git push origin feat && false" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(p1, undefined);
+setGh({ online: false, head: ${JSON.stringify(shaNew)}, prViewCalls: 0 });
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "p1", toolArgs: { command: "git push origin feat && false" }, toolResult: { resultType: "failure", textResultForLlm: "<shellId: 1 completed with exit code 1>" }, workingDirectory: process.cwd() });
+const afterPostCalls = getGh().prViewCalls;
+
+// 25 local bash calls must NOT spam prHead (0 extra prViewCalls) and must NOT drop __retry_* after 20 calls
+for (let i = 0; i < 25; i++) {
+  await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "loc" + i, toolArgs: { command: "echo local_" + i }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+  await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "loc" + i, toolArgs: { command: "echo local_" + i }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 2 completed with exit code 0>" }, workingDirectory: process.cwd() });
+}
+assert.equal(getGh().prViewCalls, afterPostCalls, "plain local bash calls must not spam prHead during outage");
+
+// Even 25 git status calls during outage must throttle prHead via cooldown and keep __retry_* alive past 20 calls
+for (let i = 0; i < 25; i++) {
+  await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "gs" + i, toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+  await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "gs" + i, toolArgs: { command: "git status" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 3 completed with exit code 0>" }, workingDirectory: process.cwd() });
+}
+assert.ok(getGh().prViewCalls <= afterPostCalls + 2, "rapid git status calls during outage must respect retry cooldown");
+
+// Advance past cooldown window via fake Date.now offset once gh recovers -> next git push must settle round 4, consume grant, and DENY 5th push!
+const origNow = Date.now;
+Date.now = () => origNow() + 6000;
+setGh({ online: true });
+const fifth = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "p5", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(fifth?.permissionDecision, "deny", "5th push round after >20 local/git bash calls during outage must still be denied");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "grant must be marked usedAt once gh recovers");
+console.log("sj17b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj17-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 20000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj17b passed/);
+});
+
+
 
 
 

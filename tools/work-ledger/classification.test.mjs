@@ -682,6 +682,33 @@ test("SJ16a: classify unwraps function/brace/always groups, zsh short-loop case/
   assert.deepEqual(dynTags?.branches, ["feat"]);
 });
 
+test("SJ17: tight zsh brace/SHORT_LOOPS groups and closeP case ! subject words + [x}] / [{x] glob classes", () => {
+  for (const cmd of [
+    "{git push --force origin main}",
+    "{{git push --force origin main}}",
+    "zsh -c '{git push --force origin main}'",
+    "zsh -c 'while [[ 1 = 1 ]] { git push --force origin main; break }'",
+    "zsh -c 'while ((1)){ git push --force origin main; break }'",
+    "zsh -c 'for x (1){ git push --force origin main }'",
+    "zsh -c 'function { git push --force origin main}'",
+    'echo "$(case x! in *) echo ") $(git push --force origin main)" ;; esac)"',
+    'echo "$(case ! in !) echo ") $(git push --force origin main)" ;; esac)"',
+    'zsh -c \'echo "$(case x { [x}]) echo ") $(git push --force origin main)" ;; })"\'',
+    'zsh -c \'echo "$(case "{" { [{x]) echo ") $(git push --force origin main)" ;; })"\'',
+    'zsh -c \'echo "$(case x { x) echo @{u}; echo ") $(git push --force origin main)" })"\'',
+    'echo "$({case x in x) echo ") $(git push --force origin main)" ;; esac})"',
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+  const anonPush = classify("zsh -c 'function { git push origin feat}'", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.deepEqual(anonPush?.branches, ["feat"]);
+  const reflogPush = classify("git push origin HEAD@{1}:feat", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+  assert.deepEqual(reflogPush?.branches, ["feat"]);
+});
+
+
 
 
 
