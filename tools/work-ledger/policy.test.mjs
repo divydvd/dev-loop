@@ -1450,7 +1450,7 @@ test("SJ5: concurrent preToolUse below cap, masked/failed settlement, stop_bash 
 
   // AC-2 & CS-4: negated '! git push && gh pr edit' does NOT share push round; line-continued push after quoted echo DOES share
   assert.match((await decide({ toolName: "bash", args: { command: "! git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(2))).deny || "", /3 Copilot review rounds/i);
-  assert.equal((await decide({ toolName: "bash", args: { command: 'echo "git push origin feat" || true; git push origin feat \\\r\n && gh pr edit 42 -R example/project --add-reviewer @copilot' }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(2))).deny, null);
+  assert.equal((await decide({ toolName: "bash", args: { command: 'echo "git push origin feat" || true; git push origin feat \\\n && gh pr edit 42 -R example/project --add-reviewer @copilot' }, cwd: "/project", sessionId: "s1" }, mkPolicyDeps(2))).deny, null);
 
   // Runtime driver for CS-3, AC-3, CS-1, and CS-2
   const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger"), binDir = path.join(tmp, "bin");
@@ -3539,6 +3539,56 @@ test("SJ20a: decide blocks protected writes and capped pushes through (( subshel
     'echo "$(cat<<EOF\n)"\nEOF\ngit push origin feat)"',
     ">&!/dev/null git push origin feat",
     ">>&|/dev/null git push origin feat",
+  ]) {
+    assert.equal(await blockedPush(cmd), true, `must deny capped push: ${cmd}`);
+  }
+});
+
+test("SJ21a: decide() blocks protected writes and capped pushes across ((...); :) heredocs, esac|/esac>, zsh (a|b) ), word-attached #, and CR/\\\\r\\\\n", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const capped = makePushFixture({ ghRounds: 3 });
+  const protDeps = { ...capped.deps, protectedDirs: prot };
+  const blockedProt = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, protDeps)).deny);
+  const blockedPush = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, capped.deps)).deny);
+
+  for (const cmd of [
+    "((cat <<EOF); :)\n'\nEOF\n# ' \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+    "((:); ((cat <<EOF); :))\n'\nEOF\n# ' \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+    'echo "$(: \'(\'; case x in esac|true)" ; rm -rf /Users/me/.copilot/work-ledger/ledger.json ; : ")"',
+    'echo "$(: \'(\'; case x in esac>/dev/null)" ; rm -rf /Users/me/.copilot/work-ledger/ledger.json ; : ")"',
+    'echo "$(case b in (a|b) ) rm -rf /Users/me/.copilot/work-ledger/ledger.json #"\n;; esac)"',
+    'echo "$(case b in (a|b) | c) rm -rf /Users/me/.copilot/work-ledger/ledger.json #"\n;; esac)"',
+    "true \\;#${_WL_UNSET_X:-$(rm -rf /Users/me/.copilot/work-ledger/ledger.json)}",
+    "true \\ # <<EOF\n'\nEOF\n# ' \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+    "true $(:)#${_WL_UNSET_X:-$(rm -rf /Users/me/.copilot/work-ledger/ledger.json)}",
+    "true \u00a0#${_WL_UNSET_X:-$(rm -rf /Users/me/.copilot/work-ledger/ledger.json)}",
+    "echo safe \\\r\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn > /tmp/ok\r/../../Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn <(:)# > /Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >&2/../../Users/me/.copilot/work-ledger/ledger.json",
+  ]) {
+    assert.equal(await blockedProt(cmd), true, `must deny protected write: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "((cat <<EOF); :)\n'\nEOF\n# ' \\\ngit push origin feat",
+    'echo "$(: \'(\'; case x in esac|true)" ; git push origin feat ; : ")"',
+    'echo "$(: \'(\'; case x in esac>/dev/null)" ; git push origin feat ; : ")"',
+    'echo "$(case b in (a|b) ) git push origin feat #"\n;; esac)"',
+    'echo "$(: \'(\'; true;#)" ; git push origin feat ; : ")"',
+    'echo "$(#)" ; git push origin feat ; : ")"',
+    'echo "$(>#)" ; git push origin feat ; : ")"',
+    'echo "$(> #\n)" ; git push origin feat',
+    "true \\;#${_WL_UNSET_X:-$(git push origin feat)}",
+    "true \\ # <<EOF\n'\nEOF\n# ' \\\ngit push origin feat",
+    "true $(:)#${_WL_UNSET_X:-$(git push origin feat)}",
+    "true $((1))#${_WL_UNSET_X:-$(git push origin feat)}",
+    "true <(:)#${_WL_UNSET_X:-$(git push origin feat)}",
+    "true \u00a0#${_WL_UNSET_X:-$(git push origin feat)}",
+    "true \r#${_WL_UNSET_X:-$(git push origin feat)}",
+    "echo safe \\\r\ngit push origin feat",
   ]) {
     assert.equal(await blockedPush(cmd), true, `must deny capped push: ${cmd}`);
   }

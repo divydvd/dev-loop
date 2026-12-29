@@ -296,7 +296,7 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(negChain[0]?.masked, true);
   assert.equal(classify("! gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings[0]?.masked, true);
 
-  const contChain = classify('echo "git push origin feat" || true; git push origin feat \\\r\n && gh pr edit 42 --add-reviewer @copilot', { cwd: "/repo" }).findings;
+  const contChain = classify('echo "git push origin feat" || true; git push origin feat \\\n && gh pr edit 42 --add-reviewer @copilot', { cwd: "/repo" }).findings;
   assert.ok(contChain[0]?.andChain && contChain[0]?.andChain === contChain[1]?.andChain);
   assert.equal(contChain[1]?.masked, false);
   assert.equal(classify('(git push origin feat && gh pr edit 42 --add-reviewer @copilot) 2>&1', { cwd: "/repo" }).findings[1]?.masked, false);
@@ -841,6 +841,56 @@ test("SJ20: nested (( subshells, <<< herestrings, \\\n-split operators/<<- tabs,
   ]) {
     const res = classify(safe, { cwd: "/repo" });
     assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"], `must parse feat push in: ${safe}`);
+  }
+});
+
+test("SJ21: single-line ((...); :) heredocs, esac|/esac> case close, zsh (a|b) ) spacing, word-attached #, and CR/\\\\r\\\\n", () => {
+  for (const cmd of [
+    "((cat <<EOF); :)\n'\nEOF\n# ' \\\ngit push --force origin main",
+    "((:); ((cat <<EOF); :))\n'\nEOF\n# ' \\\ngit push --force origin main",
+    'echo "$(: \'(\'; case x in esac|true)" ; git push --force origin main ; : ")"',
+    'echo "$(: \'(\'; case x in esac>/dev/null)" ; git push --force origin main ; : ")"',
+    'echo "$(> #\n)" ; git push --force origin main',
+    "true \\;#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "true \\ # <<EOF\n'\nEOF\n# ' \\\ngit push --force origin main",
+    "true \\ \\\n#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "true $(:)#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "true $((1))#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "true <(:)#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "true \u00a0#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "echo safe \\\r\ngit push --force origin main",
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const overCmd of [
+    'echo "$(case b in (a|b) ) git push --force origin main #"\n;; esac)"',
+    'echo "$(case b in (a|b) | c) git push --force origin main #"\n;; esac)"',
+    'echo "$(: \'(\'; true;#)" ; git push --force origin main ; : ")"',
+    'echo "$(#)" ; git push --force origin main ; : ")"',
+    'echo "$(>#)" ; git push --force origin main ; : ")"',
+    "true \r#${_WL_UNSET_X:-$(git push --force origin main)}",
+    "cat <<EOF\r\n'\nEOF\r\n# ' \\\ngit push --force origin main",
+    "echo safe \\\r\necho second",
+    "echo pwn > /tmp/ok\r/../../Users/me/.copilot/work-ledger/ledger.json",
+  ]) {
+    const res = classify(overCmd, { cwd: "/repo", protectedDirs: ["/Users/me/.copilot/work-ledger"] });
+    assert.equal(res.over, true, `must set st.over on ambiguous/CR construct: ${overCmd}`);
+  }
+
+  for (const safe of [
+    "((cat <<EOF); :)\ngit push --force origin main\nEOF\ngit push origin feat",
+    ": $(case x in esac|true) && git push origin feat",
+    ": $(case x in esac>/dev/null) && git push origin feat",
+    "true \\\\ # real comment: git push --force origin main\ngit push origin feat",
+    ": $(# real comment\necho ok) && git push origin feat",
+  ]) {
+    const res = classify(safe, { cwd: "/repo" });
+    assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.equal(res.findings.some((f) => f.rule === "force-push"), false, `must not misclassify heredoc/comment in: ${safe}`);
     assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"], `must parse feat push in: ${safe}`);
   }
 });
