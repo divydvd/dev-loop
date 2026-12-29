@@ -793,3 +793,56 @@ test("SJ19: foldCont quote/heredoc/backtick/brace desync, O(N) runtime, and zsh 
   assert.equal(fast.over, false);
 });
 
+test("SJ20: nested (( subshells, <<< herestrings, \\\n-split operators/<<- tabs, (esac)|a|esac patterns, and >&|/>>&! redirects", () => {
+  for (const cmd of [
+    "((cat <<EOF); :\n'\nEOF\n# ' \\\ngit push --force origin main)",
+    "((echo case) >/dev/null; cat <<EOF\n'\nEOF\n# ' \\\ngit push --force origin main)",
+    ": $((cat <<EOF); :\n'\nEOF\n# ' \\\ngit push --force origin main)",
+    'echo "$(case x in a) cat <<EOF\n\'\nEOF\ngit push --force origin main;; esac)"',
+    "cat <<<'\n'\n# ' \\\ngit push --force origin main",
+    ": $\\\n'\\'\n# ' \\\ngit push --force origin main",
+    "cat <\\\n<EOF\n'\nEOF\n# ' \\\ngit push --force origin main",
+    "cat <<\\\n-EOF\n\t'\n\tEOF\n# ' \\\ngit push --force origin main",
+    ": $\\\n(cat <<EOF\n'\nEOF\n)\n# ' \\\ngit push --force origin main",
+    'echo "$\\\n(git push --force origin main)"',
+    'echo "$\\\n{x:-$(git push --force origin main)}"',
+    "(\\\n(cat <<EOF); :\n'\nEOF\n# ' \\\ngit push --force origin main)",
+    "((1 + 1)\\\n); git push --force origin main",
+    "cat <<-EOF\n\\\n\tEOF\n'\nEOF\n# ' \\\ngit push --force origin main",
+    "cat <<-EOF\n\\\n\tEOF\ngit push --force origin main\nEOF",
+    ": $(case esac in (esac) git push --force origin main;; esac)",
+    ": $(case esac in a|esac) git push --force origin main;; esac)",
+    ": $(case esac in *|esac) git push --force origin main;; esac)",
+    ': "$(case esac in (esac) echo ")" ; git push --force origin main;; esac)"',
+    'echo "$(case b in (a|b)) git push --force origin main; # )"',
+    ": $(case b in a|(b|c)) git push --force origin main;; esac)",
+    'echo "$(cat<<EOF\n)"\nEOF\ngit push --force origin main)"',
+    ">&|/tmp/out git push --force origin main",
+    ">&!/tmp/out git push --force origin main",
+    ">>&|/tmp/out git push --force origin main",
+    ">>&!/tmp/out git push --force origin main",
+    "2>&!/tmp/out git push --force origin main",
+    "git >&!/tmp/out push --force origin main",
+    ">&!{/tmp/a,/tmp/b} git push --force origin main",
+    'echo "$(>&|/dev/null case x in x) echo ")" ;; esac)"; git push --force origin main #"',
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const safe of [
+    "((echo ok); cat <<EOF\nhi\nEOF\n) && git push origin feat",
+    "cat <<<'hello' && git push origin feat",
+    ": $(case x in esac) && git push origin feat",
+    ": $(case esac in (esac) echo ok;; esac) && git push origin feat",
+    ">&|/dev/null git push origin feat",
+    "((1 << 2\n+ 3)) && git push origin feat",
+  ]) {
+    const res = classify(safe, { cwd: "/repo" });
+    assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"], `must parse feat push in: ${safe}`);
+  }
+});
+
+

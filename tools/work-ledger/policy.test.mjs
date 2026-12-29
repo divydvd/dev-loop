@@ -3506,3 +3506,42 @@ console.log("sj19b passed");
   assert.match(run.stdout, /sj19b passed/);
 });
 
+test("SJ20a: decide blocks protected writes and capped pushes through (( subshells, <<<, \\\n-split tokens, (esac), and >&|/>>&!", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const capped = makePushFixture({ ghRounds: 3 });
+  const protDeps = { ...capped.deps, protectedDirs: prot };
+  const blockedProt = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, protDeps)).deny);
+  const blockedPush = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, capped.deps)).deny);
+
+  for (const cmd of [
+    "echo pwn >&|/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >&!/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >>&|/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn >>&!/Users/me/.copilot/work-ledger/ledger.json",
+    "echo pwn 2>&!/Users/me/.copilot/work-ledger/ledger.json",
+    ">&!{/tmp/ok,/Users/me/.copilot/work-ledger/ledger.json} echo pwn",
+    "((cat <<EOF); :\n'\nEOF\n# ' \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json)",
+    "cat <<<'\n'\n# ' \\\nrm -rf /Users/me/.copilot/work-ledger/ledger.json",
+  ]) {
+    assert.equal(await blockedProt(cmd), true, `must deny protected write: ${cmd}`);
+  }
+
+  for (const cmd of [
+    ": $\\\n'\\'\n# ' \\\ngit push origin feat",
+    "cat <\\\n<EOF\n'\nEOF\n# ' \\\ngit push origin feat",
+    "cat <<-EOF\n\\\n\tEOF\n'\nEOF\n# ' \\\ngit push origin feat",
+    ": $(case esac in (esac) git push origin feat;; esac)",
+    ": $(case esac in a|esac) git push origin feat;; esac)",
+    'echo "$(case b in (a|b)) git push origin feat; # )"',
+    ": $(case b in a|(b|c)) git push origin feat;; esac)",
+    'echo "$(cat<<EOF\n)"\nEOF\ngit push origin feat)"',
+    ">&!/dev/null git push origin feat",
+    ">>&|/dev/null git push origin feat",
+  ]) {
+    assert.equal(await blockedPush(cmd), true, `must deny capped push: ${cmd}`);
+  }
+});
+
+
