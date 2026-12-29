@@ -2471,8 +2471,8 @@ test("SJ12b: write_bash blocks multi-line guarded command after stdin-consumed q
   const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
   const shDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot, shellInput: new Map() };
   assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: "read -r x\n'\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
-  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'git push --dry-run "$(\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
-  assert.ok((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'echo origin)" --no-dry-run --force main\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, "must deny stdin-desynced multi-line git push --force main");
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'gh pr edit 42 -R example/project --title "$(\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.ok((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'echo ok)" --add-reviewer @copilot\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, "must deny stdin-desynced multi-line gh pr edit --add-reviewer @copilot");
 });
 
 test("SJ12c: git push --tags is blocked under remote.<name>.mirror=true while clean --tags stays allowed", async (t) => {
@@ -2839,6 +2839,160 @@ console.log("sj14d passed");
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj14d passed/);
+});
+
+test("SJ15a: decide blocks brace-expanded heredocs/redirects and inherited env -C subshells", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (command, cwd = "/repo") =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd, sessionId: "s1" }, pDeps)).deny);
+
+  assert.equal(await pCheck("env -C /tmp bash -c 'echo ok > out.txt'"), false);
+
+  for (const bad of [
+    "{b..b}ash <<'EOF'\nrm -rf /protected/ledger.json\nEOF",
+    "echo hi >{/tmp/ok,/protected/ledger.json}",
+    "echo hi > {/tmp/ok,/protected/ledger.json}",
+    "echo hi >|{/tmp/ok,/protected/ledger.json}",
+    "env -C /Users/me/.copilot/work-ledger bash -c 'echo pwn > ledger.json'",
+    "env -C /Users/me/.copilot bash -c 'cd work-ledger && touch ledger.json'",
+    "env -C /Users/me/.copilot bash -c 'env -C work-ledger sh -c \"echo pwn > ledger.json\"'",
+  ]) {
+    assert.equal(await pCheck(bad), true, `must block protected write: ${bad}`);
+  }
+});
+
+test("SJ15b: extension rolls back default shellId on batch deny, respects stop_bash generation, and retries offline reuse/stop_bash settlement", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj15b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  const ledgerDir = path.join(tmp, "ledger");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const gitEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const k of Object.keys(gitEnv)) if (k.startsWith("GIT_") && k !== "GIT_CONFIG_NOSYSTEM") delete gitEnv[k];
+  delete gitEnv.NODE_TEST_CONTEXT;
+  execFileSync("git", ["init", "-q", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.co"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "t"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-q", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-q", "-m", "init"], { env: gitEnv });
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const stateFile = path.join(tmp, "gh-state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (st.delayMs > 0) await new Promise((r) => setTimeout(r, st.delayMs));
+if (st.offline) process.exit(1);
+const a = process.argv.slice(2);
+if (a[0] === "pr" && a[1] === "view") {
+  const revs = ["1", "2", "3"].map((c) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: c.repeat(40) } }));
+  const reqs = st.req ? [{ login: "Copilot" }] : [];
+  process.stdout.write(JSON.stringify({ number: 42, state: "OPEN", headRefOid: st.head, url: "https://github.com/example/project/pull/42", reviews: revs, reviewRequests: reqs }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const driver = path.join(tmp, "sj15-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(path.join(ledgerDir, "ledger.json"))}, "utf8"));
+
+// 1. Batched write_bash without shellId ("default") + denied bash must roll back "default" shellInput
+for (let i = 0; i < 65; i++) {
+  const r = await options.hooks.onPreToolUse({
+    toolCalls: [
+      { id: "wb-" + i, name: "write_bash", args: { input: "echo ok\\n" } },
+      { id: "bad-" + i, name: "bash", args: { command: "git push --force origin main" } },
+    ],
+    workingDirectory: process.cwd(),
+  }, { sessionId: session.sessionId });
+  assert.equal(r?.permissionDecision, "deny");
+}
+assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "wb-ok", toolArgs: { input: "echo clean\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined, "rolled-back default shellId must not hit 64-line cap");
+
+// 2. Concurrent stop_bash on "s-dead" while write_bash/bash on "s-dead" awaits gh and denies must NOT resurrect "s-dead"
+for (let i = 0; i < 64; i++) {
+  assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "sd" + i, toolArgs: { shellId: "s-dead", input: "echo ok\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+}
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 80 }));
+const pending = options.hooks.onPreToolUse({
+  toolCalls: [
+    { id: "sd-touch", name: "write_bash", args: { shellId: "s-dead", input: "x" } },
+    { id: "sd-deny", name: "bash", args: { shellId: "s-dead", command: "git push origin feat" } },
+  ],
+  workingDirectory: process.cwd(),
+}, { sessionId: session.sessionId });
+await new Promise((r) => setTimeout(r, 20));
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolCallId: "sb-dead", toolArgs: { shellId: "s-dead" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s-dead terminated>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal((await pending)?.permissionDecision, "deny");
+assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "sd-after", toolArgs: { shellId: "s-dead", input: "echo fresh\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined, "stopped s-dead must not be resurrected by denyPre");
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+
+// 3. Offline reuse and offline stop_bash retain retry settlement so grant is consumed once gh recovers
+let fakeNow = Date.now();
+const origNow = Date.now;
+Date.now = () => fakeNow;
+callbacks.get("user.message")({ id: "g-reuse", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "pr1", toolArgs: { command: "git push origin feat", shellId: "s-reuse-off" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "pr1", toolArgs: { command: "git push origin feat", shellId: "s-reuse-off" }, toolResult: { resultType: "success", textResultForLlm: "<command with shellId: s-reuse-off is still running...>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: true, delayMs: 0 }));
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "pr2", toolArgs: { command: "true", shellId: "s-reuse-off" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s-reuse-off completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 0 }));
+fakeNow += 65000;
+const afterReuseRetry = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "pr3", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(afterReuseRetry?.permissionDecision, "deny", "offline reuse retry must consume grant once gh recovers");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0);
+
+// 4. Same for offline stop_bash
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+callbacks.get("user.message")({ id: "g-stop", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "ps1", toolArgs: { command: "git push origin feat", shellId: "s-stop-off" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "ps1", toolArgs: { command: "git push origin feat", shellId: "s-stop-off" }, toolResult: { resultType: "success", textResultForLlm: "<command with shellId: s-stop-off is still running...>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: true, delayMs: 0 }));
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolCallId: "ps2", toolArgs: { shellId: "s-stop-off" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s-stop-off terminated>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 0 }));
+fakeNow += 65000;
+const afterStopRetry = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "ps3", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+Date.now = origNow;
+assert.equal(afterStopRetry?.permissionDecision, "deny", "offline stop_bash retry must consume grant once gh recovers");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0);
+console.log("sj15b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj15-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj15b passed/);
 });
 
 

@@ -607,6 +607,53 @@ test("SJ14e: compound commands with benign braces do not duplicate findings or o
   assert.deepEqual(cmdSubBrace.findings, []);
 });
 
+test("SJ15a: function/repeat quote smuggling inside $(...) cannot close command substitution early", () => {
+  const fnSmuggle = classify(': $(true || function f"\n) " { :; }; git push --force origin main) #"', { cwd: "/repo" });
+  assert.equal(fnSmuggle.findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(fnSmuggle.findings.some((f) => f.rule === "push-main"), true);
+
+  const repSmuggle = classify(': $(true || repeat 1"\n) " git push --force origin main) #"', { cwd: "/repo" });
+  assert.equal(repSmuggle.findings.some((f) => f.rule === "force-push"), true);
+
+  const quotedFn = classify(': $(function "my)fn" { :; }; git push origin feat)', { cwd: "/repo" });
+  assert.equal(quotedFn.over, false);
+  assert.equal(quotedFn.findings.some((f) => f.rule === "push-branch"), true);
+});
+
+test("SJ15b: double-quoted $VAR option names and dry-run positionals emit guarded findings without breaking --body", () => {
+  const pushDynOpt = classify('F=f; git push "-$F" origin feat', { cwd: "/repo" });
+  assert.equal(pushDynOpt.findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(pushDynOpt.findings.some((f) => f.rule === "push-main"), true);
+
+  const dryBypass = classify('X=--no-dry-run; git push -n "$X" origin main', { cwd: "/repo" });
+  assert.equal(dryBypass.findings.some((f) => f.rule === "push-main"), true);
+
+  const editSpace = classify('OPT=add-reviewer; gh pr edit 42 -R o/r "--$OPT" @copilot', { cwd: "/repo" });
+  assert.equal(editSpace.findings.some((f) => f.rule === "review-request" && f.unknownRef), true);
+
+  const editEq = classify('OPT=add-reviewer; gh pr edit 42 -R o/r "--$OPT=@copilot"', { cwd: "/repo" });
+  assert.equal(editEq.findings.some((f) => f.rule === "review-request" && f.unknownRef), true);
+
+  const mergeDyn = classify('OPT=admin; gh pr merge 42 -R o/r "--$OPT"', { cwd: "/repo" });
+  assert.equal(mergeDyn.findings.some((f) => f.rule === "merge" && f.admin), true);
+
+  const benignBody = classify('gh pr edit 42 -R o/r --body="cost is $5 * [x]"', { cwd: "/repo" });
+  assert.deepEqual(benignBody.findings, []);
+});
+
+test("SJ15c: brace-expanded commands preserve heredocs and catch zsh quoted/escaped/$VAR sequence braces", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  assert.equal(rules("bash {--noprofile,--norc} <<'EOF'\ngit push --force origin main\nEOF").includes("force-push"), true);
+  assert.equal(
+    rules('gh api graphql -F tag={a,b} <<\'EOF\'\nmutation { mergePullRequest(input:{pullRequestId:"1"}) { clientMutationId } }\nEOF').includes("merge"),
+    true,
+  );
+  assert.equal(rules('git push origin {"m".."m"}ain').includes("push-main"), true);
+  assert.equal(rules("{\\g..\\g}it push --force origin feat").includes("force-push"), true);
+  assert.equal(rules("A=g; {$A..g}it push --force origin feat").includes("force-push"), true);
+});
+
+
 
 
 
