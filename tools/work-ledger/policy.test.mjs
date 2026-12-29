@@ -2265,6 +2265,87 @@ test("SJ9: colonless HEAD/symbolic-full-name refspecs, pending 3rd auto-review, 
   assert.match(pushSpan.deny || "", /main/i, "configured refs/*:refs/* must be blocked as push-main");
 });
 
+test("SJ10: bashTouchesProtected '..' normalization, colonless +ref / upstream / tag pushTargets, and multiline write_bash", async (t) => {
+  // SJ10-1: benign ../ glob allowed; /./ wildcard and cd -P / nested bash -c cd blocked
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (cmd) => Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/Users/me/projects/app", sessionId: "s1" }, pDeps)).deny);
+  assert.equal(await pCheck("rm -f ../dist/*.js"), false);
+  assert.equal(await pCheck("rm -rf /Users/me/./.copilo*/work-ledger/ledger.json"), true);
+  assert.equal(await pCheck("cd -P /Users/me/.copilot/work-ledger && rm -f ledger.json"), true);
+  assert.equal(await pCheck('bash -c "cd /Users/me/.copilot/work-ledger && rm -f ledger.json"'), true);
+
+  // SJ10-4: write_bash across backslash-newline continuation, stateful cd, and quote desync
+  const shDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot, shellInput: new Map() };
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: "git \\\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.match((await decide({ toolName: "write_bash", args: { shellId: "s1", input: "push --force origin main\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny || "", /running shell/i);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s2", input: "cd /Users/me/.copilot/work-ledger\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.match((await decide({ toolName: "write_bash", args: { shellId: "s2", input: "rm -f ledger.json\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny || "", /running shell/i);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s3", input: "read -r x\nunmatched'\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s3", input: "gi" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.match((await decide({ toolName: "write_bash", args: { shellId: "s3", input: "t push --force origin main\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny || "", /running shell/i);
+
+  // SJ10-3: +feat bypasses remote.origin.push, push.default=upstream maps colonless branch, and colonless refs/tags/v1.0 checks remote.origin.push
+  const { execFileSync } = await import("node:child_process");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj10-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const homeDir = path.join(tmpDir, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const repoDir = path.join(tmpDir, "repo");
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@example.com"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "tag", "v1.0"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "branch", "scratch"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  const { applyGuardCommand, parseGuardCommand } = await import("./lib/guard-switches.mjs");
+  const realLookups = ghMod.makeLookups();
+  const now = Date.now();
+  const pauseData = emptyLedger();
+  const prevFp = applyGuardCommand(pauseData, parseGuardCommand("guard force-push off in repository"), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-fp1", now: now - 2 });
+  applyGuardCommand(pauseData, parseGuardCommand(prevFp.confirmation), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-fp2", now: now - 1 });
+  const realDeps = {
+    data: pauseData,
+    config: { ...DEFAULT_CONFIG },
+    now,
+    protectedDirs: [],
+    lockFile: path.join(tmpDir, "gradle.lock"),
+    lookups: {
+      ...realLookups,
+      prPushState: async (_r, br) =>
+        br === "feat"
+          ? { status: "ok", pr: { pr: 42, number: 42, sha: "3".repeat(40), state: "OPEN", branch: "feat", repo: "example/project", copilotRounds: 3, copilotReviews: [] } }
+          : { status: "none", pr: null },
+    },
+  };
+
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/heads/*:refs/heads/qa/*"], { env: gitEnv });
+  const plusPush = await decide({ toolName: "bash", args: { command: "git push origin +feat" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(plusPush.deny || "", /already had 3 Copilot review rounds/, "+feat skips remote.origin.push in Git and must still check PR cap on feat");
+
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/tags/v1.0:refs/heads/main"], { env: gitEnv });
+  const tagMapMain = await decide({ toolName: "bash", args: { command: "git push origin refs/tags/v1.0" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(tagMapMain.deny || "", /main/i, "colonless refs/tags/v1.0 mapped to refs/heads/main by remote.origin.push must be denied");
+
+  execFileSync("git", ["-C", repoDir, "tag", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/tags/*:refs/heads/*"], { env: gitEnv });
+  const tagMapFeat = await decide({ toolName: "bash", args: { command: "git push origin refs/tags/feat" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(tagMapFeat.deny || "", /already had 3 Copilot review rounds/, "colonless refs/tags/feat mapped to refs/heads/feat by remote.origin.push must check PR cap");
+
+  execFileSync("git", ["-C", repoDir, "config", "--unset-all", "remote.origin.push"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "push.default", "upstream"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "branch.scratch.remote", "origin"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "branch.scratch.merge", "refs/heads/feat"], { env: gitEnv });
+  const upPush = await decide({ toolName: "bash", args: { command: "git push origin scratch" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(upPush.deny || "", /already had 3 Copilot review rounds/, "push.default=upstream must map colonless scratch to branch.scratch.merge (feat)");
+});
+
+
 
 
 

@@ -113,13 +113,13 @@ function verifiedReadOnlyMonitor(cmd, c, count, dirs, opts) {
 /** Does this shell command write inside a protected dir? */
 export function bashTouchesProtected(cmd, cwd, dirs, opts = {}) {
   if (!dirs.length) return false;
-  const pathHit = (raw, base, anc = false) => { let a = String(raw ?? ""); const eq = a.match(/^--?[\w-]+=(.+)$/); if (eq) a = eq[1]; if (!a || (a.startsWith("-") && !eq)) return false; a = expandHome(a); if (!/[*?\[{$\`]/.test(a)) { const p = path.isAbsolute(a) ? path.resolve(a) : (base ? path.resolve(base, a) : null); return Boolean(p && dirs.some((d) => under(p, d) || (anc && under(d, p)))); } if (/^[$\`]/.test(a) || (!path.isAbsolute(a) && !base)) return true; const ps = (path.isAbsolute(a) ? a : `${base}/${a}`).split("/").filter(Boolean); if (ps.includes("..")) return true; return dirs.some((d) => { const ds = d.split("/").filter(Boolean); for (let i = 0; i < ps.length && i < ds.length; i++) { if (/[{$\`]|\*\*/.test(ps[i])) return ds[i].startsWith(ps[i].match(/^[^*?\[{$\`]*/)[0]); const rx = new RegExp("^" + ps[i].replace(/[.+^()|\\]/g, "\\$&").replace(/\[[^\]]*\]|\?/g, "[^/]").replace(/\*/g, "[^/]*") + "$"); if (!rx.test(ds[i])) return false; } return ps.length >= ds.length || anc; }); };
-  const cl = classify(cmd); if (cl.over) return true;
-  for (const all of [commandsOf(cmd), cl.commands]) { let here = cwd;
+  const pathHit = (raw, base, anc = false) => { let a = String(raw ?? ""); const eq = a.match(/^--?[\w-]+=(.+)$/); if (eq) a = eq[1]; if (!a || (a.startsWith("-") && !eq)) return false; a = expandHome(a); if (!/[*?\[{$\`]/.test(a)) { const p = path.isAbsolute(a) ? path.resolve(a) : (base ? path.resolve(base, a) : null); return Boolean(p && dirs.some((d) => under(p, d) || (anc && under(d, p)))); } if (/^[$\`]/.test(a) || (!path.isAbsolute(a) && !base)) return true; const ps = []; for (const seg of (path.isAbsolute(a) ? a : `${base}/${a}`).split("/")) { if (!seg || seg === ".") continue; if (seg === "..") { if (ps.length && /[*?\[{$\`]/.test(ps.at(-1))) return true; ps.pop(); } else ps.push(seg); } return dirs.some((d) => { const ds = d.split("/").filter(Boolean); for (let i = 0; i < ps.length && i < ds.length; i++) { if (/[{$\`]|\*\*/.test(ps[i])) return ds[i].startsWith(ps[i].match(/^[^*?\[{$\`]*/)[0]); const rx = new RegExp("^" + ps[i].replace(/[.+^()|\\]/g, "\\$&").replace(/\[[^\]]*\]|\?/g, "[^/]").replace(/\*/g, "[^/]*") + "$"); if (!rx.test(ds[i])) return false; } return ps.length >= ds.length || anc; }); };
+  const cl = classify(cmd), hasParen = /\(/.test(cmd); if (cl.over) return true;
+  for (const all of [commandsOf(cmd), cl.commands]) { const hs = new Map([[false, cwd]]); let here = cwd;
   for (const c of all) {
     const argv = c.argv;
     const w0 = argv.length ? basename(argv[0]) : "";
-    if ((w0 === "cd" || w0 === "pushd") && !c.nested) { const cdArg = argv[1] ?? "~"; here = /[*?\[{$\`]/.test(expandHome(cdArg)) && pathHit(cdArg, here) ? dirs[0] : argPath(cdArg, here); continue; }
+    const sk = c.nested || false; here = hs.has(sk) ? hs.get(sk) : hs.get(false); if (w0 === "cd" || w0 === "pushd") { let ci = 1; while (ci < argv.length && /^-[LPpe@]+$/.test(argv[ci])) ci++; if (argv[ci] === "--") ci++; const cdArg = argv[ci] ?? "~", nxt = /[*?\[{$\`]/.test(expandHome(cdArg)) && pathHit(cdArg, here) ? dirs[0] : argPath(cdArg, here); if (!(hasParen && here && dirs.some((d) => under(here, d)) && !(nxt && dirs.some((d) => under(nxt, d))))) hs.set(sk, nxt); continue; }
     const inside = here && dirs.some((d) => under(here, d));
     for (const r of c.redirects || []) {
       if (r.op.includes(">") && !/^(\d+|-)$/.test(r.target)) {
@@ -392,8 +392,8 @@ export async function decide(call, deps) {
     if (rawIn === null || /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]|\{(?!enter\})[^}]*\}/i.test(rawIn)) return deny(res, "Do not send interactive control or editing keys into a running shell. Run a new bash command instead, so the guard can check it.");
     const chunk = rawIn.replace(/\{enter\}|\r\n?/gi, "\n"), shIn = deps.shellInput || (deps.shellInput = new Map()), shKey = String(args.shellId ?? args.id ?? "default"), full = (shIn.get(shKey) || "") + chunk;
     if (full.length > 8192) return deny(res, "Interactive shell input is too long to verify safely. Run a new bash command instead.");
-    for (const t of [chunk, full]) { const cl = classify(t, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }), kinds = cl.findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit"); if (kinds.length || cl.findings.some((f) => f.rule === "push-implicit") || bashTouchesProtected(t, cwd, dirs)) return deny(res, `Do not type ${kinds[0] || "this command"} into a running shell. Run it as a new bash command, so the guard can check it.`); }
-    shIn.set(shKey, full.includes("\n") ? full.slice(full.lastIndexOf("\n") + 1) : full); return res;
+    for (const t of new Set([chunk, full.replace(/\n+$/, "").replace(/^[\s\S]*(?<!\\)\n/, ""), full])) { const cl = classify(t, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }), kinds = cl.findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit"); if (kinds.length || cl.findings.some((f) => f.rule === "push-implicit") || bashTouchesProtected(t, cwd, dirs)) return deny(res, `Do not type ${kinds[0] || "this command"} into a running shell. Run it as a new bash command, so the guard can check it.`); }
+    shIn.set(shKey, full); return res;
   }
 
   if (toolName !== "bash") {
@@ -422,7 +422,7 @@ export async function decide(call, deps) {
   if (bashTouchesProtected(cmd, cwd, dirs, { lockFile: deps.lockFile, monitors: deps.config.readOnlyMonitors })) return deny(res, "This command writes to the work-ledger guard files. Only the owner changes them.");
 
   const { findings, hasBackground } = classify(cmd, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined });
-  if ((args.mode === "async" || args.detach || hasBackground) && findings.some((f) => f.rule === "push-branch" || f.rule === "review-request" || f.rule === "merge")) return deny(res, "Run git push, review request, and merge commands synchronously in bash so the guard can verify completion.");
+  if ((args.mode === "async" || args.detach || hasBackground) && findings.some((f) => f.rule === "push-branch" || f.rule === "review-request" || f.rule === "merge" || (f.rule === "push-implicit" && f.colonless?.length))) return deny(res, "Run git push, review request, and merge commands synchronously in bash so the guard can verify completion.");
   const gradle = [];
   for (const f of findings) {
     if (["rebase", "amend", "force-push", "push-main"].includes(f.rule) && await guardPaused(f.rule, f, ctx, res)) continue;
@@ -432,7 +432,7 @@ export async function decide(call, deps) {
       case "force-push": deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits."); break;
       case "push-main": deny(res, `Do not push to main (${f.detail}). Push a feature branch and open a PR.`); break;
       case "push-implicit": {
-        const dir = f.cwd === undefined ? cwd : f.cwd, br = f.branchSwitched || !dir ? null : await deps.lookups.gitBranch(dir), effR = f.remote || (dir && await deps.lookups.pushRemote?.(dir, br)) || "origin", fEff = { ...f, remote: effR }, pt = f.barePush && dir && typeof deps.lookups?.pushTargets === "function" ? await deps.lookups.pushTargets(dir, effR, br) : null;
+        if (!f.barePush && f.colonless?.length) { await onPushBranch(f, ctx, res); break; } const dir = f.cwd === undefined ? cwd : f.cwd, br = f.branchSwitched || !dir ? null : await deps.lookups.gitBranch(dir), effR = f.remote || (dir && await deps.lookups.pushRemote?.(dir, br)) || "origin", fEff = { ...f, remote: effR }, pt = f.barePush && dir && typeof deps.lookups?.pushTargets === "function" ? await deps.lookups.pushTargets(dir, effR, br) : null;
         if (pt?.force && !(await guardPaused("force-push", fEff, ctx, res))) deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits.");
         else if (!(await guardPaused("push-main", fEff, ctx, res))) { if ((br && /^(main|master)$/i.test(br)) || pt?.main) deny(res, "The current branch is main. Do not push to main: create a feature branch, push it, and open a PR."); else if (f.branchSwitched && (!pt?.overridesDefault || pt?.ambiguous) && (await guardPaused("review-limit", fEff, ctx, res))) deny(res, "Cannot verify target branch after branch switch, so push-main stays enforced (fail closed). Push an explicit feature branch."); else if (!br && !pt?.overridesDefault) res.notes.push("push target not checked: cannot read the current branch"); }
         break;

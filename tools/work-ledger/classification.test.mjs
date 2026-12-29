@@ -441,6 +441,18 @@ test("SJ9: nested shell boundaries, dynamic git/gh flags, declare/typeset export
   assert.equal(rules("git push origin 'refs/heads/feat*:refs/tags/*'").includes("push-main"), false);
 });
 
+test("SJ10: arithmetic parameter lengths/radix literals stay clean while glob PR refs and dynamic gh flags fail closed", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  assert.equal(classify("s=hello; echo $(( ${#s} + 1 ))", { cwd: "/repo" }).over, false);
+  assert.equal(classify("files=(a b); if (( ${#files[@]} > 0 )); then echo ok; fi", { cwd: "/repo" }).over, false);
+  assert.equal(classify("echo $(( 16#ff ))", { cwd: "/repo" }).over, false);
+  assert.equal(classify("(( 1 # )) \n git push --force origin main ))", { cwd: "/repo" }).over, true);
+  assert.equal(classify("gh pr edit [4]2 --add-reviewer @copilot", { cwd: "/repo" }).findings[0]?.unknownRef, true);
+  assert.equal(rules("OPT=--add-reviewer; gh pr edit $OPT @copilot 42").includes("review-request"), true);
+  assert.equal(rules('gh pr edit "$PR" --title "hello"').includes("review-request"), false);
+});
+
+
 
 
 
