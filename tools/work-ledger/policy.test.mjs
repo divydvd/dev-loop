@@ -2406,10 +2406,7 @@ test("SJ11: colonless tag/unknownRepo fail-closed, arithmetic ${...} & nested/$V
   }
 
   const now = Date.now();
-  const gpData = emptyLedger();
-  const gpPrev = applyGuardCommand(gpData, parseGuardCommand("guards off"), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-gp1", now: now - 2 });
-  applyGuardCommand(gpData, parseGuardCommand(gpPrev.confirmation), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-gp2", now: now - 1 });
-  const gpDeps = { ...baseDeps, data: gpData, now };
+  const gpDeps = { ...baseDeps, globalPause: true, now };
   for (const gpMainBypass of [
     "git -c remote.origin.push=refs/heads/feat:refs/heads/main push origin feat",
     "git -c remote.origin.mirror=true push origin",
@@ -2450,6 +2447,114 @@ console.log("sj11 ext passed");
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj11 ext passed/);
 });
+
+test("SJ12a: bashTouchesProtected blocks deferred substitutions, subshell cd, cd -/popd, and brace paths", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (command, cwd = "/Users/me/projects/app") =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd, sessionId: "s1" }, pDeps)).deny);
+
+  for (const bad of [
+    "cd /Users/me/.copilot && echo $(rm -rf work-ledger) && cd /Users/me/projects/app",
+    "cd /Users/me/.copilot; echo `rm -rf work-ledger`; cd /Users/me/projects/app",
+    "cd /Users/me/.copilot && (cd /Users/me/projects/app) && rm -rf work-ledger",
+    "cd /Users/me/.copilot/work-ledger && cd /Users/me/projects/app && cd - && rm -rf ledger.json",
+    "pushd /Users/me/projects/app && popd && rm -rf ledger.json",
+    "rm -rf {/nonexistent,/Users/me/.copilot/work-ledger}",
+  ]) {
+    assert.equal(await pCheck(bad), true, `bashTouchesProtected must block: ${bad}`);
+  }
+  assert.equal(await pCheck("cd /tmp && rm -rf work-ledger", "/Users/me/.copilot"), false);
+});
+
+test("SJ12b: write_bash blocks multi-line guarded command after stdin-consumed quote", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const shDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot, shellInput: new Map() };
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: "read -r x\n'\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'git push --dry-run "$(\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.ok((await decide({ toolName: "write_bash", args: { shellId: "s1", input: 'echo origin)" --no-dry-run --force main\n' }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, "must deny stdin-desynced multi-line git push --force main");
+});
+
+test("SJ12c: git push --tags is blocked under remote.<name>.mirror=true while clean --tags stays allowed", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj12c-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const remoteDir = path.join(tmp, "remote.git");
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const gitEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const k of Object.keys(gitEnv)) if (k.startsWith("GIT_") && k !== "GIT_CONFIG_NOSYSTEM") delete gitEnv[k];
+  delete gitEnv.NODE_TEST_CONTEXT;
+  execFileSync("git", ["init", "--bare", "-q", remoteDir], { env: gitEnv });
+  execFileSync("git", ["init", "-q", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.co"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "t"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-q", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-q", "-m", "init"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "tag", "v1.0.0"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const { makeLookups } = await import("./lib/gh.mjs");
+  const liveLookups = {
+    ...makeLookups({ gh: "false" }),
+    prPushState: async () => ({ status: "ok", pr: { repo: "example/project", pr: 42, state: "OPEN", sha: "deadbeef", copilotRounds: 3, copilotReviews: [] } }),
+  };
+  const baseDeps = { data: emptyLedger(), lookups: liveLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [], lockFile: path.join(tmp, "g.lock") };
+  assert.equal((await decide({ toolName: "bash", args: { command: "git push --tags origin" }, cwd: repoDir, sessionId: "s1" }, baseDeps)).deny, null, "clean git push --tags must stay allowed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "git -c remote.origin.mirror=true push --tags origin" }, cwd: repoDir, sessionId: "s1" }, { ...baseDeps, globalPause: true })).deny, "guards off must still block git -c mirror --tags");
+  execFileSync("git", ["-C", repoDir, "config", "remote.origin.mirror", "true"], { env: gitEnv });
+  assert.ok((await decide({ toolName: "bash", args: { command: "git push --tags origin" }, cwd: repoDir, sessionId: "s1" }, { ...baseDeps, globalPause: true })).deny, "repo-configured remote.origin.mirror=true must block git push --tags even under globalPause");
+});
+
+test("SJ12d: postToolUse preserves shellInput across busy bash collision and cross-shell read_bash footer", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj12d-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  const ledgerDir = path.join(tmp, "ledger");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const gitEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const k of Object.keys(gitEnv)) if (k.startsWith("GIT_") && k !== "GIT_CONFIG_NOSYSTEM") delete gitEnv[k];
+  delete gitEnv.NODE_TEST_CONTEXT;
+  execFileSync("git", ["init", "-q", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const driver = path.join(tmp, "sj12-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "u1", data: { content: "hi" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "wb1", toolArgs: { shellId: "s1", input: "git " }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b-col", toolArgs: { command: "true", shellId: "s1" }, toolResult: { resultType: "failure", textResultForLlm: "shellId s1 is busy" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+await options.hooks.onPostToolUse({ toolName: "read_bash", toolCallId: "rb-s2", toolArgs: { shellId: "s2" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s1 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const w2 = await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "wb2", toolArgs: { shellId: "s1", input: "push --force origin main\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(w2?.permissionDecision, "deny", "shellInput for s1 must survive failed bash(s1) and spoofed read_bash(s2)");
+console.log("sj12 ext passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj12-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj12 ext passed/);
+});
+
 
 
 

@@ -113,13 +113,13 @@ function verifiedReadOnlyMonitor(cmd, c, count, dirs, opts) {
 /** Does this shell command write inside a protected dir? */
 export function bashTouchesProtected(cmd, cwd, dirs, opts = {}) {
   if (!dirs.length) return false;
-  const pathHit = (raw, base, anc = false) => { let a = String(raw ?? ""); const eq = a.match(/^--?[\w-]+=(.+)$/); if (eq) a = eq[1]; if (!a || (a.startsWith("-") && !eq)) return false; a = expandHome(a); if (!/[*?\[{$\`]/.test(a)) { const p = path.isAbsolute(a) ? path.resolve(a) : (base ? path.resolve(base, a) : null); return Boolean(p && dirs.some((d) => under(p, d) || (anc && under(d, p)))); } if (/[$\`]/.test(a) || (!path.isAbsolute(a) && !base)) return true; const ps = []; for (const seg of (path.isAbsolute(a) ? a : `${base}/${a}`).split("/")) { if (!seg || seg === ".") continue; if (seg === "..") { if (ps.length && /[*?\[{$\`]/.test(ps.at(-1))) return true; ps.pop(); } else ps.push(seg); } return dirs.some((d) => { const ds = d.split("/").filter(Boolean); for (let i = 0; i < ps.length && i < ds.length; i++) { if (/[{$\`]|\*\*/.test(ps[i])) return ds[i].startsWith(ps[i].match(/^[^*?\[{$\`]*/)[0]); const rx = new RegExp("^" + ps[i].replace(/[.+^()|\\]/g, "\\$&").replace(/\[[^\]]*\]|\?/g, "[^/]").replace(/\*/g, "[^/]*") + "$"); if (!rx.test(ds[i])) return false; } return ps.length >= ds.length || anc; }); };
-  const cl = classify(cmd), hasParen = /[(\`]/.test(cmd); if (cl.over) return true;
-  for (const all of [commandsOf(cmd), cl.commands]) { const hs = new Map([["0", cwd]]); let here = cwd;
+  const pathHit = (raw, base, anc = false) => { let a = String(raw ?? ""); const eq = a.match(/^--?[\w-]+=(.+)$/); if (eq) a = eq[1]; if (!a || (a.startsWith("-") && !eq)) return false; if (a.includes("{")) { let bs = [a.replace(/\{[^{}]*\.\.[^{}]*\}/g, "*")]; while (bs.some((x) => /\{[^{}]*,[^{}]*\}/.test(x))) { bs = bs.flatMap((x) => { const m = x.match(/\{([^{}]*,[^{}]*)\}/); return m ? m[1].split(",").map((p) => x.slice(0, m.index) + p + x.slice(m.index + m[0].length)) : [x]; }); if (bs.length > 32) return true; } if (bs.length > 1 || bs[0] !== a) return bs.some((x) => pathHit(x, base, anc)); } a = expandHome(a); if (a.startsWith("~") || (!path.isAbsolute(a) && !base)) return true; if (!/[*?\[{$\`]/.test(a)) { const p = path.isAbsolute(a) ? path.resolve(a) : path.resolve(base, a); return Boolean(p && dirs.some((d) => under(p, d) || (anc && under(d, p)))); } if (/[{$\`]/.test(a)) return true; const ps = []; for (const seg of (path.isAbsolute(a) ? a : `${base}/${a}`).split("/")) { if (!seg || seg === ".") continue; if (seg === "..") { if (ps.length && /[*?\[{$\`]/.test(ps.at(-1))) return true; ps.pop(); } else ps.push(seg); } return dirs.some((d) => { const ds = d.split("/").filter(Boolean); for (let i = 0; i < ps.length && i < ds.length; i++) { if (/[{$\`]|\*\*/.test(ps[i])) return ds[i].startsWith(ps[i].match(/^[^*?\[{$\`]*/)[0]); const rx = new RegExp("^" + ps[i].replace(/[.+^()|\\]/g, "\\$&").replace(/\[[^\]]*\]|\?/g, "[^/]").replace(/\*/g, "[^/]*") + "$"); if (!rx.test(ds[i])) return false; } return ps.length >= ds.length || anc; }); };
+  const cl = classify(cmd), keepPrev = /[(\`;|\n]|(?<!&)&(?!&)/.test(cmd); if (cl.over) return true;
+  for (const all of [commandsOf(cmd), cl.commands]) { const hs = new Map([["0", new Set([cwd])]]);
   for (const c of all) {
     const argv = c.argv;
     const w0 = argv.length ? basename(argv[0]) : "";
-    const sk = String(c.nested || "0"); if (!hs.has(sk)) { const par = sk.slice(0, sk.lastIndexOf(".")); hs.set(sk, hs.has(par) ? hs.get(par) : hs.get("0")); } here = hs.get(sk); if (w0 === "cd" || w0 === "pushd") { let ci = 1; while (ci < argv.length && /^-[LPpe@]+$/.test(argv[ci])) ci++; if (argv[ci] === "--") ci++; const cdArg = argv[ci] ?? "~", nxt = /[*?\[{$\`]/.test(expandHome(cdArg)) && pathHit(cdArg, here) ? dirs[0] : argPath(cdArg, here); if (!(hasParen && here && dirs.some((d) => under(here, d)) && !(nxt && dirs.some((d) => under(nxt, d))))) hs.set(sk, nxt); continue; }
+    const sk = String(c.nested || "0"); if (!hs.has(sk)) { const par = sk.slice(0, sk.lastIndexOf(".")); hs.set(sk, new Set(hs.get(par) || hs.get("0"))); } const heres = hs.get(sk); if (w0 === "popd") { heres.add(null); continue; } if (w0 === "cd" || w0 === "pushd") { let ci = 1; while (ci < argv.length && /^-[LPpe@]+$/.test(argv[ci])) ci++; if (argv[ci] === "--") ci++; if (w0 === "pushd" && ci >= argv.length) { heres.add(null); continue; } const cdArg = argv[ci] ?? "~", ea = expandHome(cdArg), spec = ea.startsWith("~") || ea.startsWith("-") || (w0 === "pushd" && /^\+\d+$/.test(ea)), nxts = spec ? [null] : [...heres].map((h) => (/[*?\[{$\`]/.test(ea) && pathHit(cdArg, h) ? dirs[0] : argPath(cdArg, h))); if (!keepPrev && w0 === "cd") hs.set(sk, new Set(nxts)); else for (const x of nxts) heres.add(x); continue; } for (const here of heres) {
     const inside = here && dirs.some((d) => under(here, d));
     for (const r of c.redirects || []) {
       if (r.op.includes(">") && !/^(\d+|-)$/.test(r.target)) {
@@ -139,12 +139,12 @@ export function bashTouchesProtected(cmd, cwd, dirs, opts = {}) {
     const write = ALWAYS_WRITE.has(w0) || (w0 === "sed" && argv.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) ||
       ((w0 === "curl" || w0 === "wget") && argv.some((a) => /^(-o|-O|--output|--output-document)/.test(a))) ||
       (w0 === "find" && argv.some((a) => a === "-delete" || a === "-exec" || a === "-execdir"));
-    if (write && (hitDesc || inside || (ANCESTOR_DANGER.has(w0) && hitAnc))) return true;
-    if (INTERPRETERS.has(w0) && (mentions(c.raw, dirs) || argv.slice(1).some((a) => mentions(a, dirs) || (!a.startsWith("-") && /[*?\[{$\`]/.test(a) && pathHit(a, here))) || inside)) {
-      if (!inside && verifiedReadOnlyMonitor(cmd, c, all.length, dirs, opts)) continue;
+    if (write && (hitDesc || inside || (!here && (!targets.some((a) => !a.startsWith("-")) || w0 === "curl" || w0 === "wget")) || (ANCESTOR_DANGER.has(w0) && hitAnc))) return true;
+    if (INTERPRETERS.has(w0) && (mentions(c.raw, dirs) || argv.slice(1).some((a) => mentions(a, dirs) || (!a.startsWith("-") && (/[*?\[{$\`]/.test(a) || !here) && pathHit(a, here))) || inside)) {
+      if (!inside && here && verifiedReadOnlyMonitor(cmd, c, all.length, dirs, opts)) continue;
       return true;
     }
-  } }
+  } } }
   return false;
 }
 
@@ -392,7 +392,7 @@ export async function decide(call, deps) {
     if (rawIn === null || /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]|\{(?!enter\})[^}]*\}/i.test(rawIn)) return deny(res, "Do not send interactive control or editing keys into a running shell. Run a new bash command instead, so the guard can check it.");
     const chunk = rawIn.replace(/\{enter\}|\r\n?/gi, "\n"), shIn = deps.shellInput || (deps.shellInput = new Map()), shKey = String(args.shellId ?? args.id ?? "default"), full = (shIn.get(shKey) || "") + chunk;
     if (full.length > 8192) return deny(res, "Interactive shell input is too long to verify safely. Run a new bash command instead.");
-    const tr = full.replace(/\n+$/, ""); for (const t of new Set([chunk, tr.split("\n").at(-1) || "", tr.replace(/(?<!\\)(?:\\\\)*\\\n/g, "").split("\n").at(-1) || "", full])) { const cl = classify(t, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }), kinds = cl.findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit"); if (kinds.length || cl.findings.some((f) => f.rule === "push-implicit") || bashTouchesProtected(t, cwd, dirs)) return deny(res, `Do not type ${kinds[0] || "this command"} into a running shell. Run it as a new bash command, so the guard can check it.`); }
+    const tr = full.replace(/\n+$/, ""), nl = []; for (let i = 0; i < tr.length; i++) if (tr[i] === "\n") nl.push(i + 1); if (nl.length > 64) return deny(res, "Interactive shell input has too many lines to verify safely. Run a new bash command instead."); for (const t of new Set([chunk, tr.split("\n").at(-1) || "", tr.replace(/(?<!\\)(?:\\\\)*\\\n/g, "").split("\n").at(-1) || "", full, tr, ...nl.map((i) => tr.slice(i))])) { const cl = classify(t, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }), kinds = cl.findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit"); if (kinds.length || cl.findings.some((f) => f.rule === "push-implicit") || bashTouchesProtected(t, cwd, dirs)) return deny(res, `Do not type ${kinds[0] || "this command"} into a running shell. Run it as a new bash command, so the guard can check it.`); }
     shIn.set(shKey, full); return res;
   }
 

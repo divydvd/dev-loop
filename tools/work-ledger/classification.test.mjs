@@ -475,6 +475,34 @@ test("SJ11: arithmetic ${...} paren mismatch fails closed in linear time and gh 
   assert.equal(rules('gh pr edit "$PR" -t "$TITLE"').includes("review-request"), false);
 });
 
+test("SJ12: arithmetic escaped/quoted subshells, unquoted ${...}/$(...)/backticks in ghFindings, and --tags push-implicit", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  // F-1: backslash-escaped \$( with case ) inside (( ${...} )) and single quote inside "$(( ... ))"
+  assert.equal(classify("(( : ${x:-\\$( case x in a) ;; b) ;; c) ;; esac )} ; git push --force origin main ))", { cwd: "/repo" }).over, true);
+  assert.equal(classify("(( : $(case x in a) ;; b) ;; esac) ; git push --force origin main ))", { cwd: "/repo" }).over, true);
+  const zshQuote = classify('false && echo "$(( \' ))" || git push --force origin main ; : "\' ))"', { cwd: "/repo" });
+  assert.equal(zshQuote.over, true);
+  assert.equal(zshQuote.findings.some((f) => f.rule === "force-push"), true);
+
+  // F-3: unquoted ${...}, $(...), and backtick expansions in gh pr edit / merge fail closed
+  for (const cmd of [
+    'OPTS="title --add-reviewer @copilot"; gh pr edit 42 -t ${OPTS}',
+    'OPTS="42 --add-reviewer @copilot"; gh pr edit -t "Title" ${OPTS}',
+    "gh pr edit 42 -t $(echo title --add-reviewer @copilot)",
+    "gh pr edit 42 -t `echo title --add-reviewer @copilot`",
+    'OPTS="x --add-reviewer @copilot"; gh pr edit 42 -t${OPTS}',
+  ]) {
+    assert.equal(rules(cmd).includes("review-request"), true, `must fail closed on: ${cmd}`);
+  }
+  assert.equal(rules('OPTS="s --admin"; gh pr merge 42 -t ${OPTS}').includes("merge"), true);
+  assert.equal(rules('gh pr edit 42 -t "${TITLE}" -b "$(echo ok)"').includes("review-request"), false);
+
+  // F-4: git push --tags emits push-implicit with colonless refs/tags/*
+  const tagImp = classify("git push --tags origin", { cwd: "/repo" }).findings.find((f) => f.rule === "push-implicit");
+  assert.deepEqual(tagImp?.colonless, ["refs/tags/*"]);
+});
+
+
 
 
 
