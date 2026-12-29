@@ -2555,6 +2555,118 @@ console.log("sj12 ext passed");
   assert.match(run.stdout, /sj12 ext passed/);
 });
 
+test("SJ13a: decide allows ordinary $(...) single-quote commands", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (command, cwd = "/Users/me/projects/app") =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd, sessionId: "s1" }, pDeps)).deny);
+
+  assert.equal(await pCheck("SHA=$(git log -1 --format='%H') && echo $SHA"), false);
+  assert.equal(await pCheck('MSG="$(printf \'%s\' ok)" && echo "$MSG"'), false);
+});
+
+test("SJ13c: decide blocks wildcard and brace cd into protected parent while allowing unrelated braces", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (command, cwd = "/Users/me/projects/app") =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd, sessionId: "s1" }, pDeps)).deny);
+
+  assert.equal(await pCheck("rm -rf build/{debug,release}"), false);
+
+  for (const bad of [
+    "cd /Users/me/.copilo? && rm -rf work-ledger",
+    "cd /Users/me/.{other,copilot} && rm -rf work-ledger",
+    "cd /Users/me/.copilo? && rm -rf .",
+    "cd /Users/me/.copilo?/work-ledger && echo x > ledger.json",
+  ]) {
+    assert.equal(await pCheck(bad), true, `bashTouchesProtected must block: ${bad}`);
+  }
+});
+
+test("SJ13b: postToolUse parses shellId containing '>' for read_bash settlement and failed sync bash", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj13b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  const ledgerDir = path.join(tmp, "ledger");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const gitEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const k of Object.keys(gitEnv)) if (k.startsWith("GIT_") && k !== "GIT_CONFIG_NOSYSTEM") delete gitEnv[k];
+  delete gitEnv.NODE_TEST_CONTEXT;
+  execFileSync("git", ["init", "-q", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.co"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "t"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-q", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-q", "-m", "init"], { env: gitEnv });
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const stateFile = path.join(tmp, "gh-state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ head: "0000000000000000000000000000000000000000", req: false }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const a = process.argv.slice(2);
+if (a[0] === "pr" && a[1] === "view") {
+  const revs = ["1", "2", "3"].map((c) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: c.repeat(40) } }));
+  const reqs = st.req ? [{ login: "Copilot" }] : [];
+  process.stdout.write(JSON.stringify({ number: 42, state: "OPEN", headRefOid: st.head, url: "https://github.com/example/project/pull/42", reviews: revs, reviewRequests: reqs }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const driver = path.join(tmp, "sj13-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(path.join(ledgerDir, "ledger.json"))}, "utf8"));
+
+// 1. Failed sync bash with shellId "foo>bar" and exit code 1 must NOT consume review grant
+callbacks.get("user.message")({ id: "u1", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b1", toolArgs: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot", shellId: "foo>bar" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b1", toolArgs: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot", shellId: "foo>bar" }, toolResult: { resultType: "success", textResultForLlm: "error\\n<shellId: foo>bar completed with exit code 1>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "exit code 1 on shellId foo>bar must preserve grant");
+
+// 2. Backgrounded push on shellId "foo>bar" settles on read_bash completion
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b2", toolArgs: { command: "git push origin feat", shellId: "foo>bar" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b2", toolArgs: { command: "git push origin feat", shellId: "foo>bar" }, toolResult: { resultType: "success", textResultForLlm: "<command with shellId: foo>bar is still running...>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false }));
+await options.hooks.onPostToolUse({ toolName: "read_bash", toolCallId: "rb2", toolArgs: { shellId: "foo>bar" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: foo>bar completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "read_bash completion on shellId foo>bar must settle push and consume grant");
+console.log("sj13b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj13-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj13b passed/);
+});
+
 
 
 

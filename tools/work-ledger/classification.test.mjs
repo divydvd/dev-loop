@@ -502,6 +502,50 @@ test("SJ12: arithmetic escaped/quoted subshells, unquoted ${...}/$(...)/backtick
   assert.deepEqual(tagImp?.colonless, ["refs/tags/*"]);
 });
 
+test("SJ13a: speculative closeP preserves ordinary $(...) quotes and subshells without setting over=true", () => {
+  for (const ok of [
+    "SHA=$(git log -1 --format='%H') && echo $SHA",
+    'MSG="$(printf \'%s\' ok)" && echo "$MSG"',
+    'X=$(printf "%s" "\\$1") && echo "$X"',
+    "Y=$( (echo 'hi') ) && echo \"$Y\"",
+    'Z="$( (echo \'hi\') )" && echo "$Z"',
+  ]) {
+    const cl = classify(ok, { cwd: "/repo" });
+    assert.equal(cl.over, false, `ordinary command must keep over=false: ${ok}`);
+    assert.deepEqual(cl.findings, [], `ordinary command must emit no findings: ${ok}`);
+  }
+});
+
+test("SJ13b: zsh double-quote + heredoc inside \"$(( \\\" ))\" fails closed", () => {
+  const zshDqHeredoc = classify('false && echo "$(( " ))" && cat <<EOF\n))\nEOF\ngit push --force origin main # "', { cwd: "/repo" });
+  assert.equal(zshDqHeredoc.over, true);
+  assert.equal(zshDqHeredoc.findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(zshDqHeredoc.findings.some((f) => f.rule === "push-main"), true);
+});
+
+test("SJ13c: unquoted brace expansion in git push and gh pr edit/merge fails closed while reflog @{0} stays allowed", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  for (const [cmd, expectedRule] of [
+    ["git push --dry-run --{no-dry-run,force} origin main", "force-push"],
+    ["git push --dry-run --{no-dry-run,force} origin main", "push-main"],
+    ["OPTS='--no-dry-run --force'; git push --dry-run $OPTS origin main", "force-push"],
+    ["git push origin {feat,main}", "push-main"],
+    ["{git,push,--force,origin,main}", "force-push"],
+    ["gh pr edit 12 -R o/r --{title=x,add-reviewer=@copilot}", "review-request"],
+    ["gh pr merge 12 --{squash,admin}", "merge"],
+  ]) {
+    assert.equal(rules(cmd).includes(expectedRule), true, `${cmd} must include ${expectedRule}`);
+  }
+  const mergeBrace = classify("gh pr merge 12 --{squash,admin}", { cwd: "/repo" }).findings.find((f) => f.rule === "merge");
+  assert.equal(mergeBrace?.admin, true);
+  const reflogPush = classify("git push origin HEAD@{0}:feat", { cwd: "/repo" });
+  assert.equal(reflogPush.over, false);
+  assert.equal(reflogPush.findings.some((f) => f.rule === "force-push" || f.rule === "push-main"), false);
+  const mkdirBrace = classify("mkdir -p src/{a,b} && echo {1..5}", { cwd: "/repo" });
+  assert.equal(mkdirBrace.over, false);
+  assert.deepEqual(mkdirBrace.findings, []);
+});
+
 
 
 
