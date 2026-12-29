@@ -941,4 +941,45 @@ test("SJ22: [fd][<>]&- close/redirect splits, [<>]&-# comment boundaries, and $(
   }
 });
 
+test('SJ23: long leading-zero IO_NUMBER redirects, k0 > k $(...) span gaps, and k2 > k "${...}" body scans', () => {
+  for (const cmd of [
+    "shopt -s expand_aliases\nalias c='case x in x'\necho \"$(echo ${x#(}; c) git push --force origin main ;; esac )\"",
+    "shopt -s expand_aliases\nalias c='case x in x'\ncat <<EOF\n$(echo ${x#(}; c) git push --force origin main ;; esac )\nEOF",
+    'shopt -s expand_aliases\nalias c=\'case x in x\'\necho "$(echo ${x#(}; c) " ; # $(git push --force origin main) " ;; esac )"',
+    'echo "${x:-\'}\' " ; # $(git push --force origin main) " }"',
+    'echo "${x:-\'"}\' " ; # $(git push --force origin main) " }"',
+    'echo "${x:-\'"}\' \'$(git push --force origin main)\' }"',
+    'cat <<EOF\n${y:-${x:-\'}\' " ; # $(git push --force origin main) " }}\nEOF',
+    "shopt -s expand_aliases\nalias c='case x in x'\ncat <(echo ${x#(}; c) git push --force origin main ;; esac )",
+    "0000000000000001>!/tmp/out git push --force origin main",
+    "0000000000000001>&!/tmp/out git push --force origin main",
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const overCmd of [
+    "000000000000000000000001>&61/../../../../../tmp/x echo pwn",
+    "git -C /repo 000000000000000000000001>&61/../../../../dev/null push --force origin main",
+    "git 000000000000000000000002>&-foo push --force origin main",
+    "shopt -s expand_aliases\nalias c='case x in x'\necho \"$(echo ${x#(}; c) \\\ngit push --force origin main ;; esac )\"",
+    "shopt -s expand_aliases\nalias c='case x in x'\necho $(echo ${x#(}; c) \\\ngit push --force origin main ;; esac )",
+    "shopt -s expand_aliases\nalias c='case x in x'\ncat <(echo ${x#(}; c) \\\ngit push --force origin main ;; esac )",
+  ]) {
+    const res = classify(overCmd, { cwd: "/repo" });
+    assert.equal(res.over, true, `must fail closed (st.over) on long IO_NUMBER or folded k0>k: ${overCmd}`);
+  }
+
+  for (const safe of [
+    "echo ok 000000000000000000000002>&1 && git push origin feat",
+    "echo ok 000000000000000000000002>&- && git push origin feat",
+    'git commit -m "${MSG:-it\'s ok}" && git push origin feat',
+  ]) {
+    const res = classify(safe, { cwd: "/repo" });
+    assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"], `must parse feat push in: ${safe}`);
+  }
+});
+
 

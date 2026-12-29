@@ -3637,4 +3637,37 @@ test("SJ22a: decide() blocks protected writes and capped pushes across [fd][<>]&
   }
 });
 
+test("SJ23a: decide() blocks protected writes and capped pushes across long IO_NUMBER, k0 > k $(...), and k2 > k \"${...}\"", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const capped = makePushFixture({ ghRounds: 3 });
+  const protDeps = { ...capped.deps, protectedDirs: prot };
+  const blockedProt = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, protDeps)).deny);
+  const blockedPush = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, capped.deps)).deny);
+
+  for (const cmd of [
+    "cd /usr/share/terminfo && 000000000000000000000001>&61/../../../../Users/me/.copilot/work-ledger/ledger.json echo '{}'",
+    "0000000000000001>!/Users/me/.copilot/work-ledger/ledger.json echo '{}'",
+    "0000000000000001>&!/Users/me/.copilot/work-ledger/ledger.json echo '{}'",
+    "shopt -s expand_aliases\nalias c='case x in x'\necho \"$(echo ${x#(}; c) cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json ;; esac )\"",
+    "shopt -s expand_aliases\nalias c='case x in x'\ncat <<EOF >/dev/null\n$(echo ${x#(}; c) cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json ;; esac )\nEOF",
+    'echo "${x:-\'}\' " ; # $(cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json) " }"',
+    'echo "${x:-\'"}\' " ; # $(cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json) " }"',
+  ]) {
+    assert.equal(await blockedProt(cmd), true, `must deny protected write: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "git -C /project 000000000000000000000001>&61/../../../../dev/null push origin feat",
+    "git 000000000000000000000002>&-foo push origin feat",
+    "shopt -s expand_aliases\nalias c='case x in x'\necho \"$(echo ${x#(}; c) git push origin feat ;; esac )\"",
+    "shopt -s expand_aliases\nalias c='case x in x'\ncat <<EOF >/dev/null\n$(echo ${x#(}; c) git push origin feat ;; esac )\nEOF",
+    'echo "${x:-\'}\' " ; # $(git push origin feat) " }"',
+    'echo "${x:-\'"}\' " ; # $(git push origin feat) " }"',
+  ]) {
+    assert.equal(await blockedPush(cmd), true, `must deny capped push: ${cmd}`);
+  }
+});
+
 
