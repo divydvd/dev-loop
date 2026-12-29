@@ -1535,13 +1535,15 @@ assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).le
 const muCmd = "(git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true";
 assert.equal(await pre(muCmd, { toolCallId: "mu1" }), undefined);
 await post(muCmd, "<shellId: 4 completed with exit code 0>", { toolCallId: "mu1" });
-assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked push+review when prHead is null must preserve grant");
+setGh({ failHead: false, requested: false });
+await pre("git status");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked push+review when prHead recovers unchanged must preserve grant");
 
-setGh({ failHead: false, requested: true });
+setGh({ failHead: true, requested: true });
 assert.equal(await pre("gh pr edit 42 -R example/project --add-reviewer @copilot || true", { toolCallId: "mr1" }), undefined);
 await post("gh pr edit 42 -R example/project --add-reviewer @copilot || true", "<shellId: 5 completed with exit code 0>", { toolCallId: "mr1" });
 assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "masked review when wasReq=true must preserve grant");
-setGh({ requested: false });
+setGh({ failHead: false, requested: false });
 
 // 4. CS-2: Failed stop_bash ("session not found") cleans up shellPosts and releases grantLeases when remote did not advance
 assert.equal(await pre("git push origin feat", { toolCallId: "bg1", toolArgs: { shellId: "gone-sh" } }), undefined);
@@ -3238,13 +3240,132 @@ console.log("sj17b passed");
   assert.match(run.stdout, /sj17b passed/);
 });
 
+test("SJ18a: bashTouchesProtected blocks non-BMP, pre-cmd redirect, and line-continued brace/shortloop writes", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (cmd) => Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/Users/me/projects/app", sessionId: "s1" }, pDeps)).deny);
+  for (const bad of [
+    "echo 🚀🚀; {rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "</dev/null {rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "2>&1 {rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "true && \\\n{rm -rf /Users/me/.copilot/work-ledger/ledger.json}",
+    "zsh -c 'whi\\\nle [[ 1 = 1 ]] { rm -rf /Users/me/.copilot/work-ledger/ledger.json; break }'",
+  ]) {
+    assert.equal(await pCheck(bad), true, `must block protected touch: ${bad}`);
+  }
+});
 
+test("SJ18b: settlePosts holds lease and consumes grant on masked standalone review and same-SHA review-upgrade during gh outage", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const root = path.dirname(new URL(import.meta.url).pathname);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj18b-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.invalid"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "T"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "1\n");
+  execFileSync("git", ["-C", repoDir, "add", "a.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { env: gitEnv });
+  const shaCur = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  const stateFile = path.join(tmp, "gh-state.json"), fakeGh = path.join(tmp, "fake-gh");
+  fs.writeFileSync(stateFile, JSON.stringify({ online: true, head: shaCur, rounds: 3, req: false }));
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "view") {
+  if (!st.online) { process.stderr.write("error connecting to api.github.com\\n"); process.exit(1); }
+  process.stdout.write(JSON.stringify({
+    number: 42, headRefOid: st.head, state: "OPEN", headRefName: "feat", url: "https://github.com/example/project/pull/42",
+    reviews: Array.from({ length: st.rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: String(i + 1).repeat(40) } })),
+    reviewRequests: st.req ? [{ login: "copilot-pull-request-reviewer[bot]" }] : [],
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    { mode: 0o755 },
+  );
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import ${JSON.stringify(path.join(root, "extension.mjs"))};
+await new Promise((r) => setTimeout(r, 60));
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const sendOwner = (id, content) => { const p = globalThis.ledgerTestHost.nextLog(); callbacks.get("user.message")({ id, data: { content } }); return p; };
+const setGh = (p) => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")), ...p }));
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+await options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command: "echo init" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
 
+let off = 0;
+const origNow = Date.now;
+Date.now = () => origNow() + off;
 
+// 1. Masked standalone review during gh outage holds grant lease and consumes grant when gh recovers with req=true
+await sendOwner("g-rev", "review again #42");
+const rCmd = "(gh pr edit 42 -R example/project --add-reviewer @copilot) || true";
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r1", toolArgs: { command: rCmd }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+setGh({ online: false, req: true });
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "r1", toolArgs: { command: rCmd }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 1 completed with exit code 0>" }, workingDirectory: process.cwd() });
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r1b", toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "grant not yet consumed while gh is offline");
+setGh({ online: true, req: false });
+const r2 = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r2", toolArgs: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(r2?.permissionDecision, "deny", "grant must stay leased while standalone review retry is pending");
+assert.match(r2?.permissionDecisionReason || "", /A Copilot review was already requested for #42/);
+const r2p = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r2p", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(r2p?.permissionDecision, "deny", "git push must also see leased grant while standalone review retry is pending");
+assert.match(r2p?.permissionDecisionReason || "", /Copilot review rounds/);
+setGh({ online: true, req: true });
+off += 6000;
+assert.equal((await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "r3", toolArgs: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }))?.permissionDecision, "deny", "grant must be consumed once gh recovers with copilotRequested=true");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0);
 
-
-
-
-
-
-
+// 2. Masked same-SHA review-upgrade (remoteSha === localSha, !wasReq) during gh outage holds lease and fails closed on TTL expiry
+setGh({ online: true, req: false });
+await sendOwner("g-up", "review again #42");
+const uCmd = "(git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot) || true";
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u1", toolArgs: { command: uCmd }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+setGh({ online: false, req: true });
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "u1", toolArgs: { command: uCmd }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 2 completed with exit code 0>" }, workingDirectory: process.cwd() });
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u1b", toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+setGh({ online: true, req: false });
+const u2 = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u2", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(u2?.permissionDecision, "deny", "same-SHA review-upgrade must stay leased during gh outage");
+assert.match(u2?.permissionDecisionReason || "", /Copilot review rounds/);
+setGh({ online: false });
+off += 670000;
+await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u2b", toolArgs: { command: "git status" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "expired offline review-upgrade must fail closed and consume grant");
+setGh({ online: true, req: false });
+assert.equal((await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "u3", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }))?.permissionDecision, "deny");
+console.log("sj18b passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj18-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 20000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj18b passed/);
+});

@@ -708,11 +708,37 @@ test("SJ17: tight zsh brace/SHORT_LOOPS groups and closeP case ! subject words +
   assert.deepEqual(reflogPush?.branches, ["feat"]);
 });
 
+test("SJ18: non-BMP normB offsets, bounded brackEnd POSIX classes/depth, line continuations, pre-cmd redirects, and case {a words", () => {
+  for (const cmd of [
+    "echo 🚀🚀; { git push --force origin main; }",
+    "echo 🎉🎉🎉; {git push --force origin main}",
+    "zsh -c 'echo 🚀; while [[ 1 = 1 ]] { git push --force origin main; break }'",
+    'echo "$(case "x" in (x|[[:) echo "(" ;; esac)"; git push --force origin main; echo ":]])) #"',
+    'echo "$(case "x" in (x|[[.) echo "(" ;; esac)"; git push --force origin main; echo ".]])) #"',
+    'echo "$(case "x" in (x|[[=) echo "(" ;; esac)"; git push --force origin main; echo "=]])) #"',
+    "true && \\\n{git push --force origin main}",
+    "zsh -c 'whi\\\nle [[ 1 = 1 ]] { git push --force origin main; break }'",
+    "{ echo ok } alw\\\nays { git push --force origin main }",
+    'echo "$(ca\\\nse x i\\\nn x) echo ")" ;; es\\\nac)"; git push --force origin main #"',
+    "# comment \\\ngit push --force origin main",
+    "</dev/null {git push --force origin main}",
+    "2>&1 {git push --force origin main}",
+    '>"/tmp/a b" {git push --force origin main}',
+    'echo "$(</dev/null case x in x) echo ")" ;; esac)"; git push --force origin main #"',
+    'zsh -c \'echo "$(case x { (x) echo "(" {a ;; })"; git push --force origin main; echo ")) #"\'',
+    'zsh -c \'echo "$(case x { (x) echo "(" { ;; })"; git push --force origin main; echo ")) #"\'',
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+  const validPosix = classify('echo "$(case a in [[:alpha:]]) echo ok ;; esac)" && git push origin feat', { cwd: "/repo" });
+  assert.equal(validPosix.over, false);
+  assert.deepEqual(validPosix.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
 
-
-
-
-
-
-
-
+  let deep = "git push --force origin main";
+  for (let i = 0; i < 40; i++) deep = `echo [$(case x in [a]) ${deep} ;; esac)]`;
+  const deepRes = classify(deep, { cwd: "/repo" });
+  assert.equal(deepRes.over, true);
+  assert.ok(deepRes.findings.some((f) => f.rule === "force-push"));
+});
