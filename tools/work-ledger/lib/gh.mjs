@@ -56,12 +56,10 @@ function existingDir(d) {
 
 const COPILOT_REVIEWER_RE = /^copilot-pull-request-reviewer(?:\[bot\])?$/i, NO_PR_RE = /no pull requests found|could not resolve to a PullRequest/i, GH_HOST_MENTION_RE = /(?:^|[@./:])github\.com\.?(?:[:/?#]|$)/i, decPct = (x) => String(x || "").replace(/%[0-7][0-9a-fA-F]/g, (m) => decodeURIComponent(m));
 export function parseGithubRemoteUrl(url) {
-  const s = typeof url === "string" ? url.trim() : "", hasFrag = /^[a-z+.-]+:\/\//i.test(s) && /[?#]/.test(s), clean = hasFrag ? s.replace(/[?#][\s\S]*$/, "") : s;
-  if (!s) return { repo: null, mentionsGithub: false };
+  const s = typeof url === "string" ? url.trim() : "", hasFrag = /^[a-z+.-]+:\/\//i.test(s) && /[?#]/.test(s), clean = hasFrag ? s.replace(/[?#][\s\S]*$/, "") : s; if (!s) return { repo: null, mentionsGithub: false };
   const u = clean.match(/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/(?:([^/@\s]+)@)?([^/:@\s]+)(?::\d+)?\/([^\s]*)$/i) || clean.match(/^(?:([^/@:\s]+)@)?([^/:\s]+):([^\s]+)$/);
   if (!u || !/^(?:ssh\.)?github\.com$/i.test(decPct(u[2]))) return { repo: null, mentionsGithub: GH_HOST_MENTION_RE.test(decPct(s)) };
-  const pm = !hasFrag && !/%(?![0-9a-fA-F]{2})/.test(u[1] || "") ? decPct(u[3]).match(/^([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/) : null;
-  return { repo: pm ? pm[1].toLowerCase() : null, mentionsGithub: true };
+  const pm = !hasFrag && !/%(?![0-9a-fA-F]{2})/.test(u[1] || "") ? decPct(u[3]).match(/^([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/) : null; return { repo: pm ? pm[1].toLowerCase() : null, mentionsGithub: true };
 }
 export function parseCopilotReviews(reviews) {
   const seen = new Set(), copilotReviews = []; let total = 0;
@@ -84,6 +82,7 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
   };
   const pr = (d) => (d && d.headRefOid ? { pr: d.number, number: d.number, sha: d.headRefOid, state: d.state, branch: d.headRefName, repo: d.url ? normRepo(d.url.replace(/\/pull\/\d+.*$/, "")) : null, ...(Array.isArray(d.reviews) ? parseCopilotReviews(d.reviews) : {}), ...(Array.isArray(d.reviewRequests) ? { copilotRequested: d.reviewRequests.some((r) => COPILOT_REVIEWER_RE.test(r?.login || r?.name || r?.slug || "")) } : {}) } : null);
   const FIELDS = "number,headRefOid,state,headRefName,url,reviews,reviewRequests";
+  const numPrState = async (repo, b, cwd) => { const r = await run(gh, ["pr", "list", "--head", b, "--state", "open", "--limit", "5", ...(repo ? ["-R", repo] : []), "--json", `${FIELDS},isCrossRepository`], { cwd: existingDir(cwd) }); if (r.code !== 0) return { status: "error", pr: null }; try { const a = JSON.parse(r.stdout); if (!Array.isArray(a)) return { status: "error", pr: null }; const m = a.filter((x) => x && !x.isCrossRepository && (!x.headRefName || x.headRefName === b)).map(pr).filter(Boolean).sort((x, y) => (y.copilotRounds ?? 0) - (x.copilotRounds ?? 0)); return m.length ? { status: "ok", pr: m[0] } : { status: "none", pr: null }; } catch { return { status: "error", pr: null }; } };
   return {
     gh,
     async prHead(repo, number) {
@@ -91,16 +90,14 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
       return pr(await ghJson(["pr", "view", String(number), "-R", repo, "--json", FIELDS]));
     },
     async prForBranch(repo, branch, cwd) {
-      if (!branch || branch.startsWith("-")) return null;
-      const info = pr(await ghJson(["pr", "view", branch, ...(repo ? ["-R", repo] : []), "--json", FIELDS], cwd));
-      return info && (!info.branch || info.branch === branch) ? info : null;
+      if (!branch || branch.startsWith("-")) return null; if (/^\d+$/.test(branch)) return (await numPrState(repo, branch, cwd)).pr;
+      const info = pr(await ghJson(["pr", "view", branch, ...(repo ? ["-R", repo] : []), "--json", FIELDS], cwd)); return info && (!info.branch || info.branch === branch) ? info : null;
     },
     async prPushState(repo, branch, cwd) {
-      if (!branch || branch.startsWith("-")) return { status: branch ? "error" : "none", pr: null };
+      if (!branch || branch.startsWith("-")) return { status: branch ? "error" : "none", pr: null }; if (/^\d+$/.test(branch)) return numPrState(repo, branch, cwd);
       const r = await run(gh, ["pr", "view", branch, ...(repo ? ["-R", repo] : []), "--json", FIELDS], { cwd: existingDir(cwd) });
       if (r.code !== 0) return { status: NO_PR_RE.test(`${r.stderr || ""}\n${r.stdout || ""}`) ? "none" : "error", pr: null };
-      let d = null; try { d = JSON.parse(r.stdout); } catch { return { status: "error", pr: null }; } const b = pr(d);
-      return !b ? { status: "error", pr: null } : b.branch && b.branch !== branch ? { status: "none", pr: null } : { status: "ok", pr: b };
+      let d = null; try { d = JSON.parse(r.stdout); } catch { return { status: "error", pr: null }; } const b = pr(d); return !b ? { status: "error", pr: null } : b.branch && b.branch !== branch ? { status: "none", pr: null } : { status: "ok", pr: b };
     },
     async prCurrent(cwd) {
       if (!existingDir(cwd)) return null;
@@ -159,15 +156,12 @@ export function makeLookups({ gh = findGh(), git = findBinary("git") || "/usr/bi
       return repos.every((r) => r && r === repos[0]) ? repos[0] : null;
     },
     async pushRemote(cwd, b) { const br = b && b !== "HEAD" ? b : null; return (br && await gitOut(cwd, ["config", "--get", `branch.${br}.pushRemote`])) || await gitOut(cwd, ["config", "--get", "remote.pushDefault"]) || (br && await gitOut(cwd, ["config", "--get", `branch.${br}.remote`])) || "origin"; },
+    async pushTargets(cwd, remote, b) { const t = remote && /^[\w./-]+$/.test(remote) && !remote.startsWith("-") ? await gitOut(cwd, ["config", "--get-all", `remote.${remote}.push`]) : null; if (t) { const branches = []; let main = false, force = false, ambiguous = false; for (const raw of t.split("\n").map((s) => s.trim()).filter(Boolean)) { if (raw.startsWith("+")) force = true; const s = raw.replace(/^\+/, ""), i = s.lastIndexOf(":"), src = i >= 0 ? s.slice(0, i) : s, d = i >= 0 ? s.slice(i + 1) : s, br = d.replace(/^(?:refs\/)?heads\//, ""); if (!src || d.startsWith("refs/tags/")) continue; if (/^(main|master)$/i.test(br)) main = true; else if (/[*?\[\\]/.test(d) || !br || br === "HEAD" || br === "@" || br.startsWith("-")) ambiguous = true; else if (!branches.includes(br)) branches.push(br); } return { branches, main, force, ambiguous }; } const def = ((await gitOut(cwd, ["config", "--get", "push.default"])) || "simple").toLowerCase(); if (def === "matching") return { branches: [], main: true, force: false, ambiguous: true }; if ((def === "upstream" || def === "tracking") && b && b !== "HEAD") { const mr = await gitOut(cwd, ["config", "--get", `branch.${b}.merge`]), br = mr ? mr.replace(/^(?:refs\/)?heads\//, "") : ""; if (br) return { branches: /^(main|master)$/i.test(br) ? [] : [br], main: /^(main|master)$/i.test(br), force: false, ambiguous: br.startsWith("-") }; } return { branches: [], main: false, force: false, ambiguous: false }; },
     async pushRepos(cwd, remote) {
       if (!(await gitOut(cwd, ["rev-parse", "--git-dir"]))) return { repos: [], totalUrls: 0, mentionsGithub: true };
       const target = remote || "origin"; if (!target || target.startsWith("-")) return { repos: [], totalUrls: 0, mentionsGithub: false };
       let urls = await gitOut(cwd, ["remote", "get-url", "--push", "--all", "--", target]);
-      if (!urls) {
-        let rw = (await gitOut(cwd, ["ls-remote", "--get-url", "--", target])) || target, best = "", base = "";
-        for (const ln of ((await gitOut(cwd, ["config", "--get-regexp", "^url\\..*\\.pushinsteadof$"])) || "").split("\n")) { const m = ln.match(/^url\.(.+)\.pushinsteadof\s+(.+)$/i); if (m && target.startsWith(m[2]) && m[2].length > best.length) { best = m[2]; base = m[1]; } }
-        if (best) rw = base + target.slice(best.length); if (rw && rw !== target) urls = rw;
-      }
+      if (!urls) { let rw = (await gitOut(cwd, ["ls-remote", "--get-url", "--", target])) || target, best = "", base = ""; for (const ln of ((await gitOut(cwd, ["config", "--get-regexp", "^url\\..*\\.pushinsteadof$"])) || "").split("\n")) { const m = ln.match(/^url\.(.+)\.pushinsteadof\s+(.+)$/i); if (m && target.startsWith(m[2]) && m[2].length > best.length) { best = m[2]; base = m[1]; } } if (best) rw = base + target.slice(best.length); if (rw && rw !== target) urls = rw; }
       if (!urls) return { repos: [], totalUrls: 0, mentionsGithub: false };
       const lines = urls.split("\n").map((s) => s.trim()).filter(Boolean), repos = []; let mentionsGithub = false;
       for (const p of lines.map(parseGithubRemoteUrl)) { if (p.mentionsGithub) mentionsGithub = true; if (p.repo && !repos.includes(p.repo)) repos.push(p.repo); }

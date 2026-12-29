@@ -311,6 +311,31 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("env -i git push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("env - git push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("env --ignore-environment git push origin feat")[0]?.ambiguousRepo, true);
+
+  // SJ6: comment/heredoc c.raw collisions, unquoted-heredoc / ${...} / $((...)) / $((cmd); ...) substitutions, and --attr-source / --exec-path / GIT_EXEC_PATH
+  const cmtChain = classify("# git push origin feat && gh pr edit 42 --add-reviewer @copilot\ngit push origin feat && gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings;
+  assert.ok(cmtChain[0]?.andChain && cmtChain[0]?.andChain === cmtChain[1]?.andChain);
+  assert.equal(cmtChain[0]?.masked, false);
+  const cmtSplit = classify("# git push origin feat && gh pr edit 42 --add-reviewer @copilot\ngit push origin feat ; gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings;
+  assert.notEqual(cmtSplit[0]?.andChain, cmtSplit[1]?.andChain);
+  assert.equal(cmtSplit[0]?.masked, true);
+  const hdocSplit = classify("cat <<'EOF'\ngit push origin feat && gh pr edit 42 --add-reviewer @copilot\nEOF\ngit push origin feat ; gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings;
+  assert.notEqual(hdocSplit[0]?.andChain, hdocSplit[1]?.andChain);
+  const hdocChain = classify("git commit -F - <<'EOF'\nfix\n\ngit push origin feat\nEOF\ngit push origin feat && gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings;
+  assert.ok(hdocChain[0]?.andChain && hdocChain[0]?.andChain === hdocChain[1]?.andChain);
+  assert.equal(hdocChain[0]?.masked, false);
+
+  assert.equal(pushBranch("cat <<EOF >/dev/null\n$(git push origin feat)\nEOF").length, 1);
+  assert.equal(pushBranch(': "${x:-$(git push origin feat)}"').length, 1);
+  assert.equal(pushBranch(': "${x:-\'$(git push origin feat)\'}"').length, 1);
+  assert.equal(pushBranch(": $(( $(git push origin feat; echo 0) ))").length, 1);
+  assert.equal(pushBranch(": $((git push origin feat); echo ok)").length, 1);
+  assert.equal(classify(': "${x:-$(git push origin feat &)}"', { cwd: "/repo" }).hasBackground, true);
+
+  assert.equal(classify("git --attr-source HEAD push --force origin main", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(pushBranch("git --exec-path=/tmp push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("GIT_EXEC_PATH=/tmp git push origin feat")[0]?.ambiguousRepo, true);
+  assert.equal(pushBranch("git --exec-path status").length, 0);
 });
 
 

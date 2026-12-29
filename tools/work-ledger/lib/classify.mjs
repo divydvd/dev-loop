@@ -80,7 +80,8 @@ function gitFindings(argv, ctx, out) {
       cwd = resolveCd(cwd, a.slice(2)); unknownRepo ||= parentPath(a.slice(2));
       i++; continue;
     }
-    if (/^(-c|--git-dir|--work-tree|--namespace|--config-env)(=|$)/.test(a) || /^-c./.test(a)) {
+    if (a === "--attr-source") { i += 2; continue; } if (a === "--exec-path") return;
+    if (/^(-c|--git-dir|--work-tree|--namespace|--config-env)(=|$)|^--exec-path=/.test(a) || /^-c./.test(a)) {
       unknownRepo = true; i += a.includes("=") || /^-c./.test(a) ? 1 : 2; continue;
     }
     i++;
@@ -140,7 +141,7 @@ function pushFindings(args, base, out, ctx) {
     pos.push(a);
   }
   if (dry) return;
-  const all = allOpt || mirOpt, refs = pos.slice(1), branches = [], branchSources = {};
+  const all = allOpt || mirOpt, refs = pos.slice(1), branches = [], branchSources = {}, barePush = refs.length === 0 && !all && !onlyTags && !del;
   let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || unknownOpt || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-")))), implicit = refs.length === 0 && !all && !onlyTags, ambiguousRef = all || unknownOpt, needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag || unknownOpt };
   for (const r of refs) {
@@ -159,8 +160,8 @@ function pushFindings(args, base, out, ctx) {
   if (fOpt || fLease || fInc || rForce) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
   if (ctx?.branchSwitched && needsCurrentBranch) ambiguousRef = true;
-  if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null, branchSwitched: Boolean(ctx?.branchSwitched) });
-  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), refMoved: Boolean(ctx?.refMoved), branchSwitched: Boolean(ctx?.branchSwitched), needsCurrentBranch, ambiguousRepo, ambiguousRef });
+  if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null, branchSwitched: Boolean(ctx?.branchSwitched), barePush });
+  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), refMoved: Boolean(ctx?.refMoved), branchSwitched: Boolean(ctx?.branchSwitched), needsCurrentBranch, ambiguousRepo, ambiguousRef, barePush });
 }
 
 const PR_EDIT_VALUE = new Set(["--add-reviewer", "--remove-reviewer", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee", "--add-project", "--remove-project", "--attach", "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-m", "--milestone"]);
@@ -404,33 +405,34 @@ function otherFindings(w0, argv, ctx, out) {
   }
 }
 
-const ENV_NAME_RE = /^(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|SSH|SSH_COMMAND|PROXY_COMMAND|CONFIG\w*)|HOME|XDG_CONFIG_HOME)(?:=|$)/, BG_RE = /(?<![&><;|])&(?!&|>)/, MASK_OP_RE = /[|;\n]|(?<![&><;|])&(?!&|>)/, unescEnvS = (x) => String(x || "").replace(/\\([_stn])/g, (_, ch) => (ch === "n" ? "\n" : " "));
+const ENV_NAME_RE = /^(?:GIT_(?:EXEC_PATH|DIR|WORK_TREE|COMMON_DIR|NAMESPACE|SSH|SSH_COMMAND|PROXY_COMMAND|CONFIG\w*)|HOME|XDG_CONFIG_HOME)(?:=|$)/, BG_RE = /(?<![&><;|])&(?!&|>)/, MASK_OP_RE = /[|;\n]|(?<![&><;|])&(?!&|>)/, unescEnvS = (x) => String(x || "").replace(/\\([_stn])/g, (_, ch) => (ch === "n" ? "\n" : " "));
 let chainSeq = 0;
-function closeP(s, i) { for (let d = 1; i < s.length; i++) { const c = s[i]; if (c === "\\") i++; else if (c === "'") { const j = s.indexOf("'", i + 1); i = j < 0 ? s.length : j; } else if (c === '"') { for (i++; i < s.length && s[i] !== '"'; i++) if (s[i] === "\\") i++; } else if (c === "(") d++; else if (c === ")" && !--d) return i; } return s.length; }
-function maskShell(s, subs = []) {
+function closeP(s, i, o = "(", cl = ")", dq = false) { for (let d = 1; i < s.length; i++) { const c = s[i]; if (c === "\\") i++; else if (!dq && c === "'") { const j = s.indexOf("'", i + 1); i = j < 0 ? s.length : j; } else if (c === '"') { for (i++; i < s.length && s[i] !== '"'; i++) if (s[i] === "\\") i++; } else if (c === o) d++; else if (c === cl && !--d) return i; } return s.length; }
+function scanExp(s, subs, xSubs, raw = false) { for (let i = 0, n = s.length, dq = raw; i < n; i++) { const c = s[i]; if (c === "\\") { i++; continue; } if (!raw && c === '"') { dq = !dq; continue; } if (!dq && c === "'") { const j = s.indexOf("'", i + 1); i = j < 0 ? n : j; continue; } if (c === "$" && s[i + 1] === "(") { const k = closeP(s, i + 2); if (s[i + 2] === "(" && closeP(s, i + 3) + 1 === k) scanExp(s.slice(i + 3, k - 1), subs, xSubs); else { const u = s.slice(i + 2, k); subs.push(u); xSubs.push(u); } i = k; } else if (c === "$" && s[i + 1] === "{") { const k = closeP(s, i + 2, "{", "}", dq); scanExp(s.slice(i + 2, k), subs, xSubs, dq); i = k; } else if (c === "`") { let k = i + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; const u = s.slice(i + 1, k); subs.push(u); xSubs.push(u); i = k; } } }
+function maskShell(s, subs = [], skip = new Uint8Array(s.length), xSubs = []) {
   let m = "", i = 0, n = s.length; const sp = (k) => " ".repeat(Math.max(0, k)), hdocs = [];
   while (i < n) {
     const c = s[i];
-    if (c === "\n" && hdocs.length) { let j = i + 1; for (const h of hdocs) while (j < n) { const e = s.indexOf("\n", j), ln = s.slice(j, e < 0 ? n : e); if ((h.strip ? ln.replace(/^\t+/, "") : ln) === h.delim) { j = e < 0 ? n : e; break; } j = e < 0 ? n : e + 1; } hdocs.length = 0; m += sp(j - i); i = j; continue; }
-    if (c === "<" && s[i + 1] === "<" && s[i + 2] !== "<") { const strip = s[i + 2] === "-"; let j = i + (strip ? 3 : 2), d = ""; while (j < n && (s[j] === " " || s[j] === "\t")) j++; const w0 = j; while (j < n && !/[\s;|&()<>]/.test(s[j])) { if (s[j] === "\\") { d += s[j + 1] || ""; j += 2; } else if (s[j] === "'" || s[j] === '"') { const q = s[j++], k = s.indexOf(q, j); d += s.slice(j, k < 0 ? n : k); j = k < 0 ? n : k + 1; } else d += s[j++]; } if (d) hdocs.push({ delim: d, strip }); m += s.slice(i, w0) + sp(j - w0); i = j; continue; }
-    if (c === "\\") { m += sp(Math.min(2, n - i)); i += 2; } else if (c === "'") { const j = s.indexOf("'", i + 1), e = j < 0 ? n : j + 1; m += sp(e - i); i = e; }
-    else if (c === "$" && s[i + 1] === "'") { let j = i + 2; while (j < n && s[j] !== "'") j += s[j] === "\\" ? 2 : 1; const e = Math.min(n, j + 1); m += sp(e - i); i = e; }
-    else if (c === '"') { let j = i + 1; while (j < n && s[j] !== '"') { if (s[j] === "\\") j += 2; else if (s[j] === "$" && s[j + 1] === "(" && s[j + 2] !== "(") { const k = closeP(s, j + 2); subs.push(s.slice(j + 2, k)); j = k + 1; } else if (s[j] === "`") { let k = j + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; subs.push(s.slice(j + 1, k)); j = k + 1; } else j++; } const e = Math.min(n, j + 1); m += sp(e - i); i = e; }
-    else if ((c === "$" || c === "<" || c === ">") && s[i + 1] === "(" && s[i + 2] !== "(") { const k = closeP(s, i + 2), e = Math.min(n, k + 1); subs.push(s.slice(i + 2, k)); m += sp(e - i); i = e; }
-    else if (c === "$" && s[i + 1] === "{") { let d = 1, j = i + 2; while (j < n && d) { if (s[j] === "\\") j++; else if (s[j] === "{") d++; else if (s[j] === "}") d--; j++; } const e = Math.min(n, j); m += sp(e - i); i = e; }
-    else if (c === "`") { let k = i + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; const e = Math.min(n, k + 1); subs.push(s.slice(i + 1, k)); m += sp(e - i); i = e; }
-    else if (c === "#" && (!i || /[\s;&|()]/.test(s[i - 1]))) { const j = s.indexOf("\n", i), e = j < 0 ? n : j; m += sp(e - i); i = e; }
+    if (c === "\n" && hdocs.length) { let j = i + 1; for (const h of hdocs) { const b0 = j; let bEnd = n; while (j < n) { const e = s.indexOf("\n", j), ln = s.slice(j, e < 0 ? n : e); if ((h.strip ? ln.replace(/^\t+/, "") : ln) === h.delim) { bEnd = j; j = e < 0 ? n : e; break; } j = e < 0 ? n : e + 1; } if (!h.qd) scanExp(s.slice(b0, bEnd), subs, xSubs, true); } hdocs.length = 0; skip.fill(1, i + 1, j); m += "\n" + sp(j - i - 1); i = j; continue; }
+    if (c === "<" && s[i + 1] === "<" && s[i + 2] !== "<") { const strip = s[i + 2] === "-"; let j = i + (strip ? 3 : 2), d = "", qd = false; while (j < n && (s[j] === " " || s[j] === "\t")) j++; const w0 = j; while (j < n && !/[\s;|&()<>]/.test(s[j])) { if (s[j] === "\\") { qd = true; d += s[j + 1] || ""; j += 2; } else if (s[j] === "'" || s[j] === '"') { qd = true; const q = s[j++], k = s.indexOf(q, j); d += s.slice(j, k < 0 ? n : k); j = k < 0 ? n : k + 1; } else d += s[j++]; } if (d) hdocs.push({ delim: d, strip, qd }); skip.fill(1, w0, j); m += s.slice(i, w0) + sp(j - w0); i = j; continue; }
+    if (c === "\\") { if (i + 1 < n) skip[i + 1] = 1; m += sp(Math.min(2, n - i)); i += 2; } else if (c === "'") { const j = s.indexOf("'", i + 1), e = j < 0 ? n : j + 1; skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if (c === "$" && s[i + 1] === "'") { let j = i + 2; while (j < n && s[j] !== "'") j += s[j] === "\\" ? 2 : 1; const e = Math.min(n, j + 1); skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if (c === '"') { let j = i + 1; while (j < n && s[j] !== '"') { if (s[j] === "\\") j += 2; else if (s[j] === "$" && s[j + 1] === "(") { const k = closeP(s, j + 2); if (s[j + 2] === "(") { if (closeP(s, j + 3) + 1 === k) scanExp(s.slice(j + 3, k - 1), subs, xSubs); else { const u = s.slice(j + 2, k); subs.push(u); xSubs.push(u); } } else subs.push(s.slice(j + 2, k)); j = k + 1; } else if (s[j] === "$" && s[j + 1] === "{") { const k = closeP(s, j + 2, "{", "}", true); scanExp(s.slice(j + 2, k), subs, xSubs, true); j = k + 1; } else if (s[j] === "`") { let k = j + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; subs.push(s.slice(j + 1, k)); j = k + 1; } else j++; } const e = Math.min(n, j + 1); skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if ((c === "$" || c === "<" || c === ">") && s[i + 1] === "(") { const k = closeP(s, i + 2), e = Math.min(n, k + 1); if (c === "$" && s[i + 2] === "(") { if (closeP(s, i + 3) + 1 === k) scanExp(s.slice(i + 3, k - 1), subs, xSubs); else { const u = s.slice(i + 2, k); subs.push(u); xSubs.push(u); } } else subs.push(s.slice(i + 2, k)); skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if (c === "$" && s[i + 1] === "{") { const k = closeP(s, i + 2, "{", "}"), e = Math.min(n, k + 1); scanExp(s.slice(i + 2, k), subs, xSubs); skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if (c === "`") { let k = i + 1; while (k < n && s[k] !== "`") k += s[k] === "\\" ? 2 : 1; const e = Math.min(n, k + 1); subs.push(s.slice(i + 1, k)); skip.fill(1, i + 1, e); m += sp(e - i); i = e; }
+    else if (c === "#" && (!i || /[\s;&|()<>]/.test(s[i - 1]))) { const j = s.indexOf("\n", i), e = j < 0 ? n : j; skip.fill(1, i, e); m += sp(e - i); i = e; }
     else { m += c; i++; }
   }
   return m;
 }
-const hasBg = (s, d = 0) => { if (d > 5) return false; const subs = [], m = maskShell(s, subs); return BG_RE.test(m) || subs.some((x) => hasBg(x, d + 1)); };
+const walkSubs = (subs, xSubs, d = 0) => { if (d > 5) return false; let bg = false; for (const x of subs) { const ns = [], m = maskShell(x, ns, undefined, xSubs); if (BG_RE.test(m) || walkSubs(ns, xSubs, d + 1)) bg = true; } return bg; };
 function parseCmds(src, depth = 0, inhEnv = false, inhMask = false, st = { bg: false }) {
   const out = []; if (depth > 4) return out;
-  const subs = [], m = maskShell(src, subs); if (BG_RE.test(m) || subs.some((x) => hasBg(x, 1))) st.bg = true;
+  const subs = [], skip = new Uint8Array(src.length), xSubs = [], m = maskShell(src, subs, skip, xSubs); if (BG_RE.test(m) || walkSubs(subs, xSubs, 1)) st.bg = true;
   let cur = 0, runId = ++chainSeq, prevNeg = false;
   for (const c of splitCommands(src, 0)) {
-    const p = !c.nested && c.raw ? src.indexOf(c.raw, cur) : -1; let end = cur;
+    let p = !c.nested && c.raw ? src.indexOf(c.raw, cur) : -1; while (p >= 0 && skip[p]) p = src.indexOf(c.raw, p + 1); let end = cur;
     if (!c.nested && c.raw) { if (p >= 0) { if (cur > 0 && (prevNeg || /[()|;\n]|(?<![&><;|])&(?!&|>)/.test(m.slice(cur, p)))) runId = ++chainSeq; end = p + c.raw.length; cur = end; } else runId = ++chainSeq; }
     const a = c.argv.slice(), extra = []; let envRepo = inhEnv;
     for (let j = 0, i = 0; i < a.length; i++) {
@@ -456,6 +458,7 @@ function parseCmds(src, depth = 0, inhEnv = false, inhMask = false, st = { bg: f
     if (c.heredoc && /^(bash|sh|zsh|dash|ksh)$/.test(basename(argv[0])) && !/^(bash|sh|zsh|dash|ksh)$/.test(basename(unwrap(c.argv).argv[0]))) extra.push(c.heredoc);
     for (const code of [...inline, ...extra]) for (const r of parseCmds(code, depth + 1, envRepo, masked, st)) out.push({ ...r, nested: true });
   }
+  for (const code of xSubs) for (const r of parseCmds(code, depth + 1, inhEnv, true, st)) out.push({ ...r, nested: true });
   return out;
 }
 

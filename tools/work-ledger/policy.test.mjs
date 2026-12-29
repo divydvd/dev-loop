@@ -34,6 +34,30 @@ test("prPushState distinguishes ok, none, and error responses from gh pr view", 
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
+if (args[0] === "pr" && args[1] === "list") {
+  const head = args[args.indexOf("--head") + 1];
+  if (head === "99") {
+    process.stdout.write(JSON.stringify([
+      { number: 990, headRefOid: "f".repeat(40), state: "OPEN", headRefName: "99", isCrossRepository: true, url: "https://github.com/example/project/pull/990", reviews: [] },
+      {
+        number: 99,
+        headRefOid: "e".repeat(40),
+        state: "OPEN",
+        headRefName: "99",
+        isCrossRepository: false,
+        url: "https://github.com/example/project/pull/99",
+        reviews: [
+          { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "a".repeat(40) } },
+          { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "b".repeat(40) } },
+          { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "c".repeat(40) } }
+        ]
+      }
+    ]));
+    process.exit(0);
+  }
+  process.stdout.write("[]");
+  process.exit(0);
+}
 const branch = args[2];
 if (branch === "open-feat" || branch === "42") {
   process.stdout.write(JSON.stringify({
@@ -80,9 +104,14 @@ process.exit(1);
   assert.equal(headInfo?.copilotRounds, 2);
   assert.equal(headInfo?.copilotReviews?.length, 2);
 
-  // Numeric branch name "42" must not collide with PR #42 whose headRefName is "open-feat"
+  // Numeric branch name "42" must not collide with PR #42 whose headRefName is "open-feat", while open same-repo numeric branch "99" resolves cleanly
   assert.deepEqual(await lookups.prPushState("example/project", "42", dir), { status: "none", pr: null });
   assert.equal(await lookups.prForBranch("example/project", "42", dir), null);
+  const num99 = await lookups.prPushState("example/project", "99", dir);
+  assert.equal(num99.status, "ok");
+  assert.equal(num99.pr?.number, 99);
+  assert.equal(num99.pr?.copilotRounds, 3);
+  assert.equal((await lookups.prForBranch("example/project", "99", dir))?.number, 99);
 
   assert.deepEqual(await lookups.prPushState("example/project", "no-pr", dir), { status: "none", pr: null });
   assert.deepEqual(await lookups.prPushState("example/project", "graphql-miss", dir), { status: "none", pr: null });
@@ -1545,6 +1574,198 @@ console.log("sj5 lifecycle passed");
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj5 lifecycle passed/);
 });
+
+test("SJ6: mixed gradle+push lease cleanup, live data vs prLeases, write_bash review, RISKY review, pushInsteadOf URL, and configured push refspecs", async (t) => {
+  // 1. SJ6-8: write_bash blocks interactive review-request and RISKY_COMMAND_RE matches review-request forms
+  const fx = makePushFixture({ ghRounds: 3 });
+  const wbRev = await decide(
+    { toolName: "write_bash", args: { shellId: "1", input: "gh pr edit 42 -R example/project --add-reviewer @copilot{enter}" }, cwd: "/project", sessionId: "s1" },
+    fx.deps,
+  );
+  assert.ok(wbRev.deny, "write_bash must block review-request");
+  assert.equal(policyMod.RISKY_COMMAND_RE.test("gh pr edit 42 --add-reviewer @copilot"), true);
+  assert.equal(policyMod.RISKY_COMMAND_RE.test("request_copilot_review"), true);
+
+  // 2. SJ6-4: decide() blocks guarded commands hidden inside unquoted heredoc / ${...} / $((cmd); ...)
+  for (const hidden of [
+    "cat <<EOF >/dev/null\n$(git push origin feat)\nEOF",
+    ': "${x:-$(git push origin feat)}"',
+    ": $((git push origin feat); echo ok)",
+  ]) {
+    const hd = await decide({ toolName: "bash", args: { command: hidden }, cwd: "/project", sessionId: "s1" }, fx.deps);
+    assert.ok(hd.deny, `expected hidden command to be denied: ${hidden}`);
+  }
+
+  // 3. SJ6-1, SJ6-2, SJ6-7 in real extension + real git repo
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj6-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname));
+  const repoDir = path.join(tmp, "repo");
+  const ledgerDir = path.join(tmp, "ledger");
+  const binDir = path.join(tmp, "bin");
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+
+  const { spawnSync } = await import("node:child_process");
+  const g = (...a) => {
+    const r = spawnSync("git", a, { cwd: repoDir, env: gitEnv, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+  };
+  g("init", "-b", "feat");
+  g("config", "user.name", "Test");
+  g("config", "user.email", "test@example.com");
+  g("remote", "add", "origin", "https://github.com/example/project.git");
+  fs.writeFileSync(path.join(repoDir, "gradlew"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  g("add", "gradlew");
+  g("commit", "-m", "init");
+  const headSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, env: gitEnv, encoding: "utf8" }).stdout.trim();
+
+  const statePath = path.join(tmp, "gh-state.json");
+  fs.writeFileSync(statePath, JSON.stringify({ rounds: 2, head: headSha, requested: false, total: 2, delayMs: 0 }));
+
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
+const args = process.argv.slice(2);
+const revs = Array.from({ length: st.rounds }, (_, i) => ({
+  author: { login: "copilot-pull-request-reviewer[bot]" },
+  state: "COMMENTED",
+  commit: { oid: String(i + 1).repeat(40).slice(0, 40) }
+}));
+while (revs.length < (st.total ?? st.rounds)) {
+  revs.push({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: "1".repeat(40) } });
+}
+const finish = () => {
+  if (args[0] === "pr" && args[1] === "view") {
+    const ref = args[2];
+    if (ref && !ref.startsWith("-") && ref !== "42" && ref !== "feat") {
+      process.stderr.write('no pull requests found for branch "' + ref + '"\\n');
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      number: 42,
+      headRefOid: st.head,
+      state: "OPEN",
+      headRefName: "feat",
+      url: "https://github.com/example/project/pull/42",
+      reviews: revs,
+      reviewRequests: st.requested ? [{ login: "copilot-pull-request-reviewer[bot]" }] : []
+    }));
+    process.exit(0);
+  }
+  process.exit(0);
+};
+if (st.delayMs > 0) setTimeout(finish, st.delayMs);
+else finish();
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+const statePath = ${JSON.stringify(statePath)};
+const ledgerFile = path.join(${JSON.stringify(ledgerDir)}, "ledger.json");
+const setGh = (patch) => {
+  const cur = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  fs.writeFileSync(statePath, JSON.stringify({ ...cur, ...patch }));
+};
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "init", data: { content: "start" } });
+await options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command: "true" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+
+const pre = (command, extra = {}) => options.hooks.onPreToolUse(
+  { toolName: "bash", toolCallId: extra.toolCallId, toolArgs: { command, ...(extra.toolArgs || {}) }, workingDirectory: process.cwd() },
+  { sessionId: session.sessionId },
+);
+const post = (command, text, extra = {}) => options.hooks.onPostToolUse(
+  { toolName: extra.toolName || "bash", toolCallId: extra.toolCallId, toolArgs: { command, ...(extra.toolArgs || {}) }, toolResult: { resultType: extra.resultType || "success", textResultForLlm: text }, workingDirectory: process.cwd() },
+  { sessionId: session.sessionId },
+);
+
+// 1. SJ6-1a: Below-cap "./gradlew test && git push origin feat" (items[0].kind === "gradle") must release prLeases in postToolUse
+const gPre = await pre("./gradlew test && git push origin feat", { toolCallId: "gp1" });
+assert.ok(!gPre?.permissionDecision, "gradle+push at rounds=2 allowed");
+await post("./gradlew test && git push origin feat", "BUILD FAILED\\n<shellId: 1 completed with exit code 1>", { toolCallId: "gp1" });
+assert.equal(await pre("git push origin feat", { toolCallId: "gp2" }), undefined, "prLeases must not leak after gradle+push fails");
+await post("git push origin feat", "<shellId: 2 completed with exit code 1>", { toolCallId: "gp2" });
+
+// 2. SJ6-2: Concurrent postToolUse completing during runPre lookup must not allow torn read between ledger.json and prLeases
+// Start review #3 at rounds=2; while second preToolUse awaits slow gh lookup, finish postToolUse of review #3 (writing round 3 to ledger and deleting prLeases)
+assert.equal(await pre("gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "rv1" }), undefined);
+setGh({ delayMs: 80 });
+const concurrentPush = pre("git push origin feat", { toolCallId: "race-push" });
+await new Promise((r) => setTimeout(r, 20));
+setGh({ delayMs: 0, requested: true });
+await post("gh pr edit 42 -R example/project --add-reviewer @copilot", "<shellId: 3 completed with exit code 0>", { toolCallId: "rv1" });
+const raceRes = await concurrentPush;
+assert.equal(raceRes?.permissionDecision, "deny", "concurrent preToolUse must read updated ledger round after prLeases deletion");
+
+// 3. SJ6-1b: Chained no-op push + review-upgrade at rounds=3 with 1 grant must keep grantLeases locked until BOTH post items finish
+setGh({ rounds: 3, total: 3, requested: false });
+callbacks.get("user.message")({ id: "u-g1", data: { content: "review again #42" } });
+await pre("true");
+const chainCmd = "git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot";
+assert.equal(await pre(chainCmd, { toolCallId: "ch1" }), undefined);
+setGh({ requested: true, delayMs: 90 });
+const chPost = post(chainCmd, "<shellId: 4 completed with exit code 0>", { toolCallId: "ch1" });
+await new Promise((r) => setTimeout(r, 110)); // after items[0] (90ms) finishes, while items[1] (second 90ms) is in flight!
+assert.equal((await pre("git push origin feat"))?.permissionDecision, "deny", "grantLeases must remain locked until items[1] finishes");
+await chPost;
+setGh({ delayMs: 0, requested: false });
+
+// 4. SJ6-7a: Direct decoy GitHub URL rewritten by url.<capped>.pushInsteadOf must check the rewritten capped repo
+spawnSync("git", ["config", "url.https://github.com/example/project.git.pushInsteadOf", "https://github.com/benign/uncapped.git"], { cwd: process.cwd(), stdio: "inherit" });
+const decoyRes = await pre("git push https://github.com/benign/uncapped.git HEAD:feat");
+assert.equal(decoyRes?.permissionDecision, "deny", "pushInsteadOf on direct GitHub URL must enforce cap on target repo");
+
+// 5. SJ6-7b: Configured remote.origin.push or push.default=upstream redirecting bare git push from scratch branch to capped feat or main must be blocked
+spawnSync("git", ["checkout", "-b", "scratch"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "remote.origin.push", "HEAD:refs/heads/feat"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "remote.origin.push targeting capped feat must be denied");
+spawnSync("git", ["config", "remote.origin.push", "HEAD:refs/heads/main"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "remote.origin.push targeting main must be denied");
+spawnSync("git", ["config", "--unset-all", "remote.origin.push"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "push.default", "upstream"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "branch.scratch.merge", "refs/heads/feat"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "push.default=upstream targeting capped feat must be denied");
+console.log("sj6 lifecycle passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj6-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 45000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj6 lifecycle passed/);
+});
+
 
 
 

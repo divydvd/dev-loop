@@ -157,7 +157,7 @@ async function runPre(input, inv) {
     curLeases = [];
     let res;
     try {
-      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs });
+      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { get data() { return ledger.read(); }, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
       let text = String(call.toolName || ""); try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; } catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); }
@@ -202,21 +202,19 @@ async function postToolUse(input) {
   if (runningSh) { shellPosts.set(runningSh, posts); const exp = Date.now() + 660000; for (const p of posts) { if (p.grantId) grantLeases.set(p.grantId, exp); for (const id of p.leaseIds || []) if (prLeases.has(id)) prLeases.get(id).exp = exp; } return undefined; }
   if (tool !== "bash" && shId) shellPosts.delete(shId);
   const at = new Date().toISOString();
-  const localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
+  const localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; }; try {
   for (const p of posts) {
     if (p.kind === "review-push" || p.kind === "review-upgrade" || p.kind === "review" || p.kind === "lease") {
-      try {
-        const unmaskedOk = (effCode === null || effCode === 0) && !p.masked;
-        if (p.kind === "review-push") {
-          const h = await lookups.prHead(p.repo, p.pr);
-          if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
-          else if (unmaskedOk) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); }
-        } else if (p.kind === "review-upgrade" || p.kind === "review") {
-          const h = await lookups.prHead(p.repo, p.pr), ghNew = Boolean(h && ((!p.wasReq && h.copilotRequested) || (h.copilotReviewTotal ?? 0) > (p.prevTotal ?? 0)));
-          if (p.kind === "review") { if (ghNew || (unmaskedOk && (!h || h.copilotRequested !== false))) ledger.update((d) => applyReviewPost(d, p, 0, at)); }
-          else { const exp = await localSha(p), unch = Boolean(h?.sha && p.remoteSha && sameSha(h.sha, p.remoteSha)); if (ghNew || (unmaskedOk && (!h || h.copilotRequested !== false) && (!unch || !exp || sameSha(h?.sha, exp)))) ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, 0, at)); }
-        }
-      } finally { if (p.grantId) grantLeases.delete(p.grantId); for (const id of p.leaseIds || []) prLeases.delete(id); }
+      const unmaskedOk = (effCode === null || effCode === 0) && !p.masked;
+      if (p.kind === "review-push") {
+        const h = await lookups.prHead(p.repo, p.pr);
+        if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
+        else if (unmaskedOk) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); }
+      } else if (p.kind === "review-upgrade" || p.kind === "review") {
+        const h = await lookups.prHead(p.repo, p.pr), ghNew = Boolean(h && ((!p.wasReq && h.copilotRequested) || (h.copilotReviewTotal ?? 0) > (p.prevTotal ?? 0)));
+        if (p.kind === "review") { if (ghNew || (unmaskedOk && (!h || h.copilotRequested !== false))) ledger.update((d) => applyReviewPost(d, p, 0, at)); }
+        else { const exp = await localSha(p), unch = Boolean(h?.sha && p.remoteSha && sameSha(h.sha, p.remoteSha)); if (ghNew || (unmaskedOk && (!h || h.copilotRequested !== false) && (!unch || !exp || sameSha(h?.sha, exp)))) ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, 0, at)); }
+      }
     } else if (p.kind === "merge" && (code === null || code === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
@@ -239,7 +237,7 @@ async function postToolUse(input) {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
     }
   }
-  await checkOutageProgress(postCwd);
+  } finally { for (const p of posts) { if (p.grantId) grantLeases.delete(p.grantId); for (const id of p.leaseIds || []) prLeases.delete(id); } } await checkOutageProgress(postCwd);
   return undefined;
 }
 
