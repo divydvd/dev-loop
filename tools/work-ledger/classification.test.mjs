@@ -895,4 +895,50 @@ test("SJ21: single-line ((...); :) heredocs, esac|/esac> case close, zsh (a|b) )
   }
 });
 
+test("SJ22: [fd][<>]&- close/redirect splits, [<>]&-# comment boundaries, and $(...) quote-aware k0/scanExp", () => {
+  for (const cmd of [
+    'echo "$(: \'(\'; case x in x)" ; git push --force origin main ; : ")"',
+    "echo \"$(: $'\\'('; case x in x)\" ; git push --force origin main ; : \")\"",
+    'echo "$(: ${_WL_U:-)}" ; git push --force origin main ; : "})"',
+    "cat <<EOF >/dev/null\n$(case x in x)\n: '$(git push --force origin main)' )\nEOF",
+    "true 2>&-#'\necho $(git push --force origin main)\n#'",
+    "true 2>& -#'\necho $(git push --force origin main)\n#'",
+    "true 2>&\\\n-#'\necho $(git push --force origin main)\n#'",
+    "true <&-#'\necho $(git push --force origin main)\n#'",
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const overCmd of [
+    "git >&-push --force origin main",
+    "git >& -push --force origin main",
+    "git 2>&-foo push --force origin main",
+    "git 2>& -push --force origin main",
+    "git <&-push --force origin main",
+    "foo2>&-push --force origin main",
+    "git -C /repo 1>&61/../../../../dev/null push --force origin main",
+    'echo "${_WL_U:-$(case x in x)}" ; git push --force origin main ; : "})"',
+    "cat <<EOF\n${_WL_U:-$(case x in x)}\n'$(git push --force origin main)' )}\nEOF",
+    'echo "$(2>&-case x in a)" ; git push --force origin main ; : ";; esac)"',
+    'false && echo "$(echo "$(echo a # )")" || git push --force origin main',
+  ]) {
+    const res = classify(overCmd, { cwd: "/repo" });
+    assert.equal(res.over, true, `must fail closed (st.over) on bash/zsh divergence: ${overCmd}`);
+  }
+
+  for (const safe of [
+    "echo ok 2>&- && git push origin feat",
+    "echo ok >&- ; git push origin feat",
+    "cat <&- ; git push origin feat",
+    'echo "$(echo a # )\necho b)" && git push origin feat',
+    `echo "$(echo "$(echo 'a)b' $'c)d')")" && git push origin feat`,
+  ]) {
+    const res = classify(safe, { cwd: "/repo" });
+    assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"], `must parse feat push in: ${safe}`);
+  }
+});
+
 

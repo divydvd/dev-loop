@@ -3594,4 +3594,47 @@ test("SJ21a: decide() blocks protected writes and capped pushes across ((...); :
   }
 });
 
+test("SJ22a: decide() blocks protected writes and capped pushes across [fd][<>]&-, [<>]&-#, and $(...) quote-aware k0/scanExp", async () => {
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const capped = makePushFixture({ ghRounds: 3 });
+  const protDeps = { ...capped.deps, protectedDirs: prot };
+  const blockedProt = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, protDeps)).deny);
+  const blockedPush = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, capped.deps)).deny);
+
+  for (const cmd of [
+    "cd /usr/share/terminfo && echo '{}' 1>&61/../../../../Users/me/.copilot/work-ledger/ledger.json",
+    "echo '{}' 2>&-/../Users/me/.copilot/work-ledger/ledger.json",
+    "true 2>&-#'\necho $({r,x}m -rf /Users/me/.copilot/work-ledger/ledger.json)\n#'",
+    "true 2>& -#'\necho $({r,x}m -rf /Users/me/.copilot/work-ledger/ledger.json)\n#'",
+    "true <&-#'\necho $({r,x}m -rf /Users/me/.copilot/work-ledger/ledger.json)\n#'",
+    "echo \"$(: $'\\'('; case x in x)\" ; rm -rf /Users/me/.copilot/work-ledger/ledger.json ; : \")\"",
+    'echo "$(: \'(\'; case x in x)" ; rm -rf /Users/me/.copilot/work-ledger/ledger.json ; : ")"',
+    'echo "$(: ${_WL_U:-)}" ; rm -rf /Users/me/.copilot/work-ledger/ledger.json ; : "})"',
+    "cat <<EOF >/dev/null\n$(case x in x)\n: '$(rm -rf /Users/me/.copilot/work-ledger/ledger.json)' )\nEOF",
+  ]) {
+    assert.equal(await blockedProt(cmd), true, `must deny protected write: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "git >&-push origin feat",
+    "git >& -push origin feat",
+    "git 2>&-foo push origin feat",
+    "git 2>& -push origin feat",
+    "git <&-push origin feat",
+    "git -C /project 1>&61/../../../../dev/null push origin feat",
+    "true 2>&-#'\necho $(git push origin feat)\n#'",
+    "true 2>& -#'\necho $(git push origin feat)\n#'",
+    "true 2>&\\\n-#'\necho $(git push origin feat)\n#'",
+    'echo "$(: \'(\'; case x in x)" ; git push origin feat ; : ")"',
+    "echo \"$(: $'\\'('; case x in x)\" ; git push origin feat ; : \")\"",
+    'echo "$(: ${_WL_U:-)}" ; git push origin feat ; : "})"',
+    'echo "${_WL_U:-$(case x in x)}" ; git push origin feat ; : "})"',
+    "cat <<EOF >/dev/null\n$(case x in x)\n: '$(git push origin feat)' )\nEOF",
+  ]) {
+    assert.equal(await blockedPush(cmd), true, `must deny capped push: ${cmd}`);
+  }
+});
+
 
