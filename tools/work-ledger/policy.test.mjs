@@ -2345,6 +2345,112 @@ test("SJ10: bashTouchesProtected '..' normalization, colonless +ref / upstream /
   assert.match(upPush.deny || "", /already had 3 Copilot review rounds/, "push.default=upstream must map colonless scratch to branch.scratch.merge (feat)");
 });
 
+test("SJ11: colonless tag/unknownRepo fail-closed, arithmetic ${...} & nested/$VAR protected paths, and write_bash physical-line + shellId retention", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { applyGuardCommand, parseGuardCommand } = await import("./lib/guard-switches.mjs");
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (cmd) => Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/Users/me/projects/app", sessionId: "s1" }, pDeps)).deny);
+
+  // F-2 & F-4: arithmetic ${...} smuggled write, deferred backtick after cd, 2-level nested cd, and mid-path $VAR traversal
+  assert.equal(await pCheck("(( ${x:- ))\nrm -rf /Users/me/.copilot/work-ledger;\n# } ))"), true);
+  assert.equal(await pCheck("cd /Users/me/.copilot/work-ledger; echo `rm -f ledger.json`; cd /Users/me/projects/app"), true);
+  assert.equal(await pCheck("env -S 'bash -c \"cd /Users/me/.copilot/work-ledger && bash -c \\\"rm -f ledger.json\\\"\"'"), true);
+  assert.equal(await pCheck("D=../..; rm -rf /Users/me/projects/$D/.copilot/work-ledger"), true);
+
+  // F-3a: write_bash physical last line after quote+'\\n and even-backslash newline
+  const shDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot, shellInput: new Map() };
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "q1", input: "read -r x\n'\\\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "q1", input: "git " }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.match((await decide({ toolName: "write_bash", args: { shellId: "q1", input: "push --force origin main\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny || "", /running shell/i);
+
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "q2", input: "echo ok\\\\\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.equal((await decide({ toolName: "write_bash", args: { shellId: "q2", input: "git " }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny, null);
+  assert.match((await decide({ toolName: "write_bash", args: { shellId: "q2", input: "push --force origin main\n" }, cwd: "/Users/me/projects/app", sessionId: "s1" }, shDeps)).deny || "", /running shell/i);
+
+  // F-1: git -c / git config / subshell cd colonless tag push + globalPause push-main enforcement
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj11-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname));
+  const homeDir = path.join(tmp, "home"), repoDir = path.join(tmp, "repo"), ledgerDir = path.join(tmp, "ledger");
+  fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-b", "feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@example.com"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "tag", "v0.5.17"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const realLookups = ghMod.makeLookups();
+  const baseDeps = {
+    data: emptyLedger(),
+    config: { ...DEFAULT_CONFIG },
+    now: Date.now(),
+    protectedDirs: [],
+    lockFile: path.join(tmp, "gradle.lock"),
+    lookups: { ...realLookups, prPushState: async () => ({ status: "none", pr: null }) },
+  };
+  assert.equal((await decide({ toolName: "bash", args: { command: "git push origin refs/tags/v0.5.17" }, cwd: repoDir, sessionId: "s1" }, baseDeps)).deny, null);
+  for (const badTagPush of [
+    "git -c remote.origin.push=+refs/tags/v0.5.17:refs/heads/main push origin refs/tags/v0.5.17",
+    "git config remote.origin.push +refs/tags/v0.5.17:refs/heads/main && git push origin refs/tags/v0.5.17",
+    "(cd /tmp && git push origin refs/tags/v0.5.17)",
+  ]) {
+    const r = await decide({ toolName: "bash", args: { command: badTagPush }, cwd: repoDir, sessionId: "s1" }, baseDeps);
+    assert.ok(r.deny, `must fail closed on unverified colonless tag push: ${badTagPush}`);
+  }
+
+  const now = Date.now();
+  const gpData = emptyLedger();
+  const gpPrev = applyGuardCommand(gpData, parseGuardCommand("guards off"), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-gp1", now: now - 2 });
+  applyGuardCommand(gpData, parseGuardCommand(gpPrev.confirmation), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m-gp2", now: now - 1 });
+  const gpDeps = { ...baseDeps, data: gpData, now };
+  for (const gpMainBypass of [
+    "git -c remote.origin.push=refs/heads/feat:refs/heads/main push origin feat",
+    "git -c remote.origin.mirror=true push origin",
+  ]) {
+    const r = await decide({ toolName: "bash", args: { command: gpMainBypass }, cwd: repoDir, sessionId: "s1" }, gpDeps);
+    assert.ok(r.deny, `guards off must still block push-main under git -c: ${gpMainBypass}`);
+  }
+
+  // F-3b: extension.mjs preserves shellInput across spoofed stdout 'shellId: s1' and non-terminal write_bash failure
+  const driver = path.join(tmp, "sj11-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+callbacks.get("user.message")({ id: "u1", data: { content: "hi" } });
+const w1 = await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "wb1", toolArgs: { shellId: "s1", input: "git " }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(w1, undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b1", toolArgs: { command: "echo hi" }, toolResult: { resultType: "success", textResultForLlm: "info shellId: s1\\n<shellId: 999 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+await options.hooks.onPostToolUse({ toolName: "write_bash", toolCallId: "wb1", toolArgs: { shellId: "s1", input: "git " }, toolResult: { resultType: "failure", textResultForLlm: "transient busy" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const w2 = await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "wb2", toolArgs: { shellId: "s1", input: "push --force origin main\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(w2?.permissionDecision, "deny", "shellInput for s1 must survive spoofed bash stdout and failed write_bash");
+console.log("sj11 ext passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj11-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj11 ext passed/);
+});
+
 
 
 

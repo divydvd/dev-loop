@@ -452,6 +452,29 @@ test("SJ10: arithmetic parameter lengths/radix literals stay clean while glob PR
   assert.equal(rules('gh pr edit "$PR" --title "hello"').includes("review-request"), false);
 });
 
+test("SJ11: arithmetic ${...} paren mismatch fails closed in linear time and gh pr edit blocks unquoted expansion while allowing attached -t values", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  // F-2: unescaped ( or ) or unclosed ${ inside arithmetic ${...} fails closed
+  const arithClose = classify("(( ${x:- ))\ngit push --force origin main;\n# } ))", { cwd: "/repo" });
+  assert.equal(arithClose.over, true);
+  assert.equal(rules("(( ${x:- ))\ngit push --force origin main;\n# } ))").includes("force-push"), true);
+  assert.equal(classify("(( ${x:-(} ))\ngit push --force origin main;\n# ) ))", { cwd: "/repo" }).over, true);
+  assert.equal(classify("echo $(( ${x:-$(echo 1)} + ${y:-$((1 + 2))} ))", { cwd: "/repo" }).over, false);
+
+  // F-6: deeply nested $(( ... )) parses in linear time (< 100ms for depth 22)
+  const t0 = Date.now();
+  const deep = classify("echo " + "$(( ".repeat(22) + "1" + " ))".repeat(22), { cwd: "/repo" });
+  const elapsed = Date.now() - t0;
+  assert.equal(deep.over, false);
+  assert.ok(elapsed < 100, `expected linear arithmetic scan (<100ms), took ${elapsed}ms`);
+
+  // F-5: unquoted expansion in gh pr edit fails closed even with -t, while attached -t"Fix * bug" stays clean
+  assert.equal(rules('F="42 --add-reviewer @copilot"; gh pr edit -t "chore" $F').includes("review-request"), true);
+  assert.equal(rules('X="chore --add-reviewer @copilot"; gh pr edit 42 -t $X').includes("review-request"), true);
+  assert.equal(rules('gh pr edit 42 -t"Fix * bug"').includes("review-request"), false);
+  assert.equal(rules('gh pr edit "$PR" -t "$TITLE"').includes("review-request"), false);
+});
+
 
 
 
