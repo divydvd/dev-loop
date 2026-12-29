@@ -354,4 +354,55 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(classify("git push origin :", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"), true);
 });
 
+test("SJ8: shell dialect parity, case/arithmetic/heredoc/coproc/depth, expansion refspecs, and GH_REPO/GH_HOST", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  // SJ8-1a: single quote inside "${...}" under both Bash 3.2 and POSIX/zsh rules (and no false positive on "${MSG:-it's ok}")
+  assert.equal(rules(`echo "\${x:-'}" && echo '}" && git push --force origin main # '`).includes("force-push"), true);
+  assert.equal(rules(`echo "\${x:-'}" && git push --force origin main`).includes("force-push"), true);
+  assert.equal(rules(`git commit -m "\${MSG:-it's ok}"`).includes("force-push"), false);
+  // SJ8-1b: '#' comment and case ')' inside "$(...)" across Bash 3.2 vs POSIX/zsh, plus echo case
+  assert.equal(rules(`false && echo "$( # )" || git push --force origin main`).includes("force-push"), true);
+  assert.equal(rules(`false && echo "$( # "\n)" || git push --force origin main`).includes("force-push"), true);
+  assert.equal(rules(`echo "$(case x in x) " && git push --force origin main && : " ;; esac)"`).includes("force-push"), true);
+  assert.equal(rules(`echo $(echo case in x) && git push --force origin main`).includes("force-push"), true);
+  assert.equal(rules(`echo $(case x in x) echo ')'; git push --force origin main ;; esac)`).includes("force-push"), true);
+  assert.equal(rules(`echo $(case x in (a|b) git push --force origin main ;; esac)`).includes("force-push"), true);
+  // SJ8-1c: quoted empty heredoc delimiters <<'' and <<""
+  assert.equal(rules("cat <<'' >/dev/null\n${\n\ngit push --force origin main").includes("force-push"), true);
+  assert.equal(rules('cat <<"" >/dev/null\n$(\n\ngit push --force origin main').includes("force-push"), true);
+  // SJ8-1d: standalone (( ... )) arithmetic bit-shift must not open a heredoc
+  assert.equal(rules("(( 1 << true ))\ngit push --force origin main\ntrue").includes("force-push"), true);
+  // SJ8-2: coproc, >6 nested substitutions, >12 fail-closed cap, and 6000-deep stack safety
+  const cp1 = classify("coproc git push --force origin main", { cwd: "/repo" });
+  assert.equal(cp1.hasBackground, true);
+  assert.equal(cp1.findings.some((f) => f.rule === "force-push"), true);
+  const cp2 = classify("coproc BG { git push --force origin main; }", { cwd: "/repo" });
+  assert.equal(cp2.hasBackground, true);
+  assert.equal(cp2.findings.some((f) => f.rule === "force-push"), true);
+  let seven = "git push --force origin main";
+  for (let i = 0; i < 7; i++) seven = `echo $(${seven})`;
+  assert.equal(rules(seven).includes("force-push"), true);
+  let fifteen = "echo hi";
+  for (let i = 0; i < 15; i++) fifteen = `echo $(${fifteen})`;
+  const overRes = classify(fifteen, { cwd: "/repo" });
+  assert.equal(overRes.over, true);
+  assert.equal(overRes.findings.some((f) => f.rule === "force-push"), true);
+  const deepUnclosed = classify('$("'.repeat(6000), { cwd: "/repo" });
+  assert.equal(deepUnclosed.over, true);
+  assert.equal(deepUnclosed.findings.some((f) => f.rule === "force-push"), true);
+  // SJ8-4: shell expansions in git push flags, remote, and refspecs
+  assert.equal(rules("git push ${x:---force} origin feat").includes("force-push"), true);
+  assert.equal(rules('git push "$REMOTE" feat').includes("force-push"), true);
+  assert.equal(rules("git push origin ${x:-+HEAD:main}").includes("force-push"), true);
+  assert.equal(rules("git push origin ${x:-+HEAD:main}").includes("push-main"), true);
+  assert.equal(rules("git push origin HEAD:${BR}").includes("push-main"), true);
+  assert.equal(rules("git push origin refs/heads/*:refs/heads/*").includes("push-main"), true);
+  // SJ8-7: GH_REPO and GH_HOST
+  const ghr = classify("GH_REPO=example/project gh pr merge 42 --squash", { cwd: "/repo" }).findings[0];
+  assert.equal(ghr?.envRepo, true);
+  const ghh = classify("GH_HOST=ghe.example.com gh pr edit 42 -R example/project --add-reviewer @copilot", { cwd: "/repo" }).findings[0];
+  assert.equal(ghh?.unknownRepo, true);
+});
+
+
 
