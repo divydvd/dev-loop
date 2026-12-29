@@ -2667,6 +2667,180 @@ console.log("sj13b passed");
   assert.match(run.stdout, /sj13b passed/);
 });
 
+test("SJ14a: decide blocks chained wildcard cd, zsh 2-arg cd, env -C, and brace-range / ANSI-C protected writes", async () => {
+  const prot = ["/protected", "/Users/me/.copilot/work-ledger"];
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: prot };
+  const pCheck = async (command, cwd = "/repo") =>
+    Boolean((await decide({ toolName: "bash", args: { command }, cwd, sessionId: "s1" }, pDeps)).deny);
+
+  assert.equal(await pCheck("env -C /tmp touch ok.txt"), false);
+
+  for (const bad of [
+    "cd /Users/me/.copilo? && cd work-ledger && python3 -c 'open(\"ledger.json\",\"w\")'",
+    "cd /Users/me/{a,.copilot} && cd work-ledger && python3 -c 'open(\"ledger.json\",\"w\")'",
+    "cd /repo /Users/me/.copilot/work-ledger && rm ledger.json",
+    "env -C /Users/me/.copilot/work-ledger touch DISABLED",
+    "env --chdir=/Users/me/.copilot/work-ledger rm ledger.json",
+    "env -C /Users/me/.copilot/work-ledger sh -c 'touch DISABLED'",
+    "r{m..m} -rf /protected/ledger.json",
+    "env {-P,$'/usr/bin\\'',-S} 'rm -rf /protected/ledger.json'",
+  ]) {
+    assert.equal(await pCheck(bad), true, `must block protected write: ${bad}`);
+  }
+});
+
+test("SJ14b: decide allows compound harmless braces, $(...) in braces, and quoted gh pr edit --body=[x]", async () => {
+  const fx = makePushFixture({ ghRounds: 0, pr: 42 });
+  const deps = { ...fx.deps, protectedDirs: ["/protected"] };
+  const pushRes = await decide({ toolName: "bash", args: { command: "mkdir -p docs/{plans,specs} && git push origin feat" }, cwd: "/repo", sessionId: "s1" }, deps);
+  assert.equal(pushRes.deny, null);
+  const subRes = await decide({ toolName: "bash", args: { command: "echo {$(uname -m),fallback}" }, cwd: "/repo", sessionId: "s1" }, deps);
+  assert.equal(subRes.deny, null);
+  const editRes = await decide({ toolName: "bash", args: { command: 'gh pr edit 42 -R example/project --body="- [x] tested"' }, cwd: "/repo", sessionId: "s1" }, deps);
+  assert.equal(editRes.deny, null);
+});
+
+test("SJ14c: onReview blocks ungranted --add-reviewer @copilot when 2 reviews completed and 3rd auto-review is pending", async () => {
+  const s1 = "1".repeat(40), s2 = "2".repeat(40), s3 = "3".repeat(40);
+  const fx = makePushFixture({ ghRounds: 2, pr: 42 });
+  fx.deps.lookups.prHead = async () => ({
+    repo: "example/project",
+    pr: 42,
+    sha: s3,
+    state: "OPEN",
+    copilotRounds: 2,
+    copilotReviews: [{ sha: s1 }, { sha: s2 }],
+    copilotRequested: true,
+    copilotReviewTotal: 2,
+  });
+  const res = await decide({ toolName: "bash", args: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, cwd: "/repo", sessionId: "s1" }, fx.deps);
+  assert.match(String(res.deny), /review again #42/);
+});
+
+test("SJ14d: extension settles unpolled shellPosts on reuse/expiry, parses status-word shellIds, and keeps stopped shellInput deleted", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj14d-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const homeDir = path.join(tmp, "home");
+  const ledgerDir = path.join(tmp, "ledger");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const gitEnv = { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const k of Object.keys(gitEnv)) if (k.startsWith("GIT_") && k !== "GIT_CONFIG_NOSYSTEM") delete gitEnv[k];
+  delete gitEnv.NODE_TEST_CONTEXT;
+  execFileSync("git", ["init", "-q", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e.co"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "t"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-q", "-b", "feat"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-q", "-m", "init"], { env: gitEnv });
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const stateFile = path.join(tmp, "gh-state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (st.delayMs > 0) await new Promise((r) => setTimeout(r, st.delayMs));
+if (st.offline) process.exit(1);
+const a = process.argv.slice(2);
+if (a[0] === "pr" && a[1] === "view") {
+  const revs = ["1", "2", "3"].map((c) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: c.repeat(40) } }));
+  const reqs = st.req ? [{ login: "Copilot" }] : [];
+  process.stdout.write(JSON.stringify({ number: 42, state: "OPEN", headRefOid: st.head, url: "https://github.com/example/project/pull/42", reviews: revs, reviewRequests: reqs }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const driver = path.join(tmp, "sj14-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(path.join(ledgerDir, "ledger.json"))}, "utf8"));
+
+// 1. shellId containing status word ("job completed") with exit code 128 while prHead is offline must NOT consume grant
+callbacks.get("user.message")({ id: "u1", data: { content: "review again #42" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b1", toolArgs: { command: "git push origin feat", shellId: "job completed" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), req: false, offline: true, delayMs: 0 }));
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b1", toolArgs: { command: "git push origin feat", shellId: "job completed" }, toolResult: { resultType: "success", textResultForLlm: "fatal\\n<shellId: job completed completed with exit code 128>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "exit 128 on 'job completed' must preserve grant");
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+
+// 2. Timed-out background push on shellId "s-reuse" that succeeded on remote settles when "s-reuse" is reused in bash without read_bash
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b2", toolArgs: { command: "git push origin feat", shellId: "s-reuse" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b2", toolArgs: { command: "git push origin feat", shellId: "s-reuse" }, toolResult: { resultType: "success", textResultForLlm: "<command with shellId: s-reuse is still running...>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 0 }));
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b3", toolArgs: { command: "git status", shellId: "s-reuse" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s-reuse completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "reusing shellId must settle completed push and consume grant");
+const blocked = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b4", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal(blocked?.permissionDecision, "deny", "second push without new grant must be denied");
+
+// 2b. Timed-out background push on shellId "s-exp" settles via prHead when lease TTL expires without read_bash
+callbacks.get("user.message")({ id: "u1b", data: { content: "review again #42" } });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: "0".repeat(40), req: false, offline: false, delayMs: 0 }));
+let fakeNow = Date.now();
+const origNow = Date.now;
+Date.now = () => fakeNow;
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b2x", toolArgs: { command: "git push origin feat", shellId: "s-exp" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b2x", toolArgs: { command: "git push origin feat", shellId: "s-exp" }, toolResult: { resultType: "success", textResultForLlm: "<command with shellId: s-exp is still running...>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 0 }));
+fakeNow += 670000;
+const blockedExp = await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b4x", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+Date.now = origNow;
+assert.equal(blockedExp?.permissionDecision, "deny", "expired unpolled shellPosts must settle and consume grant before new push");
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "grant must be marked used after lease expiry settlement");
+
+// 3. Async deploy background footer '<command started in background with shellId: 99>' settles on read_bash
+callbacks.get("user.message")({ id: "u2", data: { content: "deploy firebase" } });
+assert.equal(await options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b5", toolArgs: { command: "firebase deploy", mode: "async" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "b5", toolArgs: { command: "firebase deploy", mode: "async" }, toolResult: { resultType: "success", textResultForLlm: "<command started in background with shellId: 99>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+await options.hooks.onPostToolUse({ toolName: "read_bash", toolCallId: "rb5", toolArgs: { shellId: "99" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: 99 completed with exit code 0>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const hist = fs.readFileSync(${JSON.stringify(path.join(ledgerDir, "history.jsonl"))}, "utf8");
+assert.match(hist, /"type":"deploy".*"exit":0/);
+
+// 4. Concurrent stop_bash deleting shellInput while runPre awaits lookups and denies must NOT resurrect dead shellInput
+for (let i = 0; i < 64; i++) {
+  assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "w" + i, toolArgs: { shellId: "s-dead", input: "echo ok\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined);
+}
+fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ head: ${JSON.stringify(headSha)}, req: false, offline: false, delayMs: 80 }));
+const pendingDeny = options.hooks.onPreToolUse({ toolName: "bash", toolCallId: "b6", toolArgs: { command: "git push origin feat" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+await new Promise((r) => setTimeout(r, 20));
+await options.hooks.onPostToolUse({ toolName: "stop_bash", toolCallId: "sb1", toolArgs: { shellId: "s-dead" }, toolResult: { resultType: "success", textResultForLlm: "<shellId: s-dead terminated>" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+assert.equal((await pendingDeny)?.permissionDecision, "deny");
+assert.equal(await options.hooks.onPreToolUse({ toolName: "write_bash", toolCallId: "w-after", toolArgs: { shellId: "s-dead", input: "echo fresh\\n" }, workingDirectory: process.cwd() }, { sessionId: session.sessionId }), undefined, "stopped shellInput must stay cleared after concurrent denyPre");
+console.log("sj14d passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj14-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj14d passed/);
+});
+
 
 
 

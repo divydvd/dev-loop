@@ -546,6 +546,67 @@ test("SJ13c: unquoted brace expansion in git push and gh pr edit/merge fails clo
   assert.deepEqual(mkdirBrace.findings, []);
 });
 
+test("SJ14a: subshell-wrapped \"$(( \\\" ))\" in zsh fails closed while subshell command-list keeps over=false", () => {
+  const subWrapped = classify('( ( false && echo "$(( " ))" ) )\ngit push --force origin main # "', { cwd: "/repo" });
+  assert.equal(subWrapped.over, true);
+  assert.equal(subWrapped.findings.some((f) => f.rule === "force-push"), true);
+  const benignList = classify("X=$((echo 'hi') && (echo 'bye')) && echo \"$X\"", { cwd: "/repo" });
+  assert.equal(benignList.over, false);
+  assert.deepEqual(benignList.findings, []);
+});
+
+test("SJ14b: precommand and function prefixes before case inside \"$(...)\" do not mask later commands", () => {
+  for (const pfx of [
+    "time case x in a) ;;",
+    "time -p case x in a) ;;",
+    "coproc case x in a) ;;",
+    "repeat 1 case x in a) ;;",
+    "f() case x in a) ;;",
+    "function f case x in a) ;;",
+  ]) {
+    const cmd = `X="$(if false; then ${pfx} # "\nesac; fi)"\ngit push --force origin main # "`;
+    const cl = classify(cmd, { cwd: "/repo" });
+    assert.equal(cl.findings.some((f) => f.rule === "force-push"), true, `must detect force-push after: ${pfx}`);
+  }
+});
+
+test("SJ14c: brace sequence ranges and ANSI-C $'...' quotes inside braces emit guarded findings", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  for (const [cmd, expectedRule] of [
+    ["g{i..i}t push --force origin main", "force-push"],
+    ["{g..g}h pr merge 42", "merge"],
+    ["git pull --reb{a..a}se origin main", "rebase"],
+    ["git commit --am{e..e}nd -m test", "amend"],
+    ["gh api -X POST repos/o/r/pulls/{42..42}/requested_reviewers -f 'reviewers[]=copilot'", "review-request"],
+    ["env {-P,$'/usr/bin\\'',-S} 'git push --force origin main'", "force-push"],
+    ["gh pr edit 42 -R o/r {-t,$'x\\'',--add-reviewer,@copilot}", "review-request"],
+  ]) {
+    assert.equal(rules(cmd).includes(expectedRule), true, `${cmd} must include ${expectedRule}`);
+  }
+});
+
+test("SJ14d: quoted --flag=value strings containing markdown or globs do not trigger false dynamic findings", () => {
+  const editBody = classify('gh pr edit 42 -R o/r --body="- [x] tested * item"', { cwd: "/repo" });
+  assert.deepEqual(editBody.findings, []);
+  const mergeBody = classify('gh pr merge 42 -R o/r --squash --body="* summary"', { cwd: "/repo" });
+  assert.equal(mergeBody.findings.length, 1);
+  assert.equal(mergeBody.findings[0].unknownRef, false);
+  assert.equal(mergeBody.findings[0].admin, false);
+  const pushOpt = classify('git push --push-option="note=[skip ci]" origin feat', { cwd: "/repo" });
+  assert.equal(pushOpt.findings.some((f) => f.rule === "force-push" || f.rule === "push-main"), false);
+  const pushBranch = pushOpt.findings.find((f) => f.rule === "push-branch");
+  assert.equal(pushBranch?.ambiguousRepo, false);
+  assert.equal(pushBranch?.ambiguousRef, false);
+});
+
+test("SJ14e: compound commands with benign braces do not duplicate findings or overflow on $(...) inside braces", () => {
+  const compoundPush = classify("mkdir -p docs/{plans,specs} && git push origin feat", { cwd: "/repo" });
+  assert.equal(compoundPush.findings.filter((f) => f.rule === "push-branch").length, 1);
+  const cmdSubBrace = classify("echo {$(uname -m),fallback}", { cwd: "/repo" });
+  assert.equal(cmdSubBrace.over, false);
+  assert.deepEqual(cmdSubBrace.findings, []);
+});
+
 
 
 
