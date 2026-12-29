@@ -305,18 +305,27 @@ async function onReview(f, ctx, res) {
 }
 
 async function onPushBranch(f, ctx, res) {
-  const { deps, cwd, sessionId } = ctx, dir = f.cwd === undefined ? cwd : f.cwd, branches = (f.branches || []).filter((b) => b && !/^(main|master)$/i.test(b));
-  const curBranch = f.needsCurrentBranch && dir ? await deps.lookups.gitBranch?.(dir) : null, unknownBranch = Boolean(f.needsCurrentBranch && (!curBranch || curBranch === "HEAD"));
+  const { deps, cwd, sessionId } = ctx, dir = f.cwd === undefined ? cwd : f.cwd;
+  let branches = (f.branches || []).filter((b) => b && !/^(main|master)$/i.test(b)), branchSources = { ...f.branchSources };
+  const curBranch = f.needsCurrentBranch && dir ? await deps.lookups.gitBranch?.(dir) : null, ptBranch = f.branchSwitched ? null : curBranch;
+  let unknownBranch = Boolean(f.needsCurrentBranch && (!curBranch || curBranch === "HEAD"));
   if (curBranch && !unknownBranch && !/^(main|master)$/i.test(curBranch) && !branches.includes(curBranch)) branches.push(curBranch);
-  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin", fEff = { ...f, remote: effRemote }, parsedUrl = parseGithubRemoteUrl(effRemote);
-  let ambiguousRef = Boolean(f.ambiguousRef); if (f.barePush && dir && typeof deps.lookups?.pushTargets === "function") { const pt = await deps.lookups.pushTargets(dir, effRemote, curBranch); if (pt?.ambiguous) ambiguousRef = true; for (const b of pt?.branches || []) if (!/^(main|master)$/i.test(b) && !branches.includes(b)) branches.push(b); }
+  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, ptBranch)) || "origin", fEff = { ...f, remote: effRemote }, parsedUrl = parseGithubRemoteUrl(effRemote); let ambiguousRef = Boolean(f.ambiguousRef);
+  if ((f.barePush || f.colonless?.length) && dir && typeof deps.lookups?.pushTargets === "function") {
+    const pt = await deps.lookups.pushTargets(dir, effRemote, ptBranch, f.colonless);
+    if (pt?.force && !(await guardPaused("force-push", fEff, ctx, res))) return deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits.");
+    if (pt?.main && !(await guardPaused("push-main", fEff, ctx, res))) return deny(res, "Do not push to main (configured push refspec). Push a feature branch and open a PR.");
+    if (pt?.overridesDefault) { branches = (f.branches || []).filter((b) => b && !/^(main|master)$/i.test(b) && !f.colonless?.includes(b)); branchSources = { ...branchSources, ...pt.branchSources }; if (!pt.ambiguous) { unknownBranch = false; if (f.barePush && !f.unknownRepo) ambiguousRef = false; } }
+    for (const b of pt?.branches || []) if (!/^(main|master)$/i.test(b) && !branches.includes(b)) branches.push(b);
+    if (pt?.ambiguous) ambiguousRef = true;
+  }
   if (!branches.length && !unknownBranch && !ambiguousRef) return res;
   if (f.ambiguousRepo) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the target GitHub repository for git push, so the Copilot review-round check stays blocked (fail closed). Push through a configured named remote without repository overrides.");
   let repo = parsedUrl.repo; if (!repo && (parsedUrl.mentionsGithub || effRemote.startsWith("-"))) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Cannot verify the target GitHub repository for "${effRemote}", so git push stays blocked (fail closed).`);
   if (repo && dir && typeof deps.lookups?.pushRepos === "function") { const m = await deps.lookups.pushRepos(dir, effRemote); if (m?.totalUrls === 1 && m.repos.length === 1) repo = m.repos[0]; else if (m?.totalUrls > 0) return m.mentionsGithub || m.repos?.length ? ((await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Remote "${effRemote}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`)) : res; }
   if (!repo) {
     if (!dir) return (/^[a-z][a-z0-9+.-]*:\/\//i.test(effRemote) && !parsedUrl.mentionsGithub) || (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the working directory for git push, so the Copilot review-round check stays blocked (fail closed).");
-    repo = /^[\w.-]+$/.test(effRemote) ? (typeof deps.lookups?.scopeRepo === "function" ? await deps.lookups.scopeRepo(dir, effRemote) : (!f.remote ? await deps.lookups?.remoteRepo?.(dir) || null : null)) : null;
+    repo = !/[:/\\]|^-/.test(effRemote) ? (typeof deps.lookups?.scopeRepo === "function" ? await deps.lookups.scopeRepo(dir, effRemote) : (!f.remote ? await deps.lookups?.remoteRepo?.(dir) || null : null)) : null;
     if (!repo) { const m = await deps.lookups?.pushRepos?.(dir, effRemote); if (m?.totalUrls === 1 && m.repos.length === 1) repo = m.repos[0]; else return m?.mentionsGithub || m?.repos?.length ? ((await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Remote "${effRemote}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`)) : res; }
   }
   if (ambiguousRef) return (await guardPaused("review-limit", fEff, ctx, res, repo)) ? res : deny(res, `Cannot verify exact destination branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch name.`);
@@ -329,7 +338,7 @@ async function onPushBranch(f, ctx, res) {
     const info = state.pr; if (info.state && info.state !== "OPEN") continue;
     const pr = info.pr ?? info.number, r = info.repo || repo, prKey = `${String(r).toLowerCase()}#${pr}`; if (await guardPaused("review-limit", fEff, ctx, res, r)) continue;
     if (ctx.pushRoundGrants.has(prKey)) return deny(res, `A second git push for #${pr} in the same command is not allowed. Push once per review round.`);
-    const srcRef = f.branchSources?.[branch] || f.branchSources?.HEAD || "HEAD", pushedSha = f.pendingCommit || f.refMoved || !dir ? null : ((typeof deps.lookups?.gitRev === "function" ? await deps.lookups.gitRev(dir, srcRef) : await deps.lookups?.gitHead?.(dir)) || null);
+    const srcRef = branchSources[branch] || branchSources.HEAD || "HEAD", pushedSha = f.pendingCommit || f.refMoved || (f.branchSwitched && (srcRef === "HEAD" || srcRef === "@")) || !dir ? null : ((typeof deps.lookups?.gitRev === "function" ? await deps.lookups.gitRev(dir, srcRef) : await deps.lookups?.gitHead?.(dir)) || null);
     const data = deps.data, ghReviews = Array.isArray(info.copilotReviews) ? info.copilotReviews : [], ghRounds = Number.isInteger(info.copilotRounds) ? info.copilotRounds : ghReviews.length, ledgerReviews = findUnit(data, r, pr)?.reviews || [];
     const inflight = ctx.newReviewPrs.count ? ctx.newReviewPrs.count(prKey) : Number(ctx.newReviewPrs.has(prKey)), uniqueShas = new Set([...ledgerReviews, ...ghReviews].map((x) => x?.sha?.toLowerCase()).filter((s) => typeof s === "string" && /^[0-9a-f]{40}$/i.test(s))), rounds = Math.max(ghRounds, ledgerReviews.length, uniqueShas.size) + inflight;
     if (rounds < cap) { ctx.newReviewPrs.add(prKey); ctx.pushRoundGrants.set(prKey, { grantId: null, sha: pushedSha, remoteSha: info.sha, rounds: rounds + 1, reviewShared: false, pendingCommit: Boolean(f.pendingCommit), cwd: dir || null, srcRef, andChain: f.andChain }); continue; }
@@ -450,19 +459,16 @@ export async function decide(call, deps) {
   if ((args.mode === "async" || args.detach || hasBackground) && findings.some((f) => f.rule === "push-branch" || f.rule === "review-request" || f.rule === "merge")) return deny(res, "Run git push, review request, and merge commands synchronously in bash so the guard can verify completion.");
   const gradle = [];
   for (const f of findings) {
-    if (["rebase", "amend", "force-push", "push-main", "push-implicit"].includes(f.rule) &&
-        await guardPaused(f.rule === "push-implicit" ? "push-main" : f.rule, f, ctx, res)) continue;
+    if (["rebase", "amend", "force-push", "push-main"].includes(f.rule) && await guardPaused(f.rule, f, ctx, res)) continue;
     switch (f.rule) {
       case "rebase": deny(res, `History rewrite is not allowed (${f.detail}). Use git merge (for example git pull --no-rebase, or git merge origin/main) and push new commits.`); break;
       case "amend": deny(res, "git commit --amend is not allowed. Make a new commit instead."); break;
       case "force-push": deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits."); break;
       case "push-main": deny(res, `Do not push to main (${f.detail}). Push a feature branch and open a PR.`); break;
       case "push-implicit": {
-        const dir = f.cwd || cwd, br = f.branchSwitched ? null : await deps.lookups.gitBranch(dir);
-        const pt = f.barePush && dir && typeof deps.lookups?.pushTargets === "function" ? await deps.lookups.pushTargets(dir, f.remote || (await deps.lookups.pushRemote?.(dir, br)) || "origin", br) : null;
-        if (pt?.force && !await guardPaused("force-push", f, ctx, res)) deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits.");
-        else if ((br && /^(main|master)$/.test(br)) || pt?.main) deny(res, "The current branch is main. Do not push to main: create a feature branch, push it, and open a PR.");
-        else if (!br) res.notes.push("push target not checked: cannot read the current branch");
+        const dir = f.cwd === undefined ? cwd : f.cwd, br = f.branchSwitched || !dir ? null : await deps.lookups.gitBranch(dir), effR = f.remote || (dir && await deps.lookups.pushRemote?.(dir, br)) || "origin", fEff = { ...f, remote: effR }, pt = f.barePush && dir && typeof deps.lookups?.pushTargets === "function" ? await deps.lookups.pushTargets(dir, effR, br) : null;
+        if (pt?.force && !(await guardPaused("force-push", fEff, ctx, res))) deny(res, "Force push is not allowed. Merge the remote changes (git pull --no-rebase) and push new commits.");
+        else if (!(await guardPaused("push-main", fEff, ctx, res))) { if ((br && /^(main|master)$/i.test(br)) || pt?.main) deny(res, "The current branch is main. Do not push to main: create a feature branch, push it, and open a PR."); else if (f.branchSwitched && !pt?.overridesDefault && (await guardPaused("review-limit", fEff, ctx, res))) deny(res, "Cannot verify target branch after branch switch, so push-main stays enforced (fail closed). Push an explicit feature branch."); else if (!br && !pt?.overridesDefault) res.notes.push("push target not checked: cannot read the current branch"); }
         break;
       }
       case "push-branch": await onPushBranch(f, ctx, res); break;

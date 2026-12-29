@@ -1766,6 +1766,169 @@ console.log("sj6 lifecycle passed");
   assert.match(run.stdout, /sj6 lifecycle passed/);
 });
 
+test("SJ7: --null pushInsteadOf, refspec mappings/sources/wildcards/remotes, push-implicit force/globalPause, and per-item prLeases release", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj7-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname));
+  const remoteBare = path.join(tmp, "origin.git"), repoDir = path.join(tmp, "repo"), binDir = path.join(tmp, "bin"), ledgerDir = path.join(tmp, "ledger"), homeDir = path.join(tmp, "home");
+  fs.mkdirSync(binDir, { recursive: true }); fs.mkdirSync(ledgerDir, { recursive: true }); fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, XDG_CONFIG_HOME: path.join(homeDir, ".config"), GIT_CONFIG_NOSYSTEM: "1" };
+
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", remoteBare], { env: gitEnv });
+  execFileSync("git", ["init", "--initial-branch=main", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "f.txt"), "main\n");
+  execFileSync("git", ["-C", repoDir, "add", "f.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "f.txt"), "feat-1\n");
+  execFileSync("git", ["-C", repoDir, "commit", "-am", "feat-1"], { env: gitEnv });
+  const featSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat41"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "f.txt"), "feat41-next\n");
+  execFileSync("git", ["-C", repoDir, "commit", "-am", "feat41-next"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "scratch", "feat"], { env: gitEnv });
+  fs.writeFileSync(path.join(repoDir, "f.txt"), "scratch-1\n");
+  execFileSync("git", ["-C", repoDir, "commit", "-am", "scratch-1"], { env: gitEnv });
+
+  const stateFile = path.join(tmp, "gh-state.json"), fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(stateFile, JSON.stringify({ featSha, pr42Rounds: 3, pr41Rounds: 1, pr42Delay: 0, unreviewedHead: false }));
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const args = process.argv.slice(2);
+const mk = (num, br, rounds, sha, unrev) => ({
+  number: num, headRefOid: sha, state: "OPEN", headRefName: br, url: "https://github.com/example/project/pull/" + num,
+  reviews: Array.from({ length: rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: !unrev && i === 0 ? sha : String(i + 1).repeat(40) } })),
+  reviewRequests: [{ login: "copilot-pull-request-reviewer[bot]" }],
+});
+(async () => {
+  if (args[0] === "pr" && args[1] === "view") {
+    const ref = args[2];
+    if ((ref === "42" || ref === "feat") && st.pr42Delay > 0) await new Promise((r) => setTimeout(r, st.pr42Delay));
+    if (ref === "41" || ref === "feat41") { process.stdout.write(JSON.stringify(mk(41, "feat41", st.pr41Rounds, st.featSha, st.unreviewedHead))); process.exit(0); }
+    if (ref === "42" || ref === "feat") { process.stdout.write(JSON.stringify(mk(42, "feat", st.pr42Rounds, st.featSha, st.unreviewedHead))); process.exit(0); }
+    if (ref === "99" || ref === "scratch") { process.stdout.write(JSON.stringify(mk(99, "scratch", 3, st.featSha, false))); process.exit(0); }
+    process.stderr.write("no pull requests found for branch\\n"); process.exit(1);
+  }
+  process.exit(0);
+})();
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(tmp, "sj7-driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+import ${JSON.stringify(path.join(root, "extension.mjs"))};
+await new Promise((r) => setTimeout(r, 80));
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const stateFile = ${JSON.stringify(stateFile)};
+const setGh = (patch) => fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile, "utf8")), ...patch }));
+const pre = (command, extra = {}) => options.hooks.onPreToolUse(
+  { toolName: "bash", toolCallId: extra.toolCallId, toolArgs: { command }, workingDirectory: process.cwd() },
+  { sessionId: session.sessionId },
+);
+const post = (command, text, extra = {}) => options.hooks.onPostToolUse(
+  { toolName: "bash", toolCallId: extra.toolCallId, toolArgs: { command }, toolResult: { resultType: "success", textResultForLlm: text }, workingDirectory: process.cwd() },
+  { sessionId: session.sessionId },
+);
+
+// 1. SJ7-2: Crafted url.<non-github>.pushInsteadOf embedding '.pushinsteadof <github-url>' must NOT spoof non-GitHub target
+spawnSync("git", ["config", "url.https://non-github.invalid/x.pushInsteadOf", "unused.pushinsteadof https://github.com/example/project.git"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push https://github.com/example/project.git feat"))?.permissionDecision, "deny", "crafted pushInsteadOf value must not bypass reviewCap");
+
+// 2. SJ7-3: ':', ':refs/heads/main', remote names with '+', remote.<name>.mirror, configured <src>:<dst> source SHA & overridesDefault, and colonless mapped CLI refspecs
+spawnSync("git", ["config", "remote.origin.push", ":"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "remote.origin.push=':' must be denied");
+spawnSync("git", ["config", "remote.origin.push", ":refs/heads/main"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "remote.origin.push=':refs/heads/main' must be denied");
+spawnSync("git", ["config", "--unset-all", "remote.origin.push"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "remote.origin.mirror", "true"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "remote.origin.mirror=true must be denied");
+spawnSync("git", ["config", "--unset", "remote.origin.mirror"], { cwd: process.cwd(), stdio: "inherit" });
+
+spawnSync("git", ["remote", "add", "org+gh", "https://github.com/example/project.git"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "remote.org+gh.push", "+HEAD:refs/heads/main"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push org+gh"))?.permissionDecision, "deny", "remote name with '+' must enforce configured push refspecs");
+
+// Configured remote.origin.push='refs/heads/uncapped:refs/heads/uncapped' overrides scratch (capped PR #99) so bare push is allowed
+spawnSync("git", ["branch", "uncapped"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "remote.origin.push", "refs/heads/uncapped:refs/heads/uncapped"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal(await pre("git push origin", { toolCallId: "unc1" }), undefined, "overridesDefault must not check unused current branch scratch");
+await post("git push origin", "<shellId: 1 completed with exit code 1>", { toolCallId: "unc1" });
+
+// Configured remote.origin.push='refs/heads/feat:refs/heads/feat' while HEAD is on scratch (different SHA) must resolve feat's SHA (already reviewed at rounds=2) and deny duplicate @copilot review!
+setGh({ pr42Rounds: 2 });
+spawnSync("git", ["config", "remote.origin.push", "refs/heads/feat:refs/heads/feat"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin && gh pr edit 42 -R example/project --add-reviewer @copilot"))?.permissionDecision, "deny", "must resolve configured src ref SHA, not scratch HEAD");
+
+// Colonless CLI refspec mapped by remote.origin.push='+refs/heads/uncapped:refs/heads/main' must enforce force-push / push-main
+spawnSync("git", ["config", "remote.origin.push", "+refs/heads/uncapped:refs/heads/main"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin uncapped"))?.permissionDecision, "deny", "colonless CLI refspec mapped to +main must be denied");
+spawnSync("git", ["config", "--unset-all", "remote.origin.push"], { cwd: process.cwd(), stdio: "inherit" });
+
+// 3. SJ7-5: Multi-item postToolUse must zero #41's prLease rounds as soon as #41 commits to ledger, while #42's prHead is still pending
+// #41 and #42 each have 1 prior review on an older commit; batch requests review on #41 (round 2) and #42 (delayed 140ms in postToolUse)
+setGh({ pr41Rounds: 1, pr42Rounds: 1, unreviewedHead: true });
+const multiCmd = "gh pr edit 41 -R example/project --add-reviewer @copilot && gh pr edit 42 -R example/project --add-reviewer @copilot";
+assert.equal(await pre(multiCmd, { toolCallId: "m1" }), undefined);
+setGh({ pr42Delay: 140 });
+const mPost = post(multiCmd, "<shellId: 2 completed with exit code 0>", { toolCallId: "m1" });
+await new Promise((r) => setTimeout(r, 50)); // #41 post committed (round 2 in ledger), #42 prHead still pending!
+assert.equal(await pre("git push origin feat41:feat41", { toolCallId: "p41" }), undefined, "#41 round 3 push must not double-count persisted round 2 + stale prLease");
+await post("git push origin feat41:feat41", "<shellId: 3 completed with exit code 1>", { toolCallId: "p41" });
+await mPost;
+setGh({ pr42Delay: 0 });
+
+// 4. SJ7-4: push-implicit enforces force-push when push-main is paused, and enforces push-main under 'guards off' on branchSwitched / wildcard refspecs
+const ledgerFile = ${JSON.stringify(path.join(ledgerDir, "ledger.json"))};
+const sendOwner = (id, content) => { const p = globalThis.ledgerTestHost.nextLog(); callbacks.get("user.message")({ id, data: { content } }); return p; };
+const offPreview = await sendOwner("u-pm1", "guard push-main off");
+await sendOwner("u-pm2", offPreview.split("\\n").at(-1).trim());
+assert.equal(JSON.parse(fs.readFileSync(ledgerFile, "utf8")).guardPauses.some((p) => p.guard === "push-main"), true, "push-main must be genuinely paused");
+spawnSync("git", ["config", "remote.origin.push", "+HEAD:refs/heads/uncapped"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "paused push-main must still block +force refspec in push-implicit");
+const onPreview = await sendOwner("u-pm3", "guard push-main on");
+await sendOwner("u-pm4", onPreview.split("\\n").at(-1).trim());
+assert.equal(JSON.parse(fs.readFileSync(ledgerFile, "utf8")).guardPauses.some((p) => p.guard === "push-main"), false, "push-main restored");
+
+await sendOwner("u-off", "guards off");
+spawnSync("git", ["config", "remote.origin.push", "refs/heads/*:refs/heads/*"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git push origin"))?.permissionDecision, "deny", "guards off must still block wildcard push that includes main");
+spawnSync("git", ["config", "--unset-all", "remote.origin.push"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "push.default", "upstream"], { cwd: process.cwd(), stdio: "inherit" });
+spawnSync("git", ["config", "branch.uncapped.merge", "refs/heads/main"], { cwd: process.cwd(), stdio: "inherit" });
+assert.equal((await pre("git checkout uncapped && git push origin"))?.permissionDecision, "deny", "guards off must still block branchSwitched bare push that may target main");
+console.log("sj7 lifecycle passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj7-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 45000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj7 lifecycle passed/);
+});
+
 
 
 

@@ -336,6 +336,22 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("git --exec-path=/tmp push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("GIT_EXEC_PATH=/tmp git push origin feat")[0]?.ambiguousRepo, true);
   assert.equal(pushBranch("git --exec-path status").length, 0);
+
+  // SJ7-1 & SJ7-3: bg + nested xSubs without short-circuit or 2^k duplication, quote/comment/${...} parity, <(...), $'...', and CLI ':' push-main
+  const bgNested = classify('true & echo $(echo "${x:-$(git push --force origin main)}")', { cwd: "/repo" });
+  assert.equal(bgNested.hasBackground, true);
+  assert.equal(bgNested.findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(classify('echo "${a:-$(echo "${b:-$(gh pr edit 42 -R example/project --add-reviewer @copilot)}")}"', { cwd: "/repo" }).findings.filter((f) => f.rule === "review-request").length, 1);
+  assert.equal(classify(': "${x:-$(echo \'}"\' >/dev/null && git push --force origin main)}"', { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"), true);
+  assert.equal(pushBranch("cat <<EOF >/dev/null\n${x:-$(echo '}' >/dev/null && git push origin feat)}\nEOF").length, 1);
+  assert.equal(pushBranch(": ${x:-$'\\'}'$(git push origin feat)}").length, 1);
+  assert.equal(pushBranch(': "${x:-$( # }\ngit push origin feat)}"').length, 1);
+  assert.equal(pushBranch(': "${x:-`echo \\"}\\" >/dev/null && git push origin feat`}"').length, 1);
+  assert.equal(pushBranch(': "${x:-`echo \\"\'\\" >/dev/null && git push origin feat`}"').length, 1);
+  assert.equal(pushBranch("cat ${x:-<(git push origin feat)}").length, 1);
+  assert.equal(pushBranch(": ${a:-'}'} && git push origin feat").length, 1);
+  assert.equal(pushBranch(': "${a:-"}"}" && git push origin feat').length, 1);
+  assert.equal(classify("git push origin :", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"), true);
 });
 
 
