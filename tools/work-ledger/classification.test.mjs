@@ -404,5 +404,43 @@ test("SJ8: shell dialect parity, case/arithmetic/heredoc/coproc/depth, expansion
   assert.equal(ghh?.unknownRepo, true);
 });
 
+test("SJ9: nested shell boundaries, dynamic git/gh flags, declare/typeset exports, and namespace-spanning wildcards", () => {
+  const rules = (cmd) => classify(cmd, { cwd: "/repo" }).findings.map((f) => f.rule);
+  // SJ9-3a: heredoc inside $(...) / "$(...)" / ${...} fails closed; arithmetic << and <<< stay clean
+  assert.equal(classify('echo "$(cat <<EOF\n"\nEOF\n)" && git push --force origin main', { cwd: "/repo" }).over, true);
+  assert.equal(rules('echo $(cat <<\'EOF\'\n)\nEOF\n) && echo hi').includes("force-push"), true);
+  assert.equal(classify("echo $(( 1 << 2 )) && cat <<< 'ok'", { cwd: "/repo" }).over, false);
+  // SJ9-3b: nested "${...}" / $(...) quote/case boundary disagreement inside outer substitution
+  assert.equal(rules(`echo "$(echo "\${x:-'}")" && echo '")' && git push --force origin main # '`).includes("force-push"), true);
+  assert.equal(rules(`echo "$(echo "$(case x in x) " && git push --force origin main && : " ;; esac)")"`).includes("force-push"), true);
+  assert.equal(classify(`echo "$(echo "\${MSG:-it's ok}")" && git status`, { cwd: "/repo" }).over, false);
+  // SJ9-3c: (( ... )) and $(( ... )) comment/quote boundary disagreement fails closed
+  assert.equal(classify('(( 1 # )) && echo "\n)) || git push --force origin main # "', { cwd: "/repo" }).over, true);
+  assert.equal(classify('echo $(( 1 # )) && echo "\n)) || git push --force origin main # "', { cwd: "/repo" }).over, true);
+  assert.equal(classify("(( 1 << 2 )) && git status", { cwd: "/repo" }).over, false);
+  // SJ9-5: dynamic expansions in git global options / subcommand and gh flags / -R forms / subcommands
+  assert.deepEqual(
+    ["rebase", "force-push", "push-main", "push-branch"].every((r) => rules("git ${OPT} push origin feat").includes(r)),
+    true,
+  );
+  assert.equal(rules("git $SUB origin feat").includes("push-branch"), true);
+  assert.equal(classify("gh -R=example/other pr merge 42", { cwd: "/repo" }).findings[0]?.repo, "example/other");
+  assert.equal(classify('gh -R"$T" pr merge 42', { cwd: "/repo" }).findings[0]?.unknownRepo, true);
+  assert.equal(classify('gh -R "" pr merge 42', { cwd: "/repo" }).findings[0]?.unknownRepo, true);
+  assert.equal(rules("gh pr $SUB 42").includes("merge"), true);
+  assert.equal(rules("gh pr $SUB 42").includes("review-request"), true);
+  assert.equal(rules('gh pr edit 42 --add-reviewer "$WHO"').includes("review-request"), true);
+  assert.equal(rules('gh pr edit 42 "$FLAG" @copilot').includes("review-request"), true);
+  // SJ9-6: declare -x / typeset -x / readonly environment exports
+  assert.equal(classify("declare -x GIT_DIR=/other/.git && git push origin feat", { cwd: "/repo" }).findings[0]?.unknownRepo, true);
+  assert.equal(classify("typeset -x GH_REPO=other/repo && gh pr merge 42", { cwd: "/repo" }).findings[0]?.envRepo, true);
+  assert.equal(classify("declare --export GH_HOST=evil.example && gh pr edit 42 -R example/project --add-reviewer @copilot", { cwd: "/repo" }).findings[0]?.unknownRepo, true);
+  // SJ9-8: wildcard refspecs spanning refs/heads/
+  assert.equal(rules("git push origin 'refs/*:refs/*'").includes("push-main"), true);
+  assert.equal(rules("git push origin '*:*'").includes("push-main"), true);
+  assert.equal(rules("git push origin 'refs/heads/feat*:refs/tags/*'").includes("push-main"), false);
+});
+
+
 
 

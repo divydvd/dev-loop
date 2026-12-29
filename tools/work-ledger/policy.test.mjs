@@ -2150,6 +2150,122 @@ console.log("sj8 lifecycle passed");
   assert.match(run.stdout, /sj8 lifecycle passed/);
 });
 
+test("SJ9: colonless HEAD/symbolic-full-name refspecs, pending 3rd auto-review, protected-dir quote/glob/var paths, declare -x pause, write_bash tokens/fragments, and refs/*:refs/* pushTargets", async (t) => {
+  // 1. SJ9-2: Pending 3rd auto-review (copilotRequested === true, 2 completed reviews, empty local ledger) blocks 4th push
+  const fxPend = makePushFixture({ ghRounds: 2 });
+  fxPend.deps.lookups.prPushState = async () => ({
+    status: "ok",
+    pr: {
+      pr: 42, number: 42, sha: "3".repeat(40), state: "OPEN", branch: "feat", repo: "example/project",
+      copilotRounds: 2,
+      copilotReviews: [{ sha: "1".repeat(40), state: "COMMENTED" }, { sha: "2".repeat(40), state: "COMMENTED" }],
+      copilotRequested: true,
+    },
+  });
+  const pendPush = await fxPend.call("git push origin feat");
+  assert.match(pendPush.deny || "", /already had 3 Copilot review rounds/, "pending 3rd auto-review must cap push at 3");
+
+  // 2. SJ9-4: bashTouchesProtected blocks quote-split, glob, brace, and $VAR intersections while allowing disjoint paths
+  const pDeps = { ...makePushFixture({ ghRounds: 0 }).deps, protectedDirs: ["/protected", "/Users/me/.copilot/work-ledger"] };
+  for (const bad of [
+    "rm -rf /protecte''d/ledger.json",
+    'echo hi > "/protect""ed/ledger.json"',
+    "python3 -c 'pass' /protecte''d/ledger.json",
+    "rm -rf /protecte?/ledger.json",
+    "rm -rf /Users/me/.copilot/work-ledge*/ledger.json",
+    "rm -rf /protect{ed,ion}/ledger.json",
+    'rm -rf "$TARGET/ledger.json"',
+    "cd /protecte? && rm -f ledger.json",
+    "rm -rf /Users/me/.copilo*",
+  ]) {
+    const r = await decide({ toolName: "bash", args: { command: bad }, cwd: "/project", sessionId: "s1" }, pDeps);
+    assert.ok(r.deny, `bashTouchesProtected must block: ${bad}`);
+  }
+  for (const okCmd of [
+    "rm -rf /tmp/foo*",
+    "node --test tools/work-ledger/*.test.mjs",
+    "echo ok > /tmp/out.log",
+  ]) {
+    const r = await decide({ toolName: "bash", args: { command: okCmd }, cwd: "/project", sessionId: "s1" }, pDeps);
+    assert.equal(r.deny, null, `bashTouchesProtected must allow disjoint command: ${okCmd}`);
+  }
+
+  // 3. SJ9-6: declare -x / typeset -x cannot transfer a repository guard pause
+  const { applyGuardCommand, parseGuardCommand } = await import("./lib/guard-switches.mjs");
+  const fxPause = makePushFixture({ ghRounds: 0 });
+  const prev = applyGuardCommand(fxPause.data, parseGuardCommand("guard rebase off in repository"), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m1", now: fxPause.deps.now - 2 });
+  applyGuardCommand(fxPause.data, parseGuardCommand(prev.confirmation), { owner: true, repo: "example/project", sessionId: "s1", messageId: "m2", now: fxPause.deps.now - 1 });
+  assert.ok((await fxPause.call("declare -x GIT_DIR=/other/.git; git rebase topic")).deny, "declare -x GIT_DIR must deny rebase pause");
+
+  // 4. SJ9-7: write_bash / send_input blocks control tokens, raw escape/control bytes, bare git push, and multi-call fragments
+  const wbDeps = makePushFixture({ ghRounds: 0 }).deps;
+  for (const badIn of [
+    "git pu{tab} origin feat{enter}",
+    "git pushx{backspace} origin feat{enter}",
+    "git push\x1b[D origin feat\n",
+    "git push{enter}",
+  ]) {
+    const r = await decide({ toolName: "write_bash", args: { shellId: "sh1", input: badIn }, cwd: "/project", sessionId: "s1" }, wbDeps);
+    assert.ok(r.deny, `write_bash must deny: ${JSON.stringify(badIn)}`);
+  }
+  const frag1 = await decide({ toolName: "write_bash", args: { shellId: "frag", input: "gi" }, cwd: "/project", sessionId: "s1" }, wbDeps);
+  assert.equal(frag1.deny, null);
+  const frag2 = await decide({ toolName: "write_bash", args: { shellId: "frag", input: "t push origin feat{enter}" }, cwd: "/project", sessionId: "s1" }, wbDeps);
+  assert.ok(frag2.deny, "split write_bash fragments across calls on same shellId must be denied");
+
+  // 5. SJ9-1 & SJ9-8: Real git pushTargets for colonless HEAD, --symbolic-full-name (remote-tracking, tag, HEAD~0), and refs/*:refs/*
+  const { execFileSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj9-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo"), homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "--initial-branch=feat", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "T"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@e"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repoDir, "update-ref", "refs/remotes/origin/feat", headSha], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "tag", "v1.0"], { env: gitEnv });
+
+  const realLkp = ghMod.makeLookups();
+  const realDeps = {
+    data: emptyLedger(),
+    config: { ...DEFAULT_CONFIG },
+    now: Date.now(),
+    protectedDirs: [],
+    lockFile: "/tmp/g.lock",
+    lookups: {
+      ...realLkp,
+      prPushState: async (_r, br) =>
+        br === "feat"
+          ? { status: "ok", pr: { pr: 42, number: 42, sha: "3".repeat(40), state: "OPEN", branch: "feat", repo: "example/project", copilotRounds: 3, copilotReviews: [] } }
+          : { status: "none", pr: null },
+    },
+  };
+
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/heads/*:refs/heads/qa/*"], { env: gitEnv });
+  const pushHead = await decide({ toolName: "bash", args: { command: "git push origin HEAD" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(pushHead.deny || "", /already had 3 Copilot review rounds/, "colonless HEAD must push current branch feat rather than matching refs/heads/*:refs/heads/qa/*");
+
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/remotes/origin/*:refs/heads/*"], { env: gitEnv });
+  const pushRemRef = await decide({ toolName: "bash", args: { command: "git push origin origin/feat" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(pushRemRef.deny || "", /already had 3 Copilot review rounds/, "origin/feat must resolve via --symbolic-full-name and map to capped feat");
+  const pushTag = await decide({ toolName: "bash", args: { command: "git push origin v1.0" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.equal(pushTag.deny, null, "tag v1.0 must resolve to refs/tags/v1.0 and stay allowed");
+  const pushRev = await decide({ toolName: "bash", args: { command: "git push origin HEAD~0" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(pushRev.deny || "", /fail closed/i, "non-symbolic rev expression under remote.origin.push must fail closed");
+
+  execFileSync("git", ["-C", repoDir, "config", "--replace-all", "remote.origin.push", "refs/*:refs/*"], { env: gitEnv });
+  const pushSpan = await decide({ toolName: "bash", args: { command: "git push origin" }, cwd: repoDir, sessionId: "s1" }, realDeps);
+  assert.match(pushSpan.deny || "", /main/i, "configured refs/*:refs/* must be blocked as push-main");
+});
+
+
 
 
 
