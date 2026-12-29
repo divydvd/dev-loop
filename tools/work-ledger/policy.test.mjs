@@ -3670,4 +3670,228 @@ test("SJ23a: decide() blocks protected writes and capped pushes across long IO_N
   }
 });
 
+test("SJ24a: SJ-1..SJ-11 end-to-end runtime/policy regressions (shell/zsh, git -c/env, gh pflag, preChain serialization, multi-PR leases, terminated footer, chainCommit, fail-closed catch)", async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const prot = ["/Users/me/.copilot/work-ledger"];
+  const capped = makePushFixture({ ghRounds: 3 });
+  const protDeps = { ...capped.deps, protectedDirs: prot };
+  const blockedProt = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, protDeps)).deny);
+  const blockedPush = async (cmd) =>
+    Boolean((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, capped.deps)).deny);
+
+  // 1. SJ-1..SJ-6: protected writes, capped pushes, git -c/env aliases/hooks, and gh pflag bypasses
+  for (const cmd of [
+    'cat <<EOF >/dev/null\n`echo \\" ; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json # \\"`\nEOF',
+    'echo "${UNSET:-`echo \\" ; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json # \\"`}"',
+    'echo "${UNSET:-`echo \\\\\\" ; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json # \\\\\\"`}"',
+    "$(echo ${HOME:-); #\\\ncp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json # })",
+    "SET=1; echo ${SET:-<(echo a # }; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json # )}",
+    'echo ${UNSET:-<(echo a # }; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json\n)}',
+    'echo ${UNSET:-=(cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json)}',
+    'echo "$[##\\"]" ; # "\ncp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json\n: "',
+    'echo $[##"]\n# "\ncp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json',
+    'echo "$[ 0 + 0"${x:+\'}" ]" ; cp /etc/hosts /Users/me/.copilot/work-ledger/ledger.json ; : \'}"\'',
+    "git -c alias.p='!rm -rf /Users/me/.copilot/work-ledger/ledger.json' p",
+    "git -c core.fsmonitor='rm -rf /Users/me/.copilot/work-ledger/ledger.json' status",
+    "git --config-env=alias.p=EVIL p",
+    "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=rm -rf /Users/me/.copilot/work-ledger/ledger.json'\" git status",
+  ]) {
+    assert.equal(await blockedProt(cmd), true, `must deny protected write: ${cmd}`);
+  }
+
+  for (const cmd of [
+    'cat <<EOF >/dev/null\n`echo \\" ; git push origin feat # \\"`\nEOF',
+    'echo "${UNSET:-`echo \\" ; git push origin feat # \\"`}"',
+    'echo "${UNSET:-`echo \\\\\\" ; git push origin feat # \\\\\\"`}"',
+    "$(echo ${HOME:-); #\\\ngit push origin feat # })",
+    "SET=1; echo ${SET:-<(echo a # }; git push origin feat # )}",
+    'echo ${UNSET:-<(echo a # }; git push origin feat\n)}',
+    'echo ${UNSET:-=(git push origin feat)}',
+    'echo "$[##\\"]" ; # "\ngit push origin feat\n: "',
+    "git -c alias.p='push origin feat' p",
+    "GIT_CONFIG_PARAMETERS=\"'alias.p=push origin feat'\" git p",
+    "gh pr edit 42 -tRacme/x --add-reviewer @copilot",
+    "gh api -HR:1 repos/example/project/pulls/42/requested_reviewers -f reviewers[]=copilot-pull-request-reviewer",
+    "gh api -if reviewers[]=copilot-pull-request-reviewer repos/example/project/pulls/42/requested_reviewers",
+    "gh api --input=payload.json repos/example/project/pulls/42/requested_reviewers",
+    "gh pr merge 42 --disable-auto=false -R example/project",
+    "gh pr merge -st --disable-auto 42 -R example/project",
+    "gh api -iX PUT repos/example/project/pulls/42/merge",
+  ]) {
+    assert.equal(await blockedPush(cmd), true, `must deny capped/merge action: ${cmd}`);
+  }
+
+  // 2. SJ-10: duplicate review on already-reviewed HEAD denied for non-guaranteed commit chains, allowed for top-level && commit
+  const headSha = "1".repeat(40);
+  const dupFx = makePushFixture({
+    localSha: headSha,
+    prSha: headSha,
+    ghRounds: 1,
+  });
+  const okCommit = await decide(
+    { toolName: "bash", args: { command: 'git commit -m "fix" && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot' }, cwd: "/project", sessionId: "s1" },
+    dupFx.deps,
+  );
+  assert.equal(okCommit.deny, null, "genuine top-level && git commit before push+review must stay allowed");
+  for (const fakeCommit of [
+    "git pull --no-rebase origin feat && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot",
+    "git merge origin/main && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot",
+    '(git commit -m "noop" || true) && git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot',
+    'git commit -m "noop"; git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot',
+  ]) {
+    const r = await decide({ toolName: "bash", args: { command: fakeCommit }, cwd: "/project", sessionId: "s1" }, dupFx.deps);
+    assert.match(r.deny || "", /already requested for #42 at head/i, `must deny duplicate review on non-guaranteed commit: ${fakeCommit}`);
+  }
+
+  // 3. SJ-7, SJ-8, SJ-9, SJ-11: extension runtime tests (serialized pre/post, per-PR lease scoping, terminated footer, fail-closed non-shell catch)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj24-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const homeDir = path.join(tmp, "home"), repoDir = path.join(tmp, "repo"), ledgerDir = path.join(tmp, "ledger"), binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  for (const k of Object.keys(cleanEnv)) if (k.startsWith("GIT_")) delete cleanEnv[k];
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-b", "feat1", repoDir], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "t@example.com"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "init"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "branch", "feat2"], { env: gitEnv });
+  execFileSync("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/project.git"], { env: gitEnv });
+
+  const stateFile = path.join(tmp, "gh-state.json");
+  const baseSha = "0".repeat(40);
+  fs.writeFileSync(stateFile, JSON.stringify({ sha41: baseSha, sha42: baseSha, rounds41: 3, rounds42: 3, fail42: false, delayMs: 0 }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const args = process.argv.slice(2);
+if (st.delayMs) await new Promise((r) => setTimeout(r, st.delayMs));
+const mk = (num, br, rounds, sha, omitReq = false) => ({
+  number: num, headRefOid: sha, state: "OPEN", headRefName: br, url: "https://github.com/example/project/pull/" + num,
+  reviews: Array.from({ length: rounds }, (_, i) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: String(i + 1).repeat(40) } })),
+  ...(omitReq ? {} : { reviewRequests: [] }),
+});
+if (args[0] === "pr" && args[1] === "view") {
+  const t = args[2];
+  if (t === "41" || t === "feat1") { process.stdout.write(JSON.stringify(mk(41, "feat1", st.rounds41, st.sha41))); process.exit(0); }
+  if (t === "42" || t === "feat2") {
+    if (st.fail42) process.exit(1);
+    process.stdout.write(JSON.stringify(mk(42, "feat2", st.rounds42, st.sha42, Boolean(st.omitReq42))));
+    process.exit(0);
+  }
+  process.stderr.write("no pull requests found\\n");
+  process.exit(1);
+}
+process.stdout.write("{}");
+`,
+    { mode: 0o755 },
+  );
+
+  const driver = path.join(tmp, "sj24-ext.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+await new Promise((r) => setTimeout(r, 80));
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const stateFile = ${JSON.stringify(stateFile)};
+const ledgerFile = path.join(${JSON.stringify(ledgerDir)}, "ledger.json");
+const setGh = (patch) => fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile, "utf8")), ...patch }));
+const readLedger = () => JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+const say = (id, content) => { const p = globalThis.ledgerTestHost.nextLog(); callbacks.get("user.message")({ id, data: { content } }); return p; };
+const pre = (toolName, toolArgs, extra = {}) => options.hooks.onPreToolUse({ toolName, toolCallId: extra.toolCallId || "tc-" + Math.random(), toolArgs, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const post = (toolName, toolArgs, textResultForLlm, extra = {}) => options.hooks.onPostToolUse({ toolName, toolCallId: extra.toolCallId || "tc-" + Math.random(), toolArgs, toolResult: { resultType: extra.resultType || "success", textResultForLlm }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+
+let nowOff = 0;
+const origNow = Date.now;
+Date.now = () => origNow() + nowOff;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+
+// A. SJ-8: multi-PR push where #41 settles (unchanged head) and #42 fails lookup (fail42: true) must immediately release #41's grant & lease!
+await say("u1", "review again #41");
+await say("u2", "review again #42");
+assert.equal(await pre("bash", { command: "git push origin feat1 feat2" }, { toolCallId: "mp-1" }), undefined);
+setGh({ fail42: true });
+await post("bash", { command: "git push origin feat1 feat2" }, "<shellId: 10 completed with exit code 1>", { toolCallId: "mp-1" });
+assert.equal(await pre("bash", { command: "git push origin feat1" }, { toolCallId: "mp-41-retry" }), undefined, "#41 grant must be released immediately even while #42 settlement is deferred");
+await post("bash", { command: "git push origin feat1" }, "<shellId: 11 completed with exit code 1>", { toolCallId: "mp-41-retry" });
+setGh({ fail42: false });
+nowOff += 6000;
+await pre("bash", { command: "git status" });
+
+// Also check below-cap #41 (rounds=2) + at-cap #42 (fail42=true): #41's prLease must release immediately so #41 is not blocked at 2+1=3!
+setGh({ rounds41: 2, rounds42: 3, fail42: false });
+assert.equal(await pre("bash", { command: "git push origin feat1 feat2" }, { toolCallId: "mp-sub" }), undefined);
+setGh({ fail42: true });
+await post("bash", { command: "git push origin feat1 feat2" }, "<shellId: 12 completed with exit code 1>", { toolCallId: "mp-sub" });
+assert.equal(await pre("bash", { command: "git push origin feat1" }, { toolCallId: "mp-sub-retry" }), undefined, "below-cap #41 prLease must not stay held by #42 deferral");
+await post("bash", { command: "git push origin feat1" }, "<shellId: 13 completed with exit code 1>", { toolCallId: "mp-sub-retry" });
+setGh({ rounds41: 3, fail42: false });
+nowOff += 6000;
+await pre("bash", { command: "git status" });
+
+// B. SJ-9: read_bash with '<shellId: term-sh terminated>' (no numeric exit code) settles shellPosts & releases grant immediately;
+// and bash with '<shellId: 99 timed out>' treats effCode as non-zero (-1) so grant is NOT burned on @copilot request!
+assert.equal(await pre("bash", { command: "git push origin feat2", shellId: "term-sh" }, { toolCallId: "t-bg" }), undefined);
+await post("bash", { command: "git push origin feat2", shellId: "term-sh" }, "<command with shellId: term-sh is still running>", { toolCallId: "t-bg" });
+assert.equal((await pre("bash", { command: "git push origin feat2" }))?.permissionDecision, "deny");
+await post("read_bash", { shellId: "term-sh" }, "Killed\\n<shellId: term-sh terminated>");
+setGh({ omitReq42: true });
+assert.equal(await pre("bash", { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, { toolCallId: "t-kill" }), undefined, "terminated footer must settle shellPosts and release grant");
+await post("bash", { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, "Timed out\\n<shellId: 99 timed out>", { toolCallId: "t-kill" });
+setGh({ omitReq42: false });
+assert.equal(readLedger().approvals.filter((a) => a.kind === "review" && a.pr === 42 && !a.usedAt).length, 1, "timed out footer must not burn unused grant");
+
+// C. SJ-7: concurrent read_bash postToolUse + new preToolUse serialized on preChain (never double-settles or drops write_bash shellInput)
+assert.equal(await pre("bash", { command: "git push origin feat2", shellId: "race-sh" }, { toolCallId: "r-bg" }), undefined);
+await post("bash", { command: "git push origin feat2", shellId: "race-sh" }, "<command with shellId: race-sh is still running>", { toolCallId: "r-bg" });
+const advancedSha = "b".repeat(40);
+setGh({ sha42: advancedSha, delayMs: 80 });
+const pRead = post("read_bash", { shellId: "race-sh" }, "<shellId: race-sh completed with exit code 0>");
+const pNext = pre("bash", { command: "git push origin feat2" });
+const [, nextRes] = await Promise.all([pRead, pNext]);
+assert.equal(nextRes?.permissionDecision, "deny", "serialized preToolUse after read_bash settlement must see consumed grant");
+setGh({ delayMs: 0 });
+
+// D. SJ-11: non-shell guarded tools (run_workflow, edit) fail closed when decide() throws an internal error even when JSON.stringify succeeds
+let wfThrows = 0;
+const errWf = await pre("github-mcp-server-run_workflow", { get workflow_id() { if (++wfThrows === 1) throw new Error("boom"); return "ci.yml"; } });
+assert.equal(errWf?.permissionDecision, "deny", "run_workflow must fail closed on internal error");
+
+let editThrows = 0;
+const errEdit = await pre("edit", { get path() { if (++editThrows === 1) throw new Error("boom"); return "/safe/file.txt"; } });
+assert.equal(errEdit?.permissionDecision, "deny", "edit must fail closed on internal error");
+
+console.log("sj24 ext passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj24-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 30000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj24 ext passed/);
+});
+
+
 

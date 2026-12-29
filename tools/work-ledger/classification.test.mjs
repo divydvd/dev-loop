@@ -982,4 +982,95 @@ test('SJ23: long leading-zero IO_NUMBER redirects, k0 > k $(...) span gaps, and 
   }
 });
 
+test("SJ24: heredoc/dq backtick unescape, chkSub rk<len, ${...} proc-sub, zsh $[...]/=(...), git -c/env aliases/hooks, gh pflag clusters, and chainCommit", () => {
+  // SJ-1..SJ-4: shell/zsh parser desyncs and command-substitution spans
+  for (const cmd of [
+    'cat <<EOF >/dev/null\n`echo \\" ; git push --force origin main # \\"`\nEOF',
+    'echo "${UNSET:-`echo \\" ; git push --force origin main # \\"`}"',
+    'echo "${UNSET:-`echo \\\\\\" ; git push --force origin main # \\\\\\"`}"',
+    "SET=1; echo ${SET:-<(echo a # }; git push --force origin main # )}",
+    'echo ${UNSET:-<(echo a # }; git push --force origin main\n)}',
+    "cat ${UNSET:-<(git push --force origin main)}",
+    'echo ${UNSET:-=(git push --force origin main)}',
+    "cat =(git push --force origin main)",
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must detect force-push in: ${cmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must detect push-main in: ${cmd}`);
+  }
+
+  for (const overCmd of [
+    "$(echo ${HOME:-); #\\\ngit push --force origin main # })",
+    'echo "$[##\\"]" ; # "\ngit push --force origin main\n: "',
+    'echo $[##"]\n# "\ngit push --force origin main',
+    'echo "$[ 0 + 0"${x:+\'}" ]" ; git push --force origin main ; : \'}"\'',
+    "git -c alias.p='push --force origin main' p",
+    "git -c alias.p='!rm -rf /tmp/x' p",
+    "git -c core.fsmonitor='rm -rf /tmp/x' status",
+    "git -c core.sshCommand='sh -c evil' fetch",
+    "git --config-env=alias.p=EVIL p",
+    "GIT_CONFIG_PARAMETERS=\"'alias.p=push --force origin main'\" git p",
+    "GIT_CONFIG_COUNT=1 git status",
+    "GIT_SSH_COMMAND='sh -c evil' git push origin feat",
+    "GIT_CONFIG_GLOBAL=/tmp/evil-gitconfig git p",
+    "export GIT_CONFIG_PARAMETERS=\"'alias.p=push origin feat'\"; git p",
+  ]) {
+    const res = classify(overCmd, { cwd: "/repo" });
+    assert.equal(res.over, true, `must fail closed (st.over) on: ${overCmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "force-push"), `must emit force-push on st.over: ${overCmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-main"), `must emit push-main on st.over: ${overCmd}`);
+    assert.ok(res.findings.some((f) => f.rule === "push-branch"), `must emit push-branch on st.over: ${overCmd}`);
+  }
+
+  // SJ-6: gh pflag short clusters, -R scoping, =false booleans, and --input=
+  for (const revCmd of [
+    "gh pr edit 42 -tRacme/x --add-reviewer @copilot",
+    "gh api -HR:1 repos/o/r/pulls/42/requested_reviewers -f reviewers[]=copilot-pull-request-reviewer",
+    "gh api -if reviewers[]=copilot-pull-request-reviewer repos/o/r/pulls/42/requested_reviewers",
+    "gh api --input=payload.json repos/o/r/pulls/42/requested_reviewers",
+    "gh api --input=payload.json graphql",
+    "gh api graphql -F query=@payload.json",
+  ]) {
+    const res = classify(revCmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "review-request"), `must detect review-request in: ${revCmd}`);
+  }
+  assert.equal(classify("gh pr edit 42 -tRacme/x --add-reviewer @copilot", { cwd: "/repo" }).findings.find((f) => f.rule === "review-request")?.repo, null);
+
+  for (const mergeCmd of [
+    "gh pr merge 42 --disable-auto=false -R o/r",
+    "gh pr merge -st --disable-auto 99 -R o/r",
+    "gh api -iX PUT repos/o/r/pulls/42/merge",
+    "gh api -iXPUT repos/o/r/pulls/42/merge",
+    "gh api --input=payload.json graphql",
+  ]) {
+    const res = classify(mergeCmd, { cwd: "/repo" });
+    assert.ok(res.findings.some((f) => f.rule === "merge"), `must detect merge in: ${mergeCmd}`);
+  }
+  assert.equal(classify("gh pr merge 42 --disable-auto=true -R o/r", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"), false);
+
+  // SJ-10: chainCommit vs pendingCommit
+  assert.equal(classify('git commit -m "fix" && git push origin feat', { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.chainCommit, true);
+  for (const noGuarantee of [
+    "git pull --no-rebase origin feat && git push origin feat",
+    "git merge origin/main && git push origin feat",
+    '(git commit -m "noop" || true) && git push origin feat',
+    'git commit -m "noop"; git push origin feat',
+    'git commit --dry-run -m "noop" && git push origin feat',
+    'git commit --short && git push origin feat',
+  ]) {
+    assert.equal(classify(noGuarantee, { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.chainCommit, false, `chainCommit must be false for: ${noGuarantee}`);
+  }
+
+  // Benign $[...], safe git -c, and GIT_CONFIG_GLOBAL=/dev/null must keep st.over === false
+  for (const safe of [
+    'echo "$[1 + 2]" && git push origin feat',
+    "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c user.name=Test -c commit.gpgsign=false push origin feat",
+  ]) {
+    const res = classify(safe, { cwd: "/repo" });
+    assert.equal(res.over, false, `must not set st.over on benign command: ${safe}`);
+    assert.deepEqual(res.findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  }
+});
+
+
 
