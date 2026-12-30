@@ -4303,6 +4303,63 @@ test("SJ27-3: decide blocks bare gh pr update-branch on main and gh pr update-br
   assert.equal(rp.sha, null, "server-side gh pr update-branch must not use local HEAD as pushedSha");
 });
 
+test("SJ29: protected-path +=/sudo enforcement, curl & gh repo sync review-cap enforcement, and fork/outage fail-closed policy", async () => {
+  const fCap = makePushFixture({ ghRounds: 3 });
+  fCap.deps.protectedDirs = ["/protected"];
+  fCap.deps.lookups.runWorkflow = async () => null;
+
+  // SJ29-1: += inline assignment and sudo -D cannot bypass protectedDirs
+  assert.ok((await decide({ toolName: "bash", args: { command: "FOO+=1 rm -rf /protected/ledger.json" }, cwd: "/project", sessionId: "s1" }, fCap.deps)).deny);
+  assert.ok((await decide({ toolName: "bash", args: { command: "sudo -D /protected rm ledger.json" }, cwd: "/project", sessionId: "s1" }, fCap.deps)).deny);
+
+  // SJ29-4 & SJ29-3: curl branch/PR writes and gh repo sync enforce review cap and consume review grants
+  for (const cmd of [
+    "curl -X PATCH https://api.github.com/repos/example/project/git/refs/heads/feat -d '{\"sha\":\"deadbeef\"}'",
+    "curl -X PUT https://api.github.com/repos/example/project/pulls/42/update-branch",
+    "gh repo sync example/project -b feat",
+  ]) {
+    assert.ok((await decide({ toolName: "bash", args: { command: cmd }, cwd: "/project", sessionId: "s1" }, fCap.deps)).deny, `expected cap denial for: ${cmd}`);
+  }
+  fCap.deps.data.approvals.push({
+    id: "rev-curl-42",
+    kind: "review",
+    repo: "example/project",
+    pr: 42,
+    createdAt: "2026-12-28T00:00:00Z",
+    expiresAt: "2026-12-29T00:00:00Z",
+    usedAt: null,
+  });
+  const rCurlOk = await decide({ toolName: "bash", args: { command: "curl -X PUT https://api.github.com/repos/example/project/pulls/42/update-branch" }, cwd: "/project", sessionId: "s1" }, fCap.deps);
+  assert.equal(rCurlOk.deny, null);
+  assert.equal(rCurlOk.post.find((p) => p.kind === "review-push")?.grantId, "rev-curl-42");
+
+  // SJ29-5: fork checkout ambiguity (ghBaseRepo -> null) and GitHub lookup failures fail closed on merge, review-request, and run-rerun
+  const fFork = makePushFixture({ ghRounds: 0 });
+  fFork.deps.lookups.ghBaseRepo = async () => null; // ambiguous fork (origin=fork/project, upstream=example/project)
+  fFork.deps.lookups.remoteRepo = async () => "fork/project";
+  fFork.deps.lookups.runWorkflow = async () => "ci.yml";
+  fFork.deps.data.approvals.push({
+    id: "merge-fork-42",
+    kind: "merge",
+    repo: "fork/project",
+    pr: 42,
+    sha: "3".repeat(40),
+    createdAt: "2026-12-28T00:00:00Z",
+    expiresAt: "2026-12-29T00:00:00Z",
+    usedAt: null,
+  });
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr merge 42" }, cwd: "/project", sessionId: "s1" }, fFork.deps)).deny, "fork merge without -R must fail closed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr edit 42 --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fFork.deps)).deny, "fork review-request without -R must fail closed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh run rerun 67890" }, cwd: "/project", sessionId: "s1" }, fFork.deps)).deny, "fork run-rerun without -R must fail closed");
+
+  // Unreachable PR or workflow lookup with explicit -R also fails closed
+  const fOutage = makePushFixture({ ghRounds: 0 });
+  fOutage.deps.lookups.prHead = async () => null;
+  fOutage.deps.lookups.runWorkflow = async () => null;
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr edit 999 -R example/project --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fOutage.deps)).deny);
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh run rerun 999 -R example/project" }, cwd: "/project", sessionId: "s1" }, fOutage.deps)).deny);
+});
+
 
 
 

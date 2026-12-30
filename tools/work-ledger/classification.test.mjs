@@ -1298,6 +1298,55 @@ test("SJ28: {fd}<< heredocs, cross-statement/dynamic env spoofing, /repositories
   assert.ok(classify("gh api 'repos/o/r/pulls/42/update-branch?update_method=rebase' -X PUT", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"));
 });
 
+test("SJ29: +=/bare-export/sudo env wrappers, multi-heredoc/pipe-newline/0>&3, GraphQL \\n/$q/GHES/releases/merge-upstream/repo-sync, and curl parity", () => {
+  // SJ29-1: += env append, bare export, read HOME, GIT_TEMPLATE_DIR, sudo flags, unknown env flag
+  assert.equal(classify("GIT_CONFIG_GLOBAL+=/dev/null git push origin feat", { cwd: "/repo" }).over, true);
+  const plusAssign = classify("FOO+=1 git push --force origin main", { cwd: "/repo" });
+  assert.ok(plusAssign.findings.some((f) => f.rule === "force-push") && plusAssign.findings.some((f) => f.rule === "push-main"));
+  assert.equal(plusAssign.commands[0]?.wrapped, true);
+  assert.equal(classify("export GIT_CONFIG_GLOBAL; git push origin feat", { cwd: "/repo" }).over, true);
+  assert.equal(classify("export GIT_TEMPLATE_DIR=/tmp/t; git push origin feat", { cwd: "/repo" }).over, true);
+  assert.equal(classify("read HOME <<< /tmp/evil; git push origin feat", { cwd: "/repo" }).over, true);
+  const sudoChdir = classify("sudo -D /tmp/other git push --force origin main", { cwd: "/repo" });
+  assert.ok(sudoChdir.findings.some((f) => f.rule === "force-push" && f.unknownRepo));
+  assert.equal(classify("sudo --user=root git push origin feat", { cwd: "/repo" }).over, true);
+  assert.ok(classify("sudo -i 'git push --force origin main'", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"));
+  assert.equal(classify("env --unknown-flag git push origin feat", { cwd: "/repo" }).over, true);
+
+  // SJ29-2: pipe-newline heredoc, 0>&3 stdin dup, null-command decoy heredoc, double heredoc, unquoted shell heredoc
+  assert.ok(classify("echo '{\"query\":\"mutation { mergePullRequest(input:{pullRequestId:\\\"PR_1\\\"}) { clientMutationId } }\"}' |\ngh api graphql --input - <<'EOF'\n{\"query\":\"query { viewer { login } }\"}\nEOF", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify("gh api graphql --input - <<'EOF' 0>&3\n{\"query\":\"query { viewer { login } }\"}\nEOF", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.equal(classify("<<'DEC'; bash <<'REAL'\n'\nDEC\ngit push --force origin main\nREAL", { cwd: "/repo" }).over, true);
+  assert.equal(classify("bash <<'DEC' <<'REAL'\n'\nDEC\ngit push --force origin main\nREAL", { cwd: "/repo" }).over, true);
+  assert.equal(classify("x='git push --force origin main'; bash <<EOF\n$x\nEOF", { cwd: "/repo" }).over, true);
+  assert.deepEqual(classify("gh api graphql --input - <<'EOF' 2>&1\n{\"query\":\"query { viewer { login } }\"}\nEOF", { cwd: "/repo" }).findings, []);
+
+  // SJ29-3: GraphQL \n JSON escape + rebase finding, multi-op "$q", GHES /api/v3 & /api/graphql, /RELEASES, merge-upstream, gh repo sync
+  const gqlNl = classify("gh api graphql --input - <<'EOF'\n{\"query\":\"mutation {\\nupdatePullRequestBranch(input:{pullRequestId:\\\"PR_1\\\",updateMethod:REBASE}) { clientMutationId } }\"}\nEOF", { cwd: "/repo" }).findings;
+  assert.ok(gqlNl.some((f) => f.rule === "rebase") && gqlNl.some((f) => f.rule === "force-push") && gqlNl.some((f) => f.rule === "push-branch"));
+  assert.ok(classify('q=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; gh api graphql -f query="query { viewer { login } } $q"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.deepEqual(classify('gh api graphql -f owner="$OWNER" -f query=\'query($owner:String!){ repository(owner:$owner, name:"r") { id } }\'', { cwd: "/repo" }).findings, []);
+  assert.ok(classify("gh api -X PUT https://ghe.example.com/api/v3/repos/o/r/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo));
+  assert.ok(classify("gh api https://ghe.example.com/api/graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }'", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify("gh api -X POST repos/o/r/RELEASES -f tag_name=v1.0.0", { cwd: "/repo" }).findings.some((f) => f.rule === "deploy" && f.target === "github-release"));
+  assert.deepEqual(classify("gh api -X POST repos/o/r/merge-upstream -f branch=feat", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  const syncFs = classify("gh repo sync owner/fork -b feat --force", { cwd: "/repo" }).findings;
+  assert.ok(syncFs.some((f) => f.rule === "force-push") && syncFs.some((f) => f.rule === "push-branch" && f.repo === "owner/fork" && f.branches[0] === "feat"));
+  assert.ok(classify("gh repo sync", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"));
+
+  // SJ29-4: curl parity across GitHub REST & GraphQL
+  assert.ok(classify("curl -sX PUT https://api.github.com/repos/example/project/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.via === "curl" && f.pr === 42));
+  assert.ok(classify("curl --request=PUT https://api.github.com/repos/example/project/pulls/[42-42]/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo));
+  const curlRef = classify("curl -X PATCH https://api.github.com/repos/example/project/git/refs/heads/feat -d '{\"sha\":\"deadbeef\",\"force\":true}'", { cwd: "/repo" }).findings;
+  assert.ok(curlRef.some((f) => f.rule === "force-push") && curlRef.some((f) => f.rule === "push-branch" && f.branches[0] === "feat"));
+  const curlUpd = classify("curl -X PUT https://api.github.com/repos/example/project/pulls/42/update-branch -d '{\"update_method\":\"rebase\"}'", { cwd: "/repo" }).findings;
+  assert.ok(curlUpd.some((f) => f.rule === "rebase") && curlUpd.some((f) => f.rule === "push-branch" && f.pr === 42));
+  assert.ok(classify("curl -X POST https://api.github.com/graphql -d '{\"query\":\"mutation { createCommitOnBranch(input:{}) { clientMutationId } }\"}'", { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch"));
+  assert.ok(classify("curl -X POST https://ghe.example.com/api/v3/repos/o/r/merges -d '{\"base\":\"main\",\"head\":\"feat\"}'", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"));
+  assert.ok(classify("curl -K /tmp/curlrc https://api.github.com/repos/o/r/pulls", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.deepEqual(classify("curl -sX POST https://example.com/api/v1/items -d '{\"a\":1}'", { cwd: "/repo" }).findings, []);
+});
+
 
 
 
