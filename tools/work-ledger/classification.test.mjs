@@ -1242,6 +1242,62 @@ test("SJ27: bracket field keys, colon placeholders, repeated slashes, decoy here
   }
 });
 
+test("SJ28: {fd}<< heredocs, cross-statement/dynamic env spoofing, /repositories/<id>, GraphQL mutations, +042, and update-branch escapes", () => {
+  // SJ28-1: {fd}<< allocated-fd heredoc + extra positional args in gh api
+  for (const cmd of [
+    "{ gh api graphql --input - {fd}<<'EOF'\n{\"query\":\"query { viewer { login } }\"}\nEOF\n} <<< '{\"query\":\"mutation { mergePullRequest(input:{pullRequestId:\\\"PR_1\\\"}) { clientMutationId } }\"}'",
+    "echo '{\"query\":\"mutation { mergePullRequest(input:{pullRequestId:\\\"PR_1\\\"}) { clientMutationId } }\"}' | { true; gh api graphql --input - {fd}<<'EOF'\n{\"query\":\"query { viewer { login } }\"}\nEOF\n}",
+    "gh api graphql extra-arg -f 'query=query { viewer { login } }'",
+    "gh api -- graphql extra-arg",
+  ]) {
+    const fs = classify(cmd, { cwd: "/repo" }).findings;
+    assert.ok(fs.some((f) => f.rule === "merge") && fs.some((f) => f.rule === "push-branch" && f.ambiguousRef), `SJ28-1 must fail closed: ${cmd}`);
+  }
+
+  // SJ28-2: cross-statement GIT_CONFIG_GLOBAL spoofing and dynamic env/sudo/export operands
+  for (const cmd of [
+    "(export GIT_CONFIG_GLOBAL=/dev/null); export HOME=/tmp/evil; git status",
+    "false && export GIT_CONFIG_GLOBAL=/dev/null; export HOME=/tmp/evil; git status",
+    "export GIT_CONFIG_GLOBAL=/dev/null; export -n GIT_CONFIG_GLOBAL; HOME=/tmp/evil git status",
+    "readonly GIT_CONFIG_GLOBAL=/dev/null; export HOME=/tmp/evil; git status",
+    "f=uGIT_CONFIG_GLOBAL; HOME=/tmp/evil GIT_CONFIG_GLOBAL=/dev/null env -$f git status",
+    'kv=HOME=/tmp/evil; env "$kv" git status',
+    'kv=HOME=/tmp/evil; sudo "$kv" git status',
+    'kv=HOME=/tmp/evil; export "$kv"; git status',
+  ]) {
+    assert.equal(classify(cmd, { cwd: "/repo" }).over, true, `SJ28-2 must flag st.over on: ${cmd}`);
+  }
+  const dynEnvPush = classify('kv=FOO=1; env "$kv" git push --force origin main', { cwd: "/repo" }).findings;
+  assert.ok(dynEnvPush.some((f) => f.rule === "force-push") && dynEnvPush.some((f) => f.rule === "push-main"), "SJ28-2 dynamic env must still classify git push");
+  assert.deepEqual(classify('env "$PYTHON" script.py', { cwd: "/repo" }).findings, []);
+  assert.equal(classify('env "$PYTHON" script.py', { cwd: "/repo" }).over, false);
+
+  // SJ28-3: GitHub REST /repositories/<id>/... in gh api and curl
+  assert.ok(classify("gh api -R decoy/repo -X PUT repositories/12345/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo && f.repo === null));
+  assert.ok(classify("gh api -X PUT repositories/12345/pulls/42/update-branch", { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch" && f.unknownRepo && f.ambiguousRepo));
+  assert.ok(classify("gh api -X PATCH repositories/12345/git/refs/heads/feat -f sha=deadbeef", { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch" && f.unknownRepo && f.ambiguousRepo));
+  assert.ok(classify("gh api -R decoy/repo -X POST repositories/12345/pulls/42/requested_reviewers -f 'reviewers[]=copilot'", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request" && f.unknownRepo && f.repo === null));
+  assert.ok(classify("gh api -X POST repositories/12345/actions/workflows/firebase-deploy.yml/dispatches -f ref=main", { cwd: "/repo" }).findings.some((f) => f.rule === "deploy" && f.target === "firebase" && f.unknownRepo));
+  assert.ok(classify("curl -X PUT https://api.github.com/repositories/12345/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.via === "curl"));
+  assert.ok(classify("curl -X POST https://api.github.com/repositories/12345/actions/workflows/firebase-deploy.yml/dispatches", { cwd: "/repo" }).findings.some((f) => f.rule === "deploy"));
+
+  // SJ28-4: GraphQL enqueuePullRequest, mergeBranch, requestReviewsByLogin, approveDeployments, and updateRef force
+  assert.ok(classify("gh api -R decoy/repo graphql -f query='mutation { enqueuePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }'", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo));
+  const mbFs = classify("gh api graphql -f query='mutation { mergeBranch(input:{repositoryId:\"R_1\",base:\"main\",head:\"feat\"}) { clientMutationId } }'", { cwd: "/repo" }).findings;
+  assert.ok(mbFs.some((f) => f.rule === "merge") && mbFs.some((f) => f.rule === "push-main") && mbFs.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  assert.ok(classify("gh api graphql -f query='mutation { requestReviewsByLogin(input:{pullRequestId:\"PR_1\",botLogins:[\"copilot-pull-request-reviewer\"]}) { clientMutationId } }'", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request" && f.unknownRepo));
+  assert.ok(classify("gh api graphql -f query='mutation { approveDeployments(input:{environmentIds:[\"E_1\"]}) { clientMutationId } }'", { cwd: "/repo" }).findings.some((f) => f.rule === "deploy" && f.target === "environment"));
+  assert.ok(classify("gh api graphql -f query='mutation($i:UpdateRefInput!){ updateRef(input:$i){ clientMutationId } }' -F 'i[force]=true'", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"));
+  // Benign GraphQL thread resolution mutation must remain unblocked
+  assert.deepEqual(classify("gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:\"PRRT_1\"}) { thread { isResolved } } }'", { cwd: "/repo" }).findings, []);
+
+  // SJ28-7: parsePrRef +042 / #+042 and update-branch \uXXXX / query-string rebase
+  assert.equal(classify("gh pr update-branch +042 -R o/r", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.pr, 42);
+  assert.equal(classify("gh pr edit '#+042' -R o/r --add-reviewer @copilot", { cwd: "/repo" }).findings.find((f) => f.rule === "review-request")?.pr, 42);
+  assert.ok(classify("gh api repos/o/r/pulls/42/update-branch -X PUT --input - <<'EOF'\n{\"update_method\":\"r\\u0065base\"}\nEOF", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"));
+  assert.ok(classify("gh api 'repos/o/r/pulls/42/update-branch?update_method=rebase' -X PUT", { cwd: "/repo" }).findings.some((f) => f.rule === "rebase"));
+});
+
 
 
 

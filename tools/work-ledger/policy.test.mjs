@@ -4269,9 +4269,38 @@ test("SJ27-3: decide blocks bare gh pr update-branch on main and gh pr update-br
     execFileSync("git", ["config", "--unset", "remote.origin.gh-resolved"], { cwd: forkDir, env: gEnv });
     execFileSync("git", ["remote", "add", "upstream", "https://github.com/parent/project.git"], { cwd: forkDir, env: gEnv });
     assert.equal(await L.ghBaseRepo(forkDir), null, "conflicting GitHub remotes must fail closed without explicit -R");
+
+    // SJ28-6: SSH host alias remote and pushurl-only remote must also fail closed in ghBaseRepo
+    execFileSync("git", ["remote", "remove", "upstream"], { cwd: forkDir, env: gEnv });
+    assert.equal(await L.ghBaseRepo(forkDir), "fork/project");
+    execFileSync("git", ["remote", "add", "upstream", "git@gh-work-alias:parent/project.git"], { cwd: forkDir, env: gEnv });
+    assert.equal(await L.ghBaseRepo(forkDir), null, "SSH-alias remote alongside origin must fail closed");
+    execFileSync("git", ["remote", "remove", "upstream"], { cwd: forkDir, env: gEnv });
+    execFileSync("git", ["config", "remote.pushonly.pushurl", "https://github.com/parent/project.git"], { cwd: forkDir, env: gEnv });
+    assert.equal(await L.ghBaseRepo(forkDir), null, "pushurl-only remote pointing to another repo must fail closed");
   } finally {
     fs.rmSync(forkDir, { recursive: true, force: true });
   }
+
+  // SJ28-5: implicit-repo gh pr update-branch (without -R) must set post.cwd = null and pushedSha = null
+  const fImplicitGrant = makePushFixture({ ghRounds: 3 });
+  fImplicitGrant.deps.lookups.ghBaseRepo = async () => "example/project";
+  fImplicitGrant.deps.lookups.gitRev = async () => "a".repeat(40); // same as remoteSha — server-side update-branch does not move local HEAD!
+  fImplicitGrant.deps.data.approvals.push({
+    id: "rev-implicit-42",
+    kind: "review",
+    repo: "example/project",
+    pr: 42,
+    createdAt: "2026-12-28T00:00:00Z",
+    expiresAt: "2026-12-29T00:00:00Z",
+    usedAt: null,
+  });
+  const rImplicit = await decide({ toolName: "bash", args: { command: "gh pr update-branch 42" }, cwd: "/project", sessionId: "s1" }, fImplicitGrant.deps);
+  assert.equal(rImplicit.deny, null);
+  const rp = rImplicit.post.find((p) => p.kind === "review-push");
+  assert.ok(rp, "expected review-push post entry");
+  assert.equal(rp.cwd, null, "server-side gh pr update-branch must not attach local cwd to review-push");
+  assert.equal(rp.sha, null, "server-side gh pr update-branch must not use local HEAD as pushedSha");
 });
 
 
