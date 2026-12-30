@@ -317,12 +317,12 @@ async function onReview(f, ctx, res) {
 
 async function onPushBranch(f, ctx, res) {
   const { deps, cwd, sessionId } = ctx, dir = f.cwd === undefined ? cwd : f.cwd;
-  const branches = (f.branches || []).filter((b) => b && !/^(main|master)$/i.test(b));
+  const branches = (f.branches || []).filter((b) => b && !/^(main|master)$/.test(b));
   let curBranch = null, unknownBranch = false;
   if (f.needsCurrentBranch) {
     curBranch = dir ? await deps.lookups.gitBranch?.(dir) : null;
     if (!curBranch || curBranch === "HEAD") unknownBranch = true;
-    else if (!/^(main|master)$/i.test(curBranch) && !branches.includes(curBranch)) branches.push(curBranch);
+    else if (!/^(main|master)$/.test(curBranch) && !branches.includes(curBranch)) branches.push(curBranch);
   }
   if (!branches.length && !unknownBranch && !f.ambiguousRef) return res;
   const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, f.ambiguousRef ? null : curBranch)) || "origin", fEff = { ...f, remote: effRemote }, safeRem = effRemote.replace(/\/\/[^/@\s]+@/, "//***@").replace(/[?#][\s\S]*$/, "");

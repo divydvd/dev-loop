@@ -103,7 +103,7 @@ function gitFindings(argv, ctx, out) {
     ctx.onCommit?.();
     return;
   }
-  if (/^(config|remote|init|clone)$/.test(sub)) { ctx.onRepoMutate?.(); return; } else if (sub === "switch" || (sub === "checkout" && (!args.includes("--") || args.slice(0, args.indexOf("--")).some((a) => !a.startsWith("-") || /^-[bBdt]|^--(orphan|detach|track)$/.test(a))))) { ctx.onBranchSwitch?.(); return; }
+  if (/^(config|remote|init|clone)$/.test(sub)) { ctx.onRepoMutate?.(); return; } else if (sub === "switch" || (sub === "checkout" && ((dd) => dd < 0 || dd === args.length - 1 || args.slice(0, dd).some((a) => /^-[A-Za-z]*[bBdt]|^--(orphan|detach|track)(=|$)/.test(a)))(args.indexOf("--")))) { ctx.onBranchSwitch?.(); return; }
   if (/^(commit|cherry-pick|merge|revert|am)$/.test(sub)) {
     if (!args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")))) ctx.onCommit?.();
     if (sub === "commit" && args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
@@ -151,10 +151,11 @@ function pushFindings(args, base, out, ctx) {
     pos.push(a);
   }
   if (dry) return;
-  const all = allOpt || mirOpt, refs = pos.slice(1);
+  const all = allOpt || mirOpt, refs = []; let tagAmbig = false;
+  for (let j = 1; j < pos.length; j++) if (pos[j] === "tag") { if (j + 1 < pos.length && !/[:$`]/.test(pos[j + 1])) refs.push(`refs/tags/${pos[++j]}`); else { tagAmbig = true; if (j + 1 < pos.length) refs.push(pos[++j]); } } else refs.push(pos[j]);
   let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || unknownOpt || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag || unknownOpt };
-  let implicit = refs.length === 0 && !all && !onlyTags, ambiguousRef = all || unknownOpt;
+  let implicit = refs.length === 0 && !all && !onlyTags && !tagAmbig, ambiguousRef = all || unknownOpt || tagAmbig;
   const branches = [], branchSources = {};
   let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
   for (const r of refs) {

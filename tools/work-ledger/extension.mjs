@@ -230,7 +230,7 @@ async function postToolUse(input) {
     } else if (p.kind === "deploy") {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
     }
-  } finally { if (p.grantId && !used) grantLeases.delete(p.grantId); } }
+  } finally { if (p.grantId && !used && !ledger.read().approvals.some((a) => a.id === p.grantId && a.usedAt)) grantLeases.delete(p.grantId); } }
   await checkOutageProgress(postCwd);
   return undefined;
 }

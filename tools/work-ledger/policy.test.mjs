@@ -1273,12 +1273,22 @@ test("Step-5 panel fixes: pending reviewRequests, resultType failure & prHead le
   const wbRev = await decide({ toolName: "write_bash", args: { input: "gh pr edit 42 --add-reviewer @copilot{enter}" }, cwd: "/project", sessionId: "s1" }, { data: emptyLedger(), lookups: baseLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] });
   assert.match(wbRev.deny || "", /running shell/);
 
-  // 3b. PR #84 Round 1: git switch capped && git push origin HEAD from safe branch (no PR) fails closed instead of querying safe
+  // 3b. PR #84 Round 1 & Round 2: branch switch fails closed, and case-sensitive Main/Master branches still enforce reviewCap
   const swDeny = await decide(
     { toolName: "bash", args: { command: "git switch capped && git push origin HEAD" }, cwd: "/project", sessionId: "s1" },
     { data: emptyLedger(), lookups: { ...baseLookups, gitBranch: async () => "safe", prPushState: async (_r, br) => (br === "safe" ? { status: "none", pr: null } : { status: "ok", pr: pendingPr }) }, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] },
   );
   assert.match(swDeny.deny || "", /exact destination branch/);
+  const upperMainDeny = await decide(
+    { toolName: "bash", args: { command: "git push origin Main" }, cwd: "/project", sessionId: "s1" },
+    { data: emptyLedger(), lookups: { ...baseLookups, prPushState: async () => ({ status: "ok", pr: { ...pendingPr, headRefName: "Main" } }) }, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] },
+  );
+  assert.match(upperMainDeny.deny || "", /Copilot review round/);
+  const upperCurDeny = await decide(
+    { toolName: "bash", args: { command: "git push origin HEAD" }, cwd: "/project", sessionId: "s1" },
+    { data: emptyLedger(), lookups: { ...baseLookups, gitBranch: async () => "Master", prPushState: async () => ({ status: "ok", pr: { ...pendingPr, headRefName: "Master" } }) }, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] },
+  );
+  assert.match(upperCurDeny.deny || "", /Copilot review round/);
 
   // 4. SJ-2 (in-process prHead window), SJ-4 (resultType: "failure" with code === null), and SJ-12 (onSessionEnd lease cleanup)
   const root = path.dirname(fileURLToPath(import.meta.url));
@@ -1308,6 +1318,10 @@ mode=$(cat "${modeFile}")
 if [ "$mode" = "offline" ]; then echo "HTTP 502" >&2; exit 1; fi
 if [ "$mode" = "slow" ]; then
   sleep 0.3
+  printf '{"number":42,"headRefOid":"${shas[3]}","state":"OPEN","headRefName":"feat","url":"https://github.com/example/project/pull/42","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[0]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[1]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[2]}"}}],"reviewRequests":[]}\\n'
+  exit 0
+fi
+if [ "$mode" = "pushed" ]; then
   printf '{"number":42,"headRefOid":"${shas[3]}","state":"OPEN","headRefName":"feat","url":"https://github.com/example/project/pull/42","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[0]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[1]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[2]}"}}],"reviewRequests":[]}\\n'
   exit 0
 fi
@@ -1361,6 +1375,17 @@ assert.equal(await pre("git push origin feat", { toolCallId: "orphan1" }), undef
 assert.equal((await pre("git push origin feat", { toolCallId: "orphan2" }))?.permissionDecision, "deny");
 await options.hooks.onSessionEnd({});
 assert.equal(await pre("git push origin feat", { toolCallId: "after-end" }), undefined, "onSessionEnd clears stale grant lease");
+await options.hooks.onSessionEnd({});
+
+// D. PR #84 Round 2: skipped review-upgrade post must not delete lease of grant already consumed by review-push
+fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
+assert.equal(await pre("git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "chained" }), undefined);
+fs.writeFileSync(${JSON.stringify(modeFile)}, "slow");
+const stalePrePromise = pre("git push origin feat", { toolCallId: "race-pre" });
+await new Promise((r) => setTimeout(r, 40));
+fs.writeFileSync(${JSON.stringify(modeFile)}, "pushed");
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "chained", toolArgs: { command: "git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot" }, toolResult: { textResultForLlm: "<shellId: 99 completed with exit code 1>" }, workingDirectory: process.cwd() });
+assert.equal((await stalePrePromise)?.permissionDecision, "deny", "consumed grant lease must stay locked even when chained review-upgrade is skipped");
 console.log("step5 fixes passed");
 `,
   );

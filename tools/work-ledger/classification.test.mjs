@@ -254,6 +254,12 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("git checkout -- file.txt && git push")[0]?.ambiguousRef, false);
   assert.equal(pushBranch("git switch capped && git push origin capped")[0]?.ambiguousRef, false);
   assert.equal(pushBranch("git switch capped && git push origin capped")[0]?.pendingCommit, true);
+  // PR #84 Round 2: checkout path restoration (`git checkout <tree-ish> -- <paths>`) and `git push <remote> tag <name>` shorthand
+  assert.equal(pushBranch("git checkout origin/main -- README.md && git push origin HEAD")[0]?.ambiguousRef, false);
+  assert.equal(pushBranch("git checkout capped -- && git push origin HEAD")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git checkout -b capped -- README.md && git push origin HEAD")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git push origin tag v1.0.0").length, 0);
+  assert.deepEqual(pushBranch("git push origin feat tag v1.0.0")[0]?.branches, ["feat"]);
 });
 
 
