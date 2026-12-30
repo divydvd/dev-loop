@@ -46,7 +46,7 @@ const processed = new Set();
 let ready = Promise.resolve();
 let approvalWork = Promise.resolve();
 let outageChain = Promise.resolve();
-let preChain = Promise.resolve(), leaseSeq = 0; const postQueue = [], shellPosts = new Map(), shellInput = new Map(), shellStopSeq = new Map(), grantLeases = new Map(), prLeases = new Map(), deferPosts = (sh, posts, ttl = 60000, cool = 0) => { const rem = posts.filter((p) => !p.settled); if (!rem.length) return; const now = Date.now(), exp = now + ttl; shellPosts.set(sh, { posts: rem, exp, cool: now + cool }); for (const p of rem) { if (p.grantId) grantLeases.set(p.grantId, exp); for (const id of p.leaseIds || []) if (prLeases.has(id)) prLeases.get(id).exp = exp; } };
+const postQueue = [], shellPosts = new Map(), grantLeases = new Map();
 const blockedStops = new Set();
 const outageTimers = new Map();
 const clearOutageTimer = (sid) => { const e = outageTimers.get(sid); if (e) { clearTimeout(e.timer); outageTimers.delete(sid); } };
@@ -120,24 +120,49 @@ async function runOutageCheck(rawErr, workingDir) {
 }
 const queueOutageCheck = (rawErr, workingDir) => { outageChain = outageChain.then(() => runOutageCheck(rawErr, workingDir)).catch((err) => ledger.error(`outage: ${err?.stack || err}`)); return outageChain; };
 
-function remember(id, cwd, cmds, posts) { const now = Date.now(), ks = new Set(cmds.filter(Boolean)); for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (id && postQueue[i].id === id)) postQueue.splice(i, 1); if (postQueue.push({ id: id || null, cwd: cwd || null, ks, posts, at: now }) > 200) postQueue.shift(); }
-function takePosts(id, cwd, cmd) { let i = id ? postQueue.findIndex((e) => e.id === id) : -1; if (i < 0 && cwd) i = postQueue.findIndex((e) => (!id || !e.id) && e.cwd === cwd && e.ks.has(cmd)); if (i < 0) i = postQueue.findIndex((e) => (!id || !e.id) && (!cwd || !e.cwd) && e.ks.has(cmd)); return i >= 0 ? postQueue.splice(i, 1)[0].posts : null; }
-function preToolUse(input, inv) { const p = preChain.then(() => runPre(input, inv)); preChain = p.catch(() => {}); return p; }
-async function runPre(input, inv) {
-  const batchClaimed = new Set(), batchLeases = [], shPrev = new Map(), denyPre = (reason) => { for (const id of batchClaimed) grantLeases.delete(id); for (const id of batchLeases) prLeases.delete(id); for (const [k, [v, seq]] of shPrev) if ((shellStopSeq.get(k) || 0) === seq) v === undefined ? shellInput.delete(k) : shellInput.set(k, v); return { permissionDecision: "deny", permissionDecisionReason: reason }; }; try {
-  ackHydratedOutage(); const inCwd = input?.workingDirectory || input?.cwd || null; if (inCwd) cwdNow = inCwd; const callCwd = inCwd || cwdNow; if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input?.toolName ?? (input?.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input?.toolCalls), argsType: typeof input?.toolArgs, cwd: callCwd });
-  await waitFor(approvalWork, 10000); const calls = Array.isArray(input?.toolCalls) ? input.toolCalls.map((c) => ({ toolCallId: c.id ?? c.toolCallId ?? null, toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) })) : [{ toolCallId: input?.toolCallId ?? input?.id ?? null, toolName: input?.toolName, args: parseArgs(input?.toolArgs) }];
-  const data = ledger.read(); void data;
+function remember(id, cmds, posts) {
+  const now = Date.now(), ks = new Set(cmds.filter(Boolean));
+  for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (id ? postQueue[i].id === id : !posts && !postQueue[i].id && [...ks].some((k) => postQueue[i].ks.has(k)))) postQueue.splice(i, 1);
+  if (postQueue.push({ id: id || null, ks, posts, at: now }) > 200) postQueue.shift();
+}
+function takePosts(id, cmd) {
+  let idx = id ? postQueue.findLastIndex((e) => e.id === id) : -1;
+  if (idx < 0) idx = postQueue.findLastIndex((e) => (!id || !e.id) && e.ks.has(cmd));
+  return idx >= 0 ? postQueue.splice(idx, 1)[0].posts : null;
+}
+
+async function preToolUse(input, inv) {
+  ackHydratedOutage();
+  cwdNow = input.workingDirectory || input.cwd || cwdNow;
+  if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: cwdNow });
+  const callCwd = cwdNow;
+  await waitFor(approvalWork, 10000);
+  const calls = Array.isArray(input.toolCalls)
+    ? input.toolCalls.map((c) => ({ toolCallId: c.id ?? c.toolCallId ?? null, toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
+    : [{ toolCallId: input.toolCallId ?? input.id ?? null, toolName: input.toolName, args: parseArgs(input.toolArgs) }];
+  const data = ledger.read();
   const globalPause = ledger.isDisabled();
-  const sid = inv?.sessionId || input?.sessionId || mySessionId();
-  const now0 = Date.now(), pushRoundGrants = new Map(), upgradedReviews = new Set(), pendingPosts = []; let curLeases = [], singleModified = null, freshChk; for (const [sh, ent] of shellPosts) { if (ent.exp > now0 && !(sh.startsWith("__retry_") && (ent.cool || 0) <= now0)) continue; if (ent.exp > now0) { if (freshChk === undefined) freshChk = shellInput.size > 0 || calls.some((c) => /^(write_bash|write_shell|write_powershell|send_input)$/i.test(String(c.toolName || "")) || /push_files|create_or_update_file|delete_file|update_pull_request_branch|merge_pull_request|auto_?merge|request_(?:copilot_)?review/i.test(String(c.toolName || "")) || (/^bash$/i.test(String(c.toolName || "")) && /(?:\b(?:git|gh)\b|[$\`\\{])/i.test(String(c.args?.command ?? "")))); if (!freshChk) continue; } shellPosts.delete(sh); if (!(await settlePosts(ent.posts, -1, null, "", "expire"))) deferPosts(sh, ent.posts, 60000, 5000); } for (const [id, exp] of grantLeases) if (exp <= now0) grantLeases.delete(id); for (const [id, l] of prLeases) if (l.exp <= now0) prLeases.delete(id);
-  const addLease = (prKey, rounds, req) => { const id = ++leaseSeq; batchLeases.push(id); curLeases.push(id); prLeases.set(id, { prKey, rounds, req, exp: Date.now() + 660000 }); }, requestedPrs = { has: (k) => [...prLeases.values()].some((l) => l.prKey === k && l.req && l.exp > Date.now()), add: (k) => addLease(k, 0, true) }, newReviewPrs = { has: (k) => [...prLeases.values()].some((l) => l.prKey === k && l.rounds > 0 && l.exp > Date.now()), count: (k) => [...prLeases.values()].reduce((s, l) => s + (l.prKey === k && l.exp > Date.now() ? l.rounds : 0), 0), add: (k) => addLease(k, 1, false) }, claimedGrantIds = { has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()) || Boolean(ledger.read().approvals.find((a) => a.id === id)?.usedAt), add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 660000); } };
+  const sid = inv?.sessionId || input.sessionId || mySessionId();
+  const now0 = Date.now(), batchClaimed = new Set(), pushRoundGrants = new Map(), upgradedReviews = new Set(), requestedPrs = new Set(), newReviewPrs = new Set(), pendingPosts = [];
+  for (const [id, exp] of grantLeases) if (exp <= now0) grantLeases.delete(id);
+  const denyPre = (reason) => { for (const id of batchClaimed) grantLeases.delete(id); return { permissionDecision: "deny", permissionDecisionReason: reason }; };
+  const claimedGrantIds = { has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()), add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 660000); } };
+  let singleModified = null;
   for (const call of calls) {
-    curLeases = []; if (/^(write_bash|write_shell|write_powershell|send_input)$/i.test(String(call.toolName || ""))) { const sk = String(call.args?.shellId ?? call.args?.id ?? "default"); if (!shPrev.has(sk)) shPrev.set(sk, [shellInput.get(sk), shellStopSeq.get(sk) || 0]); } let res;
-    try { res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { get data() { return ledger.read(); }, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs, shellInput }); } catch (e) { try { ledger.error(`decide: ${e?.stack || e}`); } catch {} let text = String(call.toolName || ""); if (/^(?:bash|write_bash|write_shell|write_powershell|send_input|(?:edit|create|write|apply_patch|str_replace|multi_edit|delete|move|rename))/i.test(text) || /merge_pull_request|auto_?merge|request_(?:copilot_)?review|run_workflow|rerun|dispatch|push_files|create_or_update_file|delete_file|update_pull_request_branch/i.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; } catch { return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); } if (RISKY.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); continue; }
+    let res;
+    try {
+      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs });
+    } catch (e) {
+      ledger.error(`decide: ${e?.stack || e}`);
+      let text = String(call.toolName || "");
+      try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; }
+      catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); }
+      if (RISKY.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`);
+      continue;
+    }
     for (const n of res.notes) ledger.history({ type: "note", sessionId: sid, note: n });
     if (res.deny) {
-      if (res.pending.length) { try { ledger.update((d) => res.pending.forEach((p) => addPending(d, p))); } catch (e) { try { ledger.error(`pending: ${e?.message || e}`); } catch {} } }
+      if (res.pending.length) { try { ledger.update((d) => res.pending.forEach((p) => addPending(d, p))); } catch (e) { ledger.error(`pending: ${e?.message || e}`); } }
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason: res.deny, command: String(call.args.command ?? "").slice(0, 400) });
       return denyPre(res.deny);
     }
@@ -146,23 +171,46 @@ async function runPre(input, inv) {
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
       return denyPre(reason);
     }
-    const original = String(call.args.command ?? ""), items = res.post.map((p) => ({ ...p, sessionId: sid })); if (curLeases.length) { for (const id of curLeases) { const l = prLeases.get(id), pk = l?.prKey || "", ms = pk ? items.filter((x) => x.repo && x.pr && `${String(x.repo).toLowerCase()}#${x.pr}` === pk && (l.rounds > 0 ? /^review/.test(x.kind) : x.kind === "review-upgrade" || x.kind === "review")) : []; if (ms.length) for (const it of ms) it.leaseIds = [...(it.leaseIds || []), id]; else items.push({ kind: "lease", prKey: pk, leaseIds: [id], sessionId: sid }); } }
-    if (items.length || call.toolName === "bash") pendingPosts.push([call.toolCallId, call.toolName === "bash" ? [original, res.modifiedArgs?.command] : [`${call.toolName}\0${JSON.stringify(call.args)}`], items.length ? items : null]); if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
+    const original = String(call.args.command ?? "");
+    if (res.post.length) pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    else if (call.toolName === "bash") pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], null]);
+    if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
   }
-  for (const [id, cmds, items] of pendingPosts) remember(id, input.workingDirectory || input.cwd || null, cmds, items); if (singleModified) { ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) }); return { modifiedArgs: singleModified.modifiedArgs }; } return undefined;
-  } catch (e) { try { ledger.error(`runPre: ${e?.stack || e}`); } catch {} return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); }
+  for (const [id, cmds, items] of pendingPosts) remember(id, cmds, items);
+  if (singleModified) {
+    ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
+    return { modifiedArgs: singleModified.modifiedArgs };
+  }
+  return undefined;
 }
 
 async function postToolUse(input) {
-  const tool = String(input?.toolName || ""), isSh = tool === "bash" || tool === "read_bash" || tool === "stop_bash"; if (!isSh && !postQueue.length && !/push_files|create_or_update_file|delete_file|update_pull_request_branch|run_workflow|rerun|dispatch/i.test(tool)) return undefined; const prev = preChain; let rel; preChain = new Promise((r) => { rel = r; }); await prev; try { const SH_RUN_TAIL = String.raw`(?:(?:is\s+)?still\s+running(?:\s*\([^<>]*\))?(?:[.,][^<>]*)?|moved\s+to\s+background[^<>]*)`, SH_TERM_TAIL = String.raw`(?:terminated|timed\s+out|killed|(?:completed|exited)(?!\s+with\s+exit\s+code:?\s*-?\d+))`, SH_END_TAIL = String.raw`(?:${SH_RUN_TAIL}|(?:completed|exited)(?:\s+with\s+exit\s+code:?\s*-?\d+)?|terminated|timed\s+out|killed)`, SH_OUT_RE = new RegExp(String.raw`^<(?:command\s+started\s+in\s+background\s+with\s+shellId:\s*(.+?)|[^<>]*?\bshellId:\s*(.+?)(?:\s+${SH_END_TAIL})?)\s*>$`, "i"), SH_RUN_RE = new RegExp(String.raw`^<(?:command\s+started\s+in\s+background\s+with\s+shellId:\s*(.+?)|[^<>]*?\bshellId:\s*(.+?)\s+${SH_RUN_TAIL})\s*>$`, "i"), SH_TERM_RE = new RegExp(String.raw`^<[^<>]*?\bshellId:\s*(.+?)\s+${SH_TERM_TAIL}\s*>$`, "i"), rawCwd = input.workingDirectory || input.cwd || null, postCwd = rawCwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = isSh ? (args.shellId != null ? String(args.shellId) : (args.id != null ? String(args.id) : null)) : null;
-  const text = String(input.toolResult?.textResultForLlm ?? ""), failed = input.toolResult?.resultType === "failure", rawCode = isSh ? exitCodeOf(text) : (failed ? -1 : 0), last = isSh ? text.trimEnd().split("\n").at(-1)?.trim() || "" : "", mOut = isSh ? last.match(SH_OUT_RE) : null, outSh = (mOut?.[1] || mOut?.[2])?.trim() || null, code = isSh && shId && outSh && outSh !== shId ? null : rawCode, mTerm = isSh && code === null ? last.match(SH_TERM_RE) : null, isTerm = Boolean(mTerm && (!shId || outSh === shId)), effCode = tool === "stop_bash" || isTerm || (code === null && failed) ? -1 : code, mRun = isSh && tool !== "stop_bash" && code === null && !isTerm && !failed ? last.match(SH_RUN_RE) : null, mRunSh = (mRun?.[1] || mRun?.[2])?.trim() || null, runningSh = mRunSh ? (tool === "bash" && shId ? shId : mRunSh) : (tool === "read_bash" && code === null && !isTerm ? shId : null); if (tool === "bash" && shId && shellPosts.has(shId) && (!failed || code !== null || isTerm)) { const prev = shellPosts.get(shId); shellPosts.delete(shId); if (!(await settlePosts(prev.posts, -1, null, "", "reuse"))) deferPosts(`__retry_${++leaseSeq}`, prev.posts); } const posts = !isSh ? takePosts(input.toolCallId ?? input.id, rawCwd, `${tool}\0${JSON.stringify(args)}`) : tool === "bash" ? takePosts(input.toolCallId ?? input.id, rawCwd, cmd) : (shId ? shellPosts.get(shId)?.posts || null : null); if (isSh && !runningSh && ((tool === "stop_bash" && !failed) || code !== null || isTerm)) { const delSh = shId || (tool === "bash" ? outSh : null); if (delSh) { shellInput.delete(delSh); shellStopSeq.set(delSh, (shellStopSeq.get(delSh) || 0) + 1); } }
-  if (!posts) { if (tool === "bash" && !failed && !isTerm && (code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd); return undefined; } if (tool === "read_bash" && code === null && !isTerm && failed) return undefined; if (runningSh) { deferPosts(runningSh, posts, 660000); return undefined; } if (isSh && tool !== "bash" && shId) shellPosts.delete(shId); if (!(await settlePosts(posts, effCode, code, text, tool, failed && !isTerm))) deferPosts(`__retry_${++leaseSeq}`, posts); await checkOutageProgress(postCwd); return undefined; } catch (e) { try { ledger.error(`postToolUse: ${e?.stack || e}`); } catch {} return undefined; } finally { rel(); }
-}
-async function settlePosts(posts, effCode, code, text, tool, failed = false) { const at = new Date().toISOString(), retryNoHead = tool === "expire" || tool === "reuse" || tool === "stop_bash", spawnFail = tool === "bash" && code === null && failed, mcpFail = !/^(?:bash|read_bash|stop_bash|expire|reuse)$/.test(tool) && failed, allLeases = posts.flatMap((x) => x.leaseIds || []), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; }, commitReview = (p, patch, c) => { const k = `${String(p.repo).toLowerCase()}#${p.pr}`; let grew = false; ledger.update((d) => { const prev = findUnit(d, p.repo, p.pr)?.reviews.length ?? 0; applyReviewPost(d, patch, c, at); grew = (findUnit(d, p.repo, p.pr)?.reviews.length ?? 0) > prev; }); if (grew) for (const id of allLeases) { const l = prLeases.get(id); if (l && l.prKey === k && l.rounds > 0) { l.rounds = 0; break; } } }; let keep = false; try {
+  const tool = String(input.toolName || "");
+  if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
+  const postCwd = input.workingDirectory || input.cwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
+  const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text), effCode = tool === "stop_bash" ? -1 : code;
+  const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, cmd) : (shId ? shellPosts.get(shId) || null : null);
+  if (!posts) {
+    if (tool === "bash" && (code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
+    return undefined;
+  }
+  const runningSh = tool !== "stop_bash" && code === null ? (text.match(/<[^>\n]*\bshellId:\s*([^\s>]+)[^>]*\b(?:still running|moved to background)\b[^>]*>\s*$/i)?.[1] || (tool === "read_bash" && input.toolResult?.resultType !== "failure" ? shId : null)) : null;
+  if (runningSh) { shellPosts.set(runningSh, posts); for (const p of posts) if (p.grantId) grantLeases.set(p.grantId, Date.now() + 660000); return undefined; }
+  if (tool !== "bash" && shId) shellPosts.delete(shId);
+  const at = new Date().toISOString(), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
   for (const p of posts) {
-    if (p.settled) continue; try { p.settled = true; if (mcpFail) p.mcpFail = true; if (p.kind === "review-push" || p.kind === "review-upgrade" || p.kind === "review" || p.kind === "lease") {
-      const unmaskedOk = (effCode === null || effCode === 0) && !p.masked; if (p.kind === "review-push") { const h = await lookups.prHead(p.repo, p.pr), exp = h ? null : await localSha(p), mayAdv = !spawnFail && !p.mcpFail && (!exp || !p.remoteSha || !sameSha(exp, p.remoteSha)); if (!h && !unmaskedOk && (p.mcpFail || retryNoHead || mayAdv) && Date.now() < (p.retryUntil ??= Date.now() + 660000)) { p.settled = false; keep = true; continue; } if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) commitReview(p, { ...p, sha: h.sha }, 0); } else if (!h && (unmaskedOk || ((mayAdv || p.mcpFail) && (p.grantId || p.masked)))) commitReview(p, { ...p, sha: exp || "unknown" }, 0); } else if (p.kind === "review-upgrade" || p.kind === "review") { const h = await lookups.prHead(p.repo, p.pr), exp = p.kind === "review" ? null : await localSha(p), canDefer = retryNoHead || !spawnFail; if (!h && !unmaskedOk && canDefer && Date.now() < (p.retryUntil ??= Date.now() + 660000)) { p.settled = false; keep = true; continue; } const ghNew = Boolean(h && ((!p.wasReq && h.copilotRequested) || (h.copilotReviewTotal ?? 0) > (p.prevTotal ?? 0))); if (p.kind === "review") { if (ghNew || (h ? (unmaskedOk && h.copilotRequested !== false) : (unmaskedOk || (canDefer && (p.grantId || p.masked))))) commitReview(p, p, 0); } else { const unch = Boolean(h?.sha && p.remoteSha && sameSha(h.sha, p.remoteSha)), okExp = !unch || !exp || sameSha(h?.sha, exp); if (ghNew || (okExp && (h ? (unmaskedOk && h.copilotRequested !== false) : (unmaskedOk || (canDefer && (p.grantId || p.masked)))))) commitReview(p, { ...p, sha: h?.sha || exp || "unknown" }, 0); } }
-    } else if (p.kind === "merge" && (code === null || code === 0 || tool === "stop_bash")) {
+    if (p.grantId) grantLeases.delete(p.grantId);
+    if (p.kind === "review-push") {
+      const h = await lookups.prHead(p.repo, p.pr);
+      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
+      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); }
+    } else if (p.kind === "review-upgrade" && (effCode === null || effCode === 0)) {
+      const h = await lookups.prHead(p.repo, p.pr), exp = await localSha(p);
+      if (h?.sha && exp && !sameSha(h.sha, exp) && (!p.remoteSha || sameSha(h.sha, p.remoteSha))) continue;
+      ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at));
+    } else if (p.kind === "review" && (effCode === null || effCode === 0)) {
+      ledger.update((d) => applyReviewPost(d, p, effCode, at));
+    } else if (p.kind === "merge" && (effCode === null || effCode === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
         if (h?.state !== "MERGED") return;
@@ -182,9 +230,10 @@ async function settlePosts(posts, effCode, code, text, tool, failed = false) { c
       ledger.update((d) => { d.validations.push({ sha: p.sha, dirty: false, tasks: p.tasks, exit: ex, at, sessionId: p.sessionId, cwd: p.cwd }); });
     } else if (p.kind === "deploy") {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
-    } } catch (e) { try { ledger.error(`settlePosts: ${e?.stack || e}`); } catch {} if (Date.now() < (p.retryUntil ??= Date.now() + 660000)) { p.settled = false; keep = true; } else p.settled = true; }
+    }
   }
-  } finally { const rem = keep ? posts.filter((x) => !x.settled) : [], actG = new Set(rem.map((x) => x.grantId).filter(Boolean)), actL = new Set(rem.flatMap((x) => x.leaseIds || [])); for (const id of actG) if (grantLeases.has(id)) grantLeases.set(id, Date.now() + 660000); for (const id of actL) { const l = prLeases.get(id); if (l) l.exp = Date.now() + 660000; } for (const p of posts) if (!keep || p.settled) { if (p.grantId && !actG.has(p.grantId)) grantLeases.delete(p.grantId); for (const id of p.leaseIds || []) if (!actL.has(id)) prLeases.delete(id); } } return !keep;
+  await checkOutageProgress(postCwd);
+  return undefined;
 }
 
 async function onUserMessage(e) {
