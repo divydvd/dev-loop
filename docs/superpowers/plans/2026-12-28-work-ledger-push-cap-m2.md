@@ -237,6 +237,12 @@ Run:
 4. `git diff origin/main -- AGENTS.md com.github.copilot/rules/core.mdc dev-loop-context.md tools/work-ledger/BASELINE.sha256 plugin.json` (expect `0` lines)
 5. Run `prepare-review-panel.mjs` and dispatch Step-5 `panel` + `skeptic-judge` reviewers in fresh contexts (`Core Rule 23`).
 
+### Step-5 Execution Record (`71bbc3c` + 1 post-review fix commit)
+- Restored the clean `b56b864` snapshot at forward commit `71bbc3c05d39900b9f7fd4696e2c087bda18b9d6` per the owner redirect (`reset_clean_and_open_pr`).
+- Ran `prepare-review-panel.mjs` (`mode: "panel"`, `arch-correctness` + `concurrency-state` + `security-privacy` + `skeptic-judge`, `slopEscapes.findingsCount: 0`).
+- Applied one focused standard-CLI fix commit (`399 <= 400` production diff lines) covering confirmed standard runtime bugs: pending `reviewRequests` counting in `parseCopilotReviews` (`SJ-1`), keeping `grantLeases` locked across `await lookups.prHead` and after consumption while releasing failed attempts (`SJ-2`), `toolResult.resultType === "failure"` with `code === null` and failed `stop_bash` `shellPosts` retention (`SJ-4`), URL credential/query redaction in `onPushBranch` denial messages (`SJ-9`), `--attr-source <tree>` Git option arity (`SJ-10`), `write_bash` `review-request` blocking (`SJ-11`), and `onSessionEnd` state cleanup (`SJ-12`).
+- Rejected cross-process file locking, unbatched hook races, eventual-consistency lag polling, custom `.git/config` refspec remapping, and hostile shell/PTY/API evasion findings (`SJ-3`, `SJ-5`, `SJ-6`, `SJ-7`, `SJ-8`, `SJ-13`) per `Core Rule 13` (YAGNI: `work-ledger` guards cooperative agents using standard CLI commands, not hostile attackers).
+
 - [ ] **Step 6: Push `M2` branch and open the `M2` Pull Request (`Core Rule 8`)**
 
 Push once, open the PR against `main` using `skills/dev-loop/assets/pr-body.md` (no Copilot assessment block), record `validated` and review `note` entries via `work_ledger_record` at exact `HEAD` SHA, and monitor CI + `copilot-pull-request-reviewer`.

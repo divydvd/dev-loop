@@ -80,7 +80,7 @@ function gitFindings(argv, ctx, out) {
       cwd = resolveCd(cwd, a.slice(2)); unknownRepo ||= parentPath(a.slice(2));
       i++; continue;
     }
-    if (/^(-c|--git-dir|--work-tree|--namespace|--config-env)(=|$)/.test(a) || /^-c./.test(a)) {
+    if (/^(-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source)(=|$)/.test(a) || /^-c./.test(a)) {
       unknownRepo = true; i += a.includes("=") || /^-c./.test(a) ? 1 : 2; continue;
     }
     i++;

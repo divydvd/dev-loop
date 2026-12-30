@@ -73,7 +73,7 @@ process.exit(1);
   assert.equal(ok.pr?.state, "OPEN");
   assert.equal(ok.pr?.copilotRounds, 2);
   const seenArgs = JSON.parse(fs.readFileSync(argsFile, "utf8"));
-  assert.deepEqual(seenArgs, ["pr", "view", "open-feat", "-R", "example/project", "--json", "number,headRefOid,state,headRefName,url,reviews"]);
+  assert.deepEqual(seenArgs, ["pr", "view", "open-feat", "-R", "example/project", "--json", "number,headRefOid,state,headRefName,url,reviews,reviewRequests"]);
 
   // prHead also populates copilotRounds and copilotReviews from reviews JSON
   const headInfo = await lookups.prHead("example/project", "open-feat");
@@ -1211,6 +1211,154 @@ console.log("sj3 lifecycle passed");
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj3 lifecycle passed/);
+});
+
+test("Step-5 panel fixes: pending reviewRequests, resultType failure & prHead lease window, URL secret redaction, and write_bash review-request", async (t) => {
+  const { decide, DEFAULT_CONFIG } = await import("./lib/policy.mjs");
+  const { emptyLedger } = await import("./lib/store.mjs");
+  const { spawnSync, execFileSync } = await import("node:child_process");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+
+  // 1. SJ-1: parseCopilotReviews counts pending Copilot reviewRequests at headSha without double-counting completed reviews
+  const h1 = "1".repeat(40), h2 = "2".repeat(40), h3 = "3".repeat(40);
+  const parsed = ghMod.parseCopilotReviews(
+    [
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: h1 } },
+      { author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: h2 } },
+    ],
+    [{ login: "copilot-pull-request-reviewer" }],
+    h3,
+  );
+  assert.equal(parsed.copilotRounds, 3);
+  assert.deepEqual(parsed.copilotReviews.at(-1), { sha: h3, state: "PENDING" });
+  assert.equal(
+    ghMod.parseCopilotReviews(
+      [{ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid: h3 } }],
+      [{ login: "copilot-pull-request-reviewer" }],
+      h3,
+    ).copilotRounds,
+    1,
+  );
+
+  // Pending 3rd round blocks unapproved push, while a push-granted commit still allows one explicit --add-reviewer @copilot upgrade
+  const data = emptyLedger();
+  const pendingPr = { pr: 42, number: 42, repo: "example/project", state: "OPEN", sha: h3, copilotRounds: 3, copilotReviews: parsed.copilotReviews };
+  const baseLookups = {
+    scopeRepo: async () => "example/project",
+    remoteRepo: async () => "example/project",
+    pushRemote: async () => "origin",
+    gitBranch: async () => "feat",
+    gitRev: async () => "4".repeat(40),
+    gitHead: async () => "4".repeat(40),
+    prPushState: async () => ({ status: "ok", pr: pendingPr }),
+    prHead: async () => pendingPr,
+  };
+  const blockedPush = await decide({ toolName: "bash", args: { command: "git push origin feat" }, cwd: "/project", sessionId: "s1" }, { data, lookups: baseLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] });
+  assert.match(blockedPush.deny || "", /already had 3 Copilot review rounds/);
+
+  data.units["example/project#42"] = { pr: 42, repo: "example/project", reviews: [{ sha: h3, at: "2026-12-28T12:00:00Z", sessionId: "s1", via: "push", requested: false }], merges: [], updatedAt: "2026-12-28T12:00:00Z" };
+  const allowUpgrade = await decide({ toolName: "bash", args: { command: "gh pr edit 42 -R example/project --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, { data, lookups: baseLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] });
+  assert.equal(allowUpgrade.deny, null, "explicit @copilot upgrade on push-granted commit stays allowed once even if ruleset queued PENDING");
+
+  // 2. SJ-9: Embedded credentials and query tokens in unverified GitHub URLs are redacted in denial messages
+  const secretUrl = "https://x-access-token:ghs_SUPERSECRET123@github.com/example/project/extra.git?token=QSECRET#frag";
+  const secretDeny = await decide(
+    { toolName: "bash", args: { command: "git push" }, cwd: "/project", sessionId: "s1" },
+    { data: emptyLedger(), lookups: { ...baseLookups, pushRemote: async () => secretUrl, scopeRepo: async () => null, pushRepos: async () => ({ repos: [], totalUrls: 1, mentionsGithub: true }) }, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] },
+  );
+  assert.ok(secretDeny.deny, "unverified GitHub URL must fail closed");
+  assert.doesNotMatch(secretDeny.deny, /ghs_SUPERSECRET123|QSECRET|frag/);
+
+  // 3. SJ-11: write_bash blocks interactive gh pr edit --add-reviewer @copilot
+  const wbRev = await decide({ toolName: "write_bash", args: { input: "gh pr edit 42 --add-reviewer @copilot{enter}" }, cwd: "/project", sessionId: "s1" }, { data: emptyLedger(), lookups: baseLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] });
+  assert.match(wbRev.deny || "", /running shell/);
+
+  // 4. SJ-2 (in-process prHead window), SJ-4 (resultType: "failure" with code === null), and SJ-12 (onSessionEnd lease cleanup)
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-step5-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const homeDir = path.join(tmp, "home"), ledgerDir = path.join(tmp, "ledger"), repoDir = path.join(tmp, "repo"), binDir = path.join(tmp, "bin");
+  fs.mkdirSync(homeDir); fs.mkdirSync(ledgerDir); fs.mkdirSync(repoDir); fs.mkdirSync(binDir);
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT" && k !== "NODE_OPTIONS") cleanEnv[k] = v;
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "--quiet", "--template=", "-b", "feat"], { cwd: repoDir, env: gitEnv });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd: repoDir, env: gitEnv });
+  const shas = [];
+  for (let i = 1; i <= 4; i++) {
+    fs.writeFileSync(path.join(repoDir, "a.txt"), `r${i}\n`);
+    execFileSync("git", ["add", "a.txt"], { cwd: repoDir, env: gitEnv });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", `r${i}`], { cwd: repoDir, env: gitEnv });
+    shas.push(execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, env: gitEnv, encoding: "utf8" }).trim());
+  }
+  const modeFile = path.join(tmp, "gh-mode.txt");
+  fs.writeFileSync(modeFile, "offline");
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/bin/sh
+mode=$(cat "${modeFile}")
+if [ "$mode" = "offline" ]; then echo "HTTP 502" >&2; exit 1; fi
+if [ "$mode" = "slow" ]; then
+  sleep 0.3
+  printf '{"number":42,"headRefOid":"${shas[3]}","state":"OPEN","headRefName":"feat","url":"https://github.com/example/project/pull/42","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[0]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[1]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[2]}"}}],"reviewRequests":[]}\\n'
+  exit 0
+fi
+printf '{"number":42,"headRefOid":"${shas[2]}","state":"OPEN","headRefName":"feat","url":"https://github.com/example/project/pull/42","reviews":[{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[0]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[1]}"}},{"author":{"login":"copilot-pull-request-reviewer[bot]"},"state":"COMMENTED","commit":{"oid":"${shas[2]}"}}],"reviewRequests":[]}\\n'
+`,
+    { mode: 0o755 },
+  );
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+await import(${JSON.stringify(pathToFileURL(path.join(root, "extension.mjs")).href)});
+const { options, callbacks } = globalThis.ledgerTestHost;
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+const read = () => JSON.parse(fs.readFileSync(path.join(${JSON.stringify(ledgerDir)}, "ledger.json"), "utf8"));
+const pre = (command, extra = {}) => options.hooks.onPreToolUse({ toolName: "bash", toolArgs: { command }, workingDirectory: process.cwd(), ...extra }, { sessionId: "s-step5" });
+
+fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
+callbacks.get("user.message")({ id: "u1", data: { content: "review again #42" } });
+await pre("true");
+
+// A. bash toolResult.resultType === "failure" with no exit-code footer & offline prHead preserves grant
+assert.equal(await pre("git push origin feat", { toolCallId: "f1" }), undefined);
+fs.writeFileSync(${JSON.stringify(modeFile)}, "offline");
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "f1", toolArgs: { command: "git push origin feat" }, toolResult: { resultType: "failure", textResultForLlm: "Tool execution failed without footer" }, workingDirectory: process.cwd() });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "resultType failure must not burn grant");
+
+// B. While postToolUse awaits slow prHead, grantLeases stays locked against concurrent preToolUse
+fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
+assert.equal(await pre("git push origin feat", { toolCallId: "s1" }), undefined);
+fs.writeFileSync(${JSON.stringify(modeFile)}, "slow");
+const postPromise = options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "s1", toolArgs: { command: "git push origin feat" }, toolResult: { textResultForLlm: "<shellId: 91 completed with exit code 0>" }, workingDirectory: process.cwd() });
+await new Promise((r) => setTimeout(r, 40));
+const midPre = await pre("gh pr edit 42 -R example/project --add-reviewer @copilot", { toolCallId: "s2" });
+assert.equal(midPre?.permissionDecision, "deny", "grant lease must stay locked while postToolUse awaits prHead");
+await postPromise;
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 0, "slow postToolUse consumes grant cleanly");
+
+// C. onSessionEnd clears orphaned grantLeases
+fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
+callbacks.get("user.message")({ id: "u2", data: { content: "review again #42" } });
+await pre("true");
+assert.equal(await pre("git push origin feat", { toolCallId: "orphan1" }), undefined);
+assert.equal((await pre("git push origin feat", { toolCallId: "orphan2" }))?.permissionDecision, "deny");
+await options.hooks.onSessionEnd({});
+assert.equal(await pre("git push origin feat", { toolCallId: "after-end" }), undefined, "onSessionEnd clears stale grant lease");
+console.log("step5 fixes passed");
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    { cwd: repoDir, env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "s-step5", COPILOT_HOME: path.join(homeDir, ".copilot") }, encoding: "utf8", timeout: 45000 },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /step5 fixes passed/);
 });
 
 

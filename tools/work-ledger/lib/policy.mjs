@@ -297,7 +297,7 @@ async function onReview(f, ctx, res) {
     return res;
   }
   const upgradeKey = `${prKey}@${String(head).toLowerCase()}`;
-  if (!ghAtHead && !ctx.upgradedReviews.has(upgradeKey) && !ctx.requestedPrs.has(prKey) && reviews.find((x) => sameSha(x.sha, head) && x.via === "push" && !x.requested)) {
+  if (!ghReviews.some((x) => x?.sha && x.state !== "PENDING" && sameSha(x.sha, head)) && !ctx.upgradedReviews.has(upgradeKey) && !ctx.requestedPrs.has(prKey) && reviews.find((x) => sameSha(x.sha, head) && x.via === "push" && !x.requested)) {
     ctx.upgradedReviews.add(upgradeKey); ctx.requestedPrs.add(prKey); res.post.push({ kind: "review-upgrade", repo: r, pr, sha: head }); return res;
   }
   const atHead = reviews.filter((x) => sameSha(x.sha, head));
@@ -325,18 +325,18 @@ async function onPushBranch(f, ctx, res) {
     else if (!/^(main|master)$/i.test(curBranch) && !branches.includes(curBranch)) branches.push(curBranch);
   }
   if (!branches.length && !unknownBranch && !f.ambiguousRef) return res;
-  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin", fEff = { ...f, remote: effRemote };
+  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin", fEff = { ...f, remote: effRemote }, safeRem = effRemote.replace(/\/\/[^/@\s]+@/, "//***@").replace(/[?#][\s\S]*$/, "");
   if (f.ambiguousRepo) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the target GitHub repository for git push, so the Copilot review-round check stays blocked (fail closed). Push through a configured named remote without repository overrides.");
   const parsedUrl = parseGithubRemoteUrl(effRemote);
   let repo = parsedUrl.repo;
-  if (!repo && (parsedUrl.mentionsGithub || effRemote.startsWith("-"))) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Cannot verify the target GitHub repository for "${effRemote}", so git push stays blocked (fail closed).`);
+  if (!repo && (parsedUrl.mentionsGithub || effRemote.startsWith("-"))) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Cannot verify the target GitHub repository for "${safeRem}", so git push stays blocked (fail closed).`);
   if (!repo) {
     if (!dir) return (/^[a-z][a-z0-9+.-]*:\/\//i.test(effRemote) && !parsedUrl.mentionsGithub) || (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the working directory for git push, so the Copilot review-round check stays blocked (fail closed).");
     repo = /^[\w.-]+$/.test(effRemote) ? (typeof deps.lookups?.scopeRepo === "function" ? await deps.lookups.scopeRepo(dir, effRemote) : (!f.remote ? await deps.lookups?.remoteRepo?.(dir) || null : null)) : null;
     if (!repo) {
       const multi = await deps.lookups?.pushRepos?.(dir, effRemote);
       if (multi?.totalUrls === 1 && multi.repos.length === 1) repo = multi.repos[0];
-      else return multi?.mentionsGithub || multi?.repos?.length ? ((await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Remote "${effRemote}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`)) : res;
+      else return multi?.mentionsGithub || multi?.repos?.length ? ((await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, `Remote "${safeRem}" has multiple or unverified GitHub push destinations, so git push stays blocked (fail closed).`)) : res;
     }
   }
   if (f.ambiguousRef) return (await guardPaused("review-limit", fEff, ctx, res, repo)) ? res : deny(res, `Cannot verify exact destination branch for git push to ${repo}, so the Copilot review-round check stays blocked (fail closed). Push an explicit branch name.`);
@@ -444,7 +444,7 @@ export async function decide(call, deps) {
 
   if (/^(write_bash|write_shell|write_powershell|send_input)$/i.test(toolName) && typeof args.input === "string") {
     const text = args.input.replace(/\{(enter|tab|up|down|left|right|backspace)\}/gi, "\n");
-    const kinds = classify(text, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }).findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit" && r !== "review-request");
+    const kinds = classify(text, { cwd, deployWorkflows: deps.config.deployWorkflows || undefined }).findings.map((f) => f.rule).filter((r) => r !== "gradle" && r !== "push-implicit");
     if (kinds.length || bashTouchesProtected(text, cwd, dirs)) return deny(res, `Do not type ${kinds[0] || "this command"} into a running shell. Run it as a new bash command, so the guard can check it.`);
     return res;
   }

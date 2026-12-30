@@ -246,6 +246,8 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("git remote set-url --push origin https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git config remote.origin.pushurl https://github.com/o/r.git && git push origin feat")[0].ambiguousRepo, true);
   assert.equal(pushBranch("git push origin config")[0].ambiguousRepo, false);
+  assert.equal(pushBranch("git --attr-source HEAD push origin feat")[0]?.branches[0], "feat");
+  assert.equal(pushBranch("git --attr-source=HEAD push origin feat")[0]?.branches[0], "feat");
 });
 
 

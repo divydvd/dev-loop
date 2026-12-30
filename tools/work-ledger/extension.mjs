@@ -188,28 +188,27 @@ async function postToolUse(input) {
   const tool = String(input.toolName || "");
   if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
   const postCwd = input.workingDirectory || input.cwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
-  const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text), effCode = tool === "stop_bash" ? -1 : code;
+  const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text), failed = input.toolResult?.resultType === "failure", effCode = tool === "stop_bash" || (code === null && failed) ? -1 : code;
   const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, cmd) : (shId ? shellPosts.get(shId) || null : null);
   if (!posts) {
-    if (tool === "bash" && (code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
+    if (tool === "bash" && (effCode === null || effCode === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
     return undefined;
   }
-  const runningSh = tool !== "stop_bash" && code === null ? (text.match(/<[^>\n]*\bshellId:\s*([^\s>]+)[^>]*\b(?:still running|moved to background)\b[^>]*>\s*$/i)?.[1] || (tool === "read_bash" && input.toolResult?.resultType !== "failure" ? shId : null)) : null;
+  const runningSh = tool !== "stop_bash" && code === null ? (text.match(/<[^>\n]*\bshellId:\s*([^\s>]+)[^>]*\b(?:still running|moved to background)\b[^>]*>\s*$/i)?.[1] || (tool === "read_bash" && !failed ? shId : null)) : null;
   if (runningSh) { shellPosts.set(runningSh, posts); for (const p of posts) if (p.grantId) grantLeases.set(p.grantId, Date.now() + 660000); return undefined; }
-  if (tool !== "bash" && shId) shellPosts.delete(shId);
+  if (tool !== "bash" && shId) { if (tool === "stop_bash" && failed) return undefined; shellPosts.delete(shId); }
   const at = new Date().toISOString(), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
-  for (const p of posts) {
-    if (p.grantId) grantLeases.delete(p.grantId);
+  for (const p of posts) { let used = false; try {
     if (p.kind === "review-push") {
       const h = await lookups.prHead(p.repo, p.pr);
-      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); }
-      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); }
+      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) { ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); used = true; } }
+      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); used = true; }
     } else if (p.kind === "review-upgrade" && (effCode === null || effCode === 0)) {
       const h = await lookups.prHead(p.repo, p.pr), exp = await localSha(p);
       if (h?.sha && exp && !sameSha(h.sha, exp) && (!p.remoteSha || sameSha(h.sha, p.remoteSha))) continue;
-      ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at));
+      ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at)); used = true;
     } else if (p.kind === "review" && (effCode === null || effCode === 0)) {
-      ledger.update((d) => applyReviewPost(d, p, effCode, at));
+      ledger.update((d) => applyReviewPost(d, p, effCode, at)); used = true;
     } else if (p.kind === "merge" && (effCode === null || effCode === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
@@ -231,7 +230,7 @@ async function postToolUse(input) {
     } else if (p.kind === "deploy") {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
     }
-  }
+  } finally { if (p.grantId && !used) grantLeases.delete(p.grantId); } }
   await checkOutageProgress(postCwd);
   return undefined;
 }
@@ -313,7 +312,7 @@ session = await joinSession({
       }
       return { additionalContext: base };
     }),
-    onSessionEnd: safe("onSessionEnd", async () => { const sid = mySessionId(); if (sid) clearOutageTimer(sid); return undefined; }),
+    onSessionEnd: safe("onSessionEnd", async () => { grantLeases.clear(); shellPosts.clear(); const sid = mySessionId(); if (sid) clearOutageTimer(sid); return undefined; }),
     onErrorOccurred: safe("onErrorOccurred", async (input) => { await queueOutageCheck(input, input?.workingDirectory); return undefined; }),
     onSubagentStart: safe("onSubagentStart", async (input) => {
       if (config.debug) ledger.history({ type: "debug.substart", agentName: input?.agentName, agentType: input?.agentType });
