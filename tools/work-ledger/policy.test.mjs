@@ -4393,6 +4393,18 @@ test("SJ29: protected-path +=/sudo enforcement, curl & gh repo sync review-cap e
   assert.ok((await decide({ toolName: "bash", args: { command: 'eval "cd ../.copilot/work-ledger" && rm -f ledger.json' }, cwd: "/Users/me/projects", sessionId: "s1" }, fEval.deps)).deny, "current-shell eval cd must propagate into bashTouchesProtected");
   assert.ok((await decide({ toolName: "bash", args: { command: 'eval "cd /other/repo" && git push --force origin feat' }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "current-shell eval cd to another repo must not inherit local repo force-push pause");
   assert.ok((await decide({ toolName: "bash", args: { command: 'eval "HOME=/tmp/evil"; git status' }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "current-shell eval HOME mutation must fail closed on subsequent git");
+
+  // SJ32 (R32 C1..C3, I1): builtin -, pre-env builtin --, slashed/negated/repeat eval, protected-dir both directions, and eval andChain sharing
+  assert.ok((await decide({ toolName: "bash", args: { command: 'builtin - cd /Users/me/.copilot/work-ledger && rm -f ledger.json' }, cwd: "/Users/me/projects", sessionId: "s1" }, fEval.deps)).deny, "zsh builtin - cd into protected dir must block");
+  assert.ok((await decide({ toolName: "bash", args: { command: 'builtin -- command env -C /Users/me/.copilot/work-ledger rm -f ledger.json' }, cwd: "/Users/me/projects", sessionId: "s1" }, fEval.deps)).deny, "builtin -- before env -C protected dir must block");
+  assert.ok((await decide({ toolName: "bash", args: { command: '! eval "false && cd /safe" && rm -f ledger.json' }, cwd: "/Users/me/.copilot/work-ledger", sessionId: "s1" }, fEval.deps)).deny, "negated eval cd out of protected dir must keep protected cwd");
+  assert.ok((await decide({ toolName: "bash", args: { command: '! eval "cd /Users/me/.copilot/work-ledger && false" && rm -f ledger.json' }, cwd: "/Users/me/projects", sessionId: "s1" }, fEval.deps)).deny, "negated eval cd into protected dir must block");
+  assert.ok((await decide({ toolName: "bash", args: { command: '/usr/bin/command eval "cd /other/repo" && git push origin feat' }, cwd: "/project", sessionId: "s1" }, fEval.deps)).deny, "/usr/bin/command eval cd must not escape capped repo");
+  assert.ok((await decide({ toolName: "bash", args: { command: '! eval "false && cd /other/repo" && git push origin feat' }, cwd: "/project", sessionId: "s1" }, fEval.deps)).deny, "negated eval cd must not escape capped repo");
+  const fEvRound = makePushFixture({ ghRounds: 2, localSha: "3".repeat(40), prSha: "2".repeat(40) });
+  assert.equal(Boolean((await decide({ toolName: "bash", args: { command: 'eval "git push origin feat" && gh pr edit 42 --add-reviewer @copilot' }, cwd: "/project", sessionId: "s1" }, fEvRound.deps)).deny), false, "current-shell eval push && review must share one round at 2/3");
+  const fEvCommit = makePushFixture({ ghRounds: 2, localSha: "2".repeat(40), prSha: "2".repeat(40) });
+  assert.equal(Boolean((await decide({ toolName: "bash", args: { command: 'git commit -m fix && eval "git push origin feat && gh pr edit 42 --add-reviewer @copilot"' }, cwd: "/project", sessionId: "s1" }, fEvCommit.deps)).deny), false, "commit && current-shell eval push && review must share chainCommit and round");
 });
 
 

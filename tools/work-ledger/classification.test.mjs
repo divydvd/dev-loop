@@ -1384,6 +1384,25 @@ test("SJ29: +=/bare-export/sudo env wrappers, multi-heredoc/pipe-newline/0>&3, G
   assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl https://api.github.com/graphql --json 2>/dev/null \'{"query":"{ viewer { login } } \'"$EVIL"\'"}\'', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
   assert.deepEqual(classify('curl -u"admin:$GH_TOKEN" https://api.github.com/graphql -d \'{"query":"{ viewer { login } }"}\'', { cwd: "/repo" }).findings, []);
   assert.deepEqual(classify('curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/graphql -d \'{"query":"{ viewer { login } }"}\'', { cwd: "/repo" }).findings, []);
+
+  // SJ32 (R32 C1..C3, I1): builtin - / pre-env builtin --, wrapper -- & curl --variable/--next GraphQL exp, slashed/negated/repeat eval cwd, and eval andChain
+  assert.ok(classify('builtin - eval "gh pr merge 42 -R example/project"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42 && f.repo === "example/project"));
+  assert.ok(classify('builtin -- command env -S "gh pr merge 42 -R example/project"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42 && f.repo === "example/project"));
+  assert.equal(classify("builtin -- command env -C /capped-repo git push origin feat", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  assert.ok(classify('MUT=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; command -- gh api graphql -f="query={ viewer { login } } $MUT"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('MUT=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; env -- gh api graphql --raw-field="query={ viewer { login } } $MUT"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('MUT=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl --variable -- https://api.github.com/graphql --json "{\\"query\\":\\"{ viewer { login } } $MUT\\"}"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('MUT=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; exec -a curl -- curl https://api.github.com/graphql --json "{\\"query\\":\\"{ viewer { login } } $MUT\\"}"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('MUT=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl -- https://example.com --next https://api.github.com/graphql --json "{\\"query\\":\\"{ viewer { login } } $MUT\\"}"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.equal(classify('/usr/bin/command eval "cd /safe-repo" && git push origin feat', { cwd: "/capped-repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  assert.equal(classify('./eval "cd /safe-repo" && git push origin feat', { cwd: "/capped-repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  assert.equal(classify('! eval "false && cd /safe-repo" && git push origin feat', { cwd: "/capped-repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  assert.equal(classify('repeat 0 eval "cd /safe-repo" && git push origin feat', { cwd: "/capped-repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  const evChain1 = classify('eval "git push origin feat" && gh pr edit 42 --add-reviewer @copilot', { cwd: "/repo" }).findings;
+  assert.equal(evChain1.find((f) => f.rule === "push-branch")?.andChain, evChain1.find((f) => f.rule === "review-request")?.andChain);
+  const evChain2 = classify('git commit -m fix && eval "git push origin feat && gh pr edit 42 --add-reviewer @copilot"', { cwd: "/repo" }).findings;
+  assert.equal(evChain2.find((f) => f.rule === "push-branch")?.chainCommit, true);
+  assert.equal(evChain2.find((f) => f.rule === "push-branch")?.andChain, evChain2.find((f) => f.rule === "review-request")?.andChain);
 });
 
 
