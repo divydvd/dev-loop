@@ -4200,6 +4200,24 @@ await post("bash", { command: combo }, "<shellId: 60 completed with exit code 0>
 // Now rounds on GitHub/ledger = 2 (aaaa... + sha3), cap = 3 -> one more push MUST be allowed if prLeases was cleanly released!
 setGh({ head: sha3, rounds: 2, req: false, revs: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sha3] });
 assert.equal(await pre("bash", { command: "git push origin feat" }, { toolCallId: "u2" }), undefined, "3rd round push must not be blocked by orphaned lease after rounds=1 review-upgrade");
+await post("bash", { command: "git push origin feat" }, "<shellId: 61 completed with exit code 0>", { toolCallId: "u2" });
+
+// 3. SJ27-4: MCP push_files returning failure AFTER remote headRefOid advanced during prHead outage must consume grant on recovery (no double-spend)!
+fs.writeFileSync(ledgerFile, JSON.stringify({ version: 1, units: {}, approvals: [], guards: {}, away: null }));
+setGh({ head: sha1, rounds: 3, req: false, revs: ["1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222", sha1] });
+await say("g2", "review again #42");
+assert.equal(await pre("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, { toolCallId: "m4" }), undefined);
+// Remote actually committed sha2 before HTTP 504/network drop, while prHead is in outage during postToolUse:
+setGh({ head: sha2, outage: true });
+await post("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, "HTTP 504 Gateway Timeout", { toolCallId: "m4", resultType: "failure" });
+// Connectivity recovers; remote head is sha2 (!== sha1), so next push attempt must reconcile g2 as consumed and DENY!
+setGh({ outage: false });
+assert.equal((await pre("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, { toolCallId: "m5" }))?.permissionDecision, "deny", "grant must be consumed on recovery when failed MCP call actually advanced remote SHA");
+
+// 4. SJ27-3: GH_REPO override on gh pr update-branch and bare gh pr update-branch on main/origin-less repo must fail closed!
+assert.equal((await pre("bash", { command: "GH_REPO=other/repo gh pr update-branch 42" }, { toolCallId: "m6" }))?.permissionDecision, "deny");
+assert.equal((await pre("bash", { command: "gh pr update-branch +42" }, { toolCallId: "m7" }))?.permissionDecision, "deny");
+assert.equal((await pre("bash", { command: "gh pr update-branch example:feat" }, { toolCallId: "m8" }))?.permissionDecision, "deny");
 
 console.log("sj26a passed");
 `,
@@ -4217,6 +4235,43 @@ console.log("sj26a passed");
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj26a passed/);
+});
+
+test("SJ27-3: decide blocks bare gh pr update-branch on main and gh pr update-branch without origin remote", async () => {
+  const fMain = makePushFixture({ ghRounds: 0 });
+  fMain.deps.lookups.gitBranch = async () => "main";
+  const rMain = await decide({ toolName: "bash", args: { command: "gh pr update-branch" }, cwd: "/project", sessionId: "s1" }, fMain.deps);
+  assert.match(rMain.deny || "", /main/i, "bare gh pr update-branch on main must be blocked by push-main");
+
+  const fNoOrigin = makePushFixture({ ghRounds: 0 });
+  fNoOrigin.deps.lookups.remoteRepo = () => null;
+  const rNoOrigin = await decide({ toolName: "bash", args: { command: "gh pr update-branch 42" }, cwd: "/project", sessionId: "s1" }, fNoOrigin.deps);
+  assert.match(rNoOrigin.deny || "", /cannot resolve target GitHub repository/i, "gh pr update-branch without origin must fail closed");
+
+  const fPlus = makePushFixture({ ghRounds: 3 });
+  fPlus.deps.lookups.prPushState = async () => ({ status: "none", pr: null });
+  const rPlus = await decide({ toolName: "bash", args: { command: "gh pr update-branch +42" }, cwd: "/project", sessionId: "s1" }, fPlus.deps);
+  assert.match(rPlus.deny || "", /#42 already had 3 Copilot review rounds/, "gh pr update-branch +42 must resolve PR #42 rather than branch '+42'");
+
+  const forkDir = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj27-fork-"));
+  try {
+    const { execFileSync } = await import("node:child_process");
+    const gEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("GIT_") && k !== "NODE_TEST_CONTEXT") gEnv[k] = v;
+    gEnv.GIT_CONFIG_NOSYSTEM = "1";
+    gEnv.GIT_CONFIG_GLOBAL = "/dev/null";
+    execFileSync("git", ["init", "-q", "-b", "feat"], { cwd: forkDir, env: gEnv });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/fork/project.git"], { cwd: forkDir, env: gEnv });
+    const L = ghMod.makeLookups();
+    assert.equal(await L.ghBaseRepo(forkDir), "fork/project");
+    execFileSync("git", ["config", "remote.origin.gh-resolved", "parent/project"], { cwd: forkDir, env: gEnv });
+    assert.equal(await L.ghBaseRepo(forkDir), null, "gh-resolved override must fail closed without explicit -R");
+    execFileSync("git", ["config", "--unset", "remote.origin.gh-resolved"], { cwd: forkDir, env: gEnv });
+    execFileSync("git", ["remote", "add", "upstream", "https://github.com/parent/project.git"], { cwd: forkDir, env: gEnv });
+    assert.equal(await L.ghBaseRepo(forkDir), null, "conflicting GitHub remotes must fail closed without explicit -R");
+  } finally {
+    fs.rmSync(forkDir, { recursive: true, force: true });
+  }
 });
 
 

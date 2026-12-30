@@ -1192,6 +1192,56 @@ test("SJ26: gh api normalization/placeholders/duplicate-fields/graphql-uXXXX/mer
   }
 });
 
+test("SJ27: bracket field keys, colon placeholders, repeated slashes, decoy heredocs, +N/owner:branch selectors, and GIT_CONFIG_GLOBAL unsets fail closed", () => {
+  // SJ27-1: unclosed/nested bracket field keys in gh api
+  assert.ok(
+    classify("gh api graphql -f 'query=query { viewer { login } }' -f 'query[=mutation { mergePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }'", { cwd: "/repo" })
+      .findings.some((f) => f.rule === "merge" && f.unknownRepo),
+  );
+  const brkBranch = classify("gh api repos/o/r/contents/pwn.txt -X PUT -f branch=safe -f 'branch[=main' -f message=x -f content=eA==", { cwd: "/repo" }).findings;
+  assert.ok(brkBranch.some((f) => f.rule === "push-main") && brkBranch.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  assert.ok(classify("gh api repos/o/r/git/refs/heads/safe -X PATCH -f sha=deadbeef -F 'force[=true'", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"));
+  assert.ok(classify("gh api repos/o/r/pulls/42/requested_reviewers -f 'reviewers[]=octocat' -f 'reviewers[][=copilot-pull-request-reviewer[bot]'", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request"));
+
+  // SJ27-1: colon placeholders (:owner, :repo, :branch) and repeated internal slashes (//)
+  const colonRef = classify("gh api -X PATCH repos/o/r/git/refs/heads/:branch -f sha=deadbeef", { cwd: "/repo" }).findings;
+  assert.ok(colonRef.some((f) => f.rule === "push-main") && colonRef.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  const colonBrField = classify("gh api -X PUT repos/o/r/contents/a.txt -F branch=:branch -f message=m -f content=Yw==", { cwd: "/repo" }).findings;
+  assert.ok(colonBrField.some((f) => f.rule === "push-main") && colonBrField.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  const colonOwnerRev = classify("gh api repos/:owner/:repo/pulls/42/requested_reviewers -f 'reviewers[]=copilot-pull-request-reviewer[bot]'", { cwd: "/repo" }).findings;
+  assert.ok(colonOwnerRev.some((f) => f.rule === "review-request" && f.unknownRepo));
+  const slashUpd = classify("gh api -X PUT repos//o/r//pulls/42/update-branch", { cwd: "/repo" }).findings;
+  assert.ok(slashUpd.some((f) => f.rule === "push-branch" && f.pr === 42 && f.repo === "o/r"));
+
+  // SJ27-2: decoy heredocs (<<<, <, pipe, 3<<'EOF', unquoted $VAR heredoc)
+  for (const cmd of [
+    "gh api graphql --input - <<'EOF' <<< '{\"query\":\"mutation { mergePullRequest(input:{pullRequestId:\\\"PR_1\\\"}) { clientMutationId } }\"}'\n{\"query\":\"query { viewer { login } }\"}\nEOF",
+    "echo '{\"query\":\"mutation { mergePullRequest(input:{pullRequestId:\\\"PR_1\\\"}) { clientMutationId } }\"}' | gh api graphql --input - 3<<'EOF'\n{\"query\":\"query { viewer { login } }\"}\nEOF",
+    "gh api graphql --input - <<EOF\n{\"query\":\"$EVIL\"}\nEOF",
+  ]) {
+    const fs = classify(cmd, { cwd: "/repo" }).findings;
+    assert.ok(fs.some((f) => f.rule === "merge") && fs.some((f) => f.rule === "push-branch" && f.ambiguousRef), `must fail closed on stdin override: ${cmd}`);
+  }
+
+  // SJ27-3: +N and owner:branch PR selectors, GH_REPO, and same-command branch switch on gh pr update-branch
+  assert.equal(classify("gh pr update-branch +42 -R o/r", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.pr, 42);
+  assert.equal(classify("gh pr update-branch example:feat -R o/r", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.ambiguousRef, true);
+  assert.equal(classify("gh pr edit +42 -R o/r --add-reviewer @copilot", { cwd: "/repo" }).findings.find((f) => f.rule === "review-request")?.pr, 42);
+  assert.equal(classify("gh pr edit example:feat -R o/r --add-reviewer @copilot", { cwd: "/repo" }).findings.find((f) => f.rule === "review-request")?.unknownRef, true);
+  assert.equal(classify("GH_REPO=target/repo gh pr update-branch 42", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.ambiguousRepo, true);
+  assert.equal(classify("git checkout capped && gh pr update-branch", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.ambiguousRef, true);
+
+  // SJ27-5: GIT_CONFIG_GLOBAL=/dev/null unset via env -u or child shell unset
+  for (const cmd of [
+    "HOME=/tmp/evil GIT_CONFIG_GLOBAL=/dev/null env -u GIT_CONFIG_GLOBAL git fetch origin",
+    "HOME=/tmp/evil GIT_CONFIG_GLOBAL=/dev/null bash -c 'unset GIT_CONFIG_GLOBAL; git status'",
+    "export HOME=/tmp/evil; GIT_CONFIG_GLOBAL=/dev/null; git push origin feat",
+  ]) {
+    const res = classify(cmd, { cwd: "/repo" });
+    assert.equal(res.over, true, `must flag st.over on: ${cmd}`);
+  }
+});
+
 
 
 
