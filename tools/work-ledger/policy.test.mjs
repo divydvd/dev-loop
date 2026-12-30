@@ -4384,6 +4384,15 @@ test("SJ29: protected-path +=/sudo enforcement, curl & gh repo sync review-cap e
   assert.ok((await decide({ toolName: "bash", args: { command: "gh pr edit -R other/repo --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fSw.deps)).deny, "implicit gh pr edit with -R must not read local prCurrent");
   assert.equal(Boolean((await decide({ toolName: "bash", args: { command: "source venv/bin/activate && python3 app.py" }, cwd: "/project", sessionId: "s1" }, { ...fSw.deps, protectedDirs: ["/secret/work-ledger"] })).deny), false);
   assert.equal(Boolean((await decide({ toolName: "bash", args: { command: 'eval "$(brew shellenv)" && node --test' }, cwd: "/project", sessionId: "s1" }, { ...fSw.deps, protectedDirs: ["/secret/work-ledger"] })).deny), false);
+
+  // SJ31 (F-1 & F-2): policy blocks eval -- / eval -, current-shell eval cd into protected dir or other repo, and eval HOME tainting
+  const fEval = makePushFixture({ ghRounds: 3 });
+  fEval.deps.protectedDirs = ["/Users/me/.copilot/work-ledger"];
+  assert.ok((await decide({ toolName: "bash", args: { command: "eval -- 'git push origin feat'" }, cwd: "/project", sessionId: "s1" }, fEval.deps)).deny, "eval -- must enforce push review cap");
+  assert.ok((await decide({ toolName: "bash", args: { command: "eval - 'git push origin feat'" }, cwd: "/project", sessionId: "s1" }, fEval.deps)).deny, "zsh eval - must enforce push review cap");
+  assert.ok((await decide({ toolName: "bash", args: { command: 'eval "cd ../.copilot/work-ledger" && rm -f ledger.json' }, cwd: "/Users/me/projects", sessionId: "s1" }, fEval.deps)).deny, "current-shell eval cd must propagate into bashTouchesProtected");
+  assert.ok((await decide({ toolName: "bash", args: { command: 'eval "cd /other/repo" && git push --force origin feat' }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "current-shell eval cd to another repo must not inherit local repo force-push pause");
+  assert.ok((await decide({ toolName: "bash", args: { command: 'eval "HOME=/tmp/evil"; git status' }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "current-shell eval HOME mutation must fail closed on subsequent git");
 });
 
 

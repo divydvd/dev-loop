@@ -1366,6 +1366,24 @@ test("SJ29: +=/bare-export/sudo env wrappers, multi-heredoc/pipe-newline/0>&3, G
   assert.equal(classify("HOME=/tmp/evil eval :; git push origin feat", { cwd: "/repo" }).over, true);
   assert.ok(classify("source ./set-env.sh && gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request" && f.envRepo && f.unknownRepo));
   assert.deepEqual(classify('eval "$(brew shellenv)" && source ~/.zshrc && git status', { cwd: "/repo" }).findings, []);
+
+  // SJ31 (F-1..F-4): eval -- / eval -, current-shell eval cwd/HOME/env, -f=query= / brace / redirect GraphQL exp, and -u"admin:$TOK" UX
+  assert.ok(classify("eval -- 'gh pr merge 42 -R example/project'", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42 && f.repo === "example/project"));
+  assert.ok(classify("eval - 'gh pr merge 42 -R example/project'", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42 && f.repo === "example/project"));
+  assert.ok(classify("builtin -- eval -- 'git push --force origin main'", { cwd: "/repo" }).findings.some((f) => f.rule === "force-push"));
+  assert.equal(classify('eval "cd /other/repo" && gh pr merge 42', { cwd: "/repo" }).findings.find((f) => f.rule === "merge")?.cwd, "/other/repo");
+  assert.equal(classify('eval "cd /other/repo; gh pr merge 42"', { cwd: "/repo" }).findings.find((f) => f.rule === "merge")?.envRepo, true);
+  assert.equal(classify('eval "cd /other/repo; git push origin feat"', { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.unknownRepo, true);
+  assert.equal(classify('eval "HOME=/tmp/evil"; git status', { cwd: "/repo" }).over, true);
+  assert.equal(classify('eval "HOME=/tmp/evil"; git push origin feat', { cwd: "/repo" }).over, true);
+  assert.equal(classify("HOME=/tmp/evil builtin eval :; git status", { cwd: "/repo" }).over, true);
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; gh api graphql -f=\'query={ viewer { login } } \'"$EVIL"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; gh api graphql {-f,\'query={ viewer { login } } \'"$EVIL"}', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl https://api.github.com/graphql {--silent,--json} \'{"query":"{ viewer { login } } \'"$EVIL"\'"}\'', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl https://api.github.com/graphql --json </dev/null \'{"query":"{ viewer { login } } \'"$EVIL"\'"}\'', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl https://api.github.com/graphql --json 2>/dev/null \'{"query":"{ viewer { login } } \'"$EVIL"\'"}\'', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.deepEqual(classify('curl -u"admin:$GH_TOKEN" https://api.github.com/graphql -d \'{"query":"{ viewer { login } }"}\'', { cwd: "/repo" }).findings, []);
+  assert.deepEqual(classify('curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/graphql -d \'{"query":"{ viewer { login } }"}\'', { cwd: "/repo" }).findings, []);
 });
 
 
