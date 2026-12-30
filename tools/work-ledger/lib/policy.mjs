@@ -325,7 +325,7 @@ async function onPushBranch(f, ctx, res) {
     else if (!/^(main|master)$/i.test(curBranch) && !branches.includes(curBranch)) branches.push(curBranch);
   }
   if (!branches.length && !unknownBranch && !f.ambiguousRef) return res;
-  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, curBranch)) || "origin", fEff = { ...f, remote: effRemote }, safeRem = effRemote.replace(/\/\/[^/@\s]+@/, "//***@").replace(/[?#][\s\S]*$/, "");
+  const effRemote = f.remote || (dir && await deps.lookups.pushRemote?.(dir, f.ambiguousRef ? null : curBranch)) || "origin", fEff = { ...f, remote: effRemote }, safeRem = effRemote.replace(/\/\/[^/@\s]+@/, "//***@").replace(/[?#][\s\S]*$/, "");
   if (f.ambiguousRepo) return (await guardPaused("review-limit", fEff, ctx, res)) ? res : deny(res, "Cannot verify the target GitHub repository for git push, so the Copilot review-round check stays blocked (fail closed). Push through a configured named remote without repository overrides.");
   const parsedUrl = parseGithubRemoteUrl(effRemote);
   let repo = parsedUrl.repo;

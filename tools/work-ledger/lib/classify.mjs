@@ -103,10 +103,9 @@ function gitFindings(argv, ctx, out) {
     ctx.onCommit?.();
     return;
   }
-  if (sub === "config" || sub === "remote" || sub === "init" || sub === "clone") { ctx.onRepoMutate?.(); return; }
-  if (sub === "commit" || sub === "cherry-pick" || sub === "merge" || sub === "revert" || sub === "am") {
-    const noCommit = args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")));
-    if (!noCommit) ctx.onCommit?.();
+  if (/^(config|remote|init|clone)$/.test(sub)) { ctx.onRepoMutate?.(); return; } else if (sub === "switch" || (sub === "checkout" && (!args.includes("--") || args.slice(0, args.indexOf("--")).some((a) => !a.startsWith("-") || /^-[bBdt]|^--(orphan|detach|track)$/.test(a))))) { ctx.onBranchSwitch?.(); return; }
+  if (/^(commit|cherry-pick|merge|revert|am)$/.test(sub)) {
+    if (!args.some((a) => a === "--dry-run" || a === "--no-commit" || a === "--abort" || a === "--quit" || (a === "-n" && (sub === "cherry-pick" || sub === "revert")))) ctx.onCommit?.();
     if (sub === "commit" && args.some((a) => a === "--amend" || /^--fixup=(amend|reword):/.test(a))) out.push({ rule: "amend", ...base, detail: "git commit --amend" });
     return;
   }
@@ -152,10 +151,9 @@ function pushFindings(args, base, out, ctx) {
     pos.push(a);
   }
   if (dry) return;
-  const all = allOpt || mirOpt;
+  const all = allOpt || mirOpt, refs = pos.slice(1);
   let ambiguousRepo = Boolean(base.unknownRepo || hasRepoFlag || unknownOpt || (pos[0] && (/[$\`]/.test(pos[0]) || pos[0].startsWith("-"))));
   base = { ...base, remote: pos[0] || null, unknownRepo: base.unknownRepo || !pos[0] || hasRepoFlag || unknownOpt };
-  const refs = pos.slice(1);
   let implicit = refs.length === 0 && !all && !onlyTags, ambiguousRef = all || unknownOpt;
   const branches = [], branchSources = {};
   let needsCurrentBranch = refs.length === 0 && !onlyTags && !del;
@@ -178,7 +176,7 @@ function pushFindings(args, base, out, ctx) {
   if (fOpt || fLease || fInc || rForce) out.push({ rule: "force-push", ...base, detail: "force push" });
   if (all) out.push({ rule: "push-main", ...base, detail: "--all/--mirror also pushes main" });
   if (implicit) out.push({ rule: "push-implicit", ...base, remote: pos[0] || null });
-  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo, ambiguousRef });
+  if (!del && (branches.length > 0 || needsCurrentBranch || ambiguousRef)) out.push({ rule: "push-branch", ...base, remote: pos[0] || null, branches, branchSources, pendingCommit: Boolean(ctx?.pendingCommit), needsCurrentBranch, ambiguousRepo, ambiguousRef: ambiguousRef || Boolean(needsCurrentBranch && ctx?.branchSwitched) });
 }
 
 const PR_EDIT_VALUE = new Set(["--add-reviewer", "--remove-reviewer", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee", "--add-project", "--remove-project", "--attach", "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-m", "--milestone"]);
@@ -429,7 +427,7 @@ function otherFindings(w0, argv, ctx, out) {
 export function classify(command, opts = {}) {
   const cmds = commandsOf(String(command ?? ""));
   const findings = [];
-  let cwd = opts.cwd || null, pendingCommit = false, repoMutated = false;
+  let cwd = opts.cwd || null, pendingCommit = false, repoMutated = false, branchSwitched = false;
   const full = String(command ?? ""), stripped = full.replace(/['"\\]/g, ""), envChdir = /\benv\s+[^\n]*(?:-[A-Za-z]*C|--chdir(?:\b|=))/.test(stripped), hasCd = cmds.some((x) => /^(cd|pushd|popd)$/.test(basename(x.argv[0])));
   const unknownRepo = envChdir || /\b(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)|HOME|XDG_CONFIG_HOME)=/.test(stripped) || cmds.some((x) => basename(x.argv[0]) === "popd" || (x.nested && /^(cd|pushd)$/.test(basename(x.argv[0])))) || (hasCd && /(?:^|[^$\\])\(/.test(full));
   const o = { deployWorkflows: opts.deployWorkflows || DEFAULT_DEPLOY_WORKFLOWS };
@@ -442,7 +440,7 @@ export function classify(command, opts = {}) {
       if (!c.nested) { let j = 1; while (j < argv.length && /^-[LPe@]+$/.test(argv[j])) j++; const dd = argv[j] === "--" && ++j; cwd = (w0 === "pushd" && (j >= argv.length || (!dd && /^[+-]\d+$/.test(argv[j])))) || (!dd && argv[j]?.startsWith("-") && argv[j] !== "-") ? null : resolveCd(cwd, argv[j]); }
       continue;
     }
-    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated, pendingCommit, onCommit: () => { pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } };
+    const ctx = { cwd, raw: c.raw, heredoc: c.heredoc, full, unknownRepo: unknownRepo || repoMutated, pendingCommit, branchSwitched, onCommit: () => { pendingCommit = true; }, onBranchSwitch: () => { branchSwitched = true; pendingCommit = true; }, onRepoMutate: () => { repoMutated = true; } };
     if (w0 === "git") gitFindings(argv, ctx, findings);
     else if (w0 === "gh") ghFindings(argv, ctx, findings, o);
     else if (w0 === "gradlew" || w0 === "gradle") gradleFindings(argv, ctx, findings);

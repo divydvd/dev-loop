@@ -201,14 +201,14 @@ async function postToolUse(input) {
   for (const p of posts) { let used = false; try {
     if (p.kind === "review-push") {
       const h = await lookups.prHead(p.repo, p.pr);
-      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) { ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at)); used = true; } }
-      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at)); used = true; }
+      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at))); }
+      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at))); }
     } else if (p.kind === "review-upgrade" && (effCode === null || effCode === 0)) {
       const h = await lookups.prHead(p.repo, p.pr), exp = await localSha(p);
       if (h?.sha && exp && !sameSha(h.sha, exp) && (!p.remoteSha || sameSha(h.sha, p.remoteSha))) continue;
-      ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at)); used = true;
+      used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at)));
     } else if (p.kind === "review" && (effCode === null || effCode === 0)) {
-      ledger.update((d) => applyReviewPost(d, p, effCode, at)); used = true;
+      used = Boolean(ledger.update((d) => applyReviewPost(d, p, effCode, at)));
     } else if (p.kind === "merge" && (effCode === null || effCode === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);

@@ -1273,6 +1273,13 @@ test("Step-5 panel fixes: pending reviewRequests, resultType failure & prHead le
   const wbRev = await decide({ toolName: "write_bash", args: { input: "gh pr edit 42 --add-reviewer @copilot{enter}" }, cwd: "/project", sessionId: "s1" }, { data: emptyLedger(), lookups: baseLookups, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] });
   assert.match(wbRev.deny || "", /running shell/);
 
+  // 3b. PR #84 Round 1: git switch capped && git push origin HEAD from safe branch (no PR) fails closed instead of querying safe
+  const swDeny = await decide(
+    { toolName: "bash", args: { command: "git switch capped && git push origin HEAD" }, cwd: "/project", sessionId: "s1" },
+    { data: emptyLedger(), lookups: { ...baseLookups, gitBranch: async () => "safe", prPushState: async (_r, br) => (br === "safe" ? { status: "none", pr: null } : { status: "ok", pr: pendingPr }) }, config: { ...DEFAULT_CONFIG }, now: Date.now(), protectedDirs: [] },
+  );
+  assert.match(swDeny.deny || "", /exact destination branch/);
+
   // 4. SJ-2 (in-process prHead window), SJ-4 (resultType: "failure" with code === null), and SJ-12 (onSessionEnd lease cleanup)
   const root = path.dirname(fileURLToPath(import.meta.url));
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wl-step5-")));
@@ -1330,9 +1337,14 @@ fs.writeFileSync(${JSON.stringify(modeFile)}, "offline");
 await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "f1", toolArgs: { command: "git push origin feat" }, toolResult: { resultType: "failure", textResultForLlm: "Tool execution failed without footer" }, workingDirectory: process.cwd() });
 assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "resultType failure must not burn grant");
 
-// B. While postToolUse awaits slow prHead, grantLeases stays locked against concurrent preToolUse
+// A2. PR #84 Round 1: no-op push (local SHA === remoteSha) with exit 0 + offline post-push prHead releases grant lease immediately
 fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
-assert.equal(await pre("git push origin feat", { toolCallId: "s1" }), undefined);
+assert.equal(await pre("git push origin ${shas[2]}:feat", { toolCallId: "noop1" }), undefined);
+fs.writeFileSync(${JSON.stringify(modeFile)}, "offline");
+await options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "noop1", toolArgs: { command: "git push origin ${shas[2]}:feat" }, toolResult: { textResultForLlm: "<shellId: 90 completed with exit code 0>" }, workingDirectory: process.cwd() });
+assert.equal(read().approvals.filter((a) => a.kind === "review" && !a.usedAt).length, 1, "no-op push must not burn grant");
+fs.writeFileSync(${JSON.stringify(modeFile)}, "ok");
+assert.equal(await pre("git push origin feat", { toolCallId: "s1" }), undefined, "no-op push must release grant lease immediately for retry");
 fs.writeFileSync(${JSON.stringify(modeFile)}, "slow");
 const postPromise = options.hooks.onPostToolUse({ toolName: "bash", toolCallId: "s1", toolArgs: { command: "git push origin feat" }, toolResult: { textResultForLlm: "<shellId: 91 completed with exit code 0>" }, workingDirectory: process.cwd() });
 await new Promise((r) => setTimeout(r, 40));

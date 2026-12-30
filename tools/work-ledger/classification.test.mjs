@@ -248,6 +248,12 @@ test("branch push classification covers bare, refspec, multi-branch, and skips d
   assert.equal(pushBranch("git push origin config")[0].ambiguousRepo, false);
   assert.equal(pushBranch("git --attr-source HEAD push origin feat")[0]?.branches[0], "feat");
   assert.equal(pushBranch("git --attr-source=HEAD push origin feat")[0]?.branches[0], "feat");
+  // PR #84 Round 1: branch switches before implicit/HEAD push mark ambiguousRef, while explicit branch push marks pendingCommit
+  assert.equal(pushBranch("git switch capped && git push origin HEAD")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git checkout capped && git push")[0]?.ambiguousRef, true);
+  assert.equal(pushBranch("git checkout -- file.txt && git push")[0]?.ambiguousRef, false);
+  assert.equal(pushBranch("git switch capped && git push origin capped")[0]?.ambiguousRef, false);
+  assert.equal(pushBranch("git switch capped && git push origin capped")[0]?.pendingCommit, true);
 });
 
 
