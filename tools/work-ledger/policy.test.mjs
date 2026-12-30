@@ -4049,14 +4049,20 @@ const raceRev = await pre("bash", { command: "gh pr edit 42 -R example/project -
 assert.equal(raceRev?.permissionDecision, "deny", "both requestedPrs lease and grant g1 lease must stay held while review-upgrade is unsettled");
 setGh({ failOnCall: -1, rounds: 3, req: true });
 
-// C. SJ-4: if ledger.json is replaced by a directory so ledger.read() throws inside runPre, runPre must still return permissionDecision: 'deny'!
+// C. SJ-4 & SJ26-6: unreadable ledger.json on capped push (res.pending catch), throwing args getter (decide catch), and throwing toolCalls getter (outer runPre catch)
 const savedLedger = fs.readFileSync(ledgerFile, "utf8");
 fs.unlinkSync(ledgerFile);
 fs.mkdirSync(ledgerFile);
-const brokenLedgerRes = await pre("bash", { command: "git push --force origin main" }, { toolCallId: "c4" });
-assert.equal(brokenLedgerRes?.permissionDecision, "deny", "unreadable ledger.json must fail closed instead of returning undefined");
+const brokenLedgerRes = await pre("bash", { command: "git push origin feat" }, { toolCallId: "c4" });
+assert.equal(brokenLedgerRes?.permissionDecision, "deny", "unreadable ledger.json on capped push must fail closed via res.pending catch");
 fs.rmdirSync(ledgerFile);
 fs.writeFileSync(ledgerFile, savedLedger);
+const badCmdGetter = {};
+Object.defineProperty(badCmdGetter, "command", { get() { throw new Error("boom-cmd"); }, enumerable: true });
+assert.equal((await pre("bash", badCmdGetter, { toolCallId: "c5" }))?.permissionDecision, "deny", "throwing command getter must fail closed via decide catch");
+const badBatch = {};
+Object.defineProperty(badBatch, "toolCalls", { get() { throw new Error("boom-batch"); } });
+assert.equal((await options.hooks.onPreToolUse(badBatch))?.permissionDecision, "deny", "throwing toolCalls getter must fail closed via outer runPre catch");
 
 console.log("sj25 ext passed");
 `,
@@ -4075,6 +4081,144 @@ console.log("sj25 ext passed");
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /sj25 ext passed/);
 });
+
+test("SJ26a: MCP branch-write postToolUse settlement, update_pull_request_branch/gh pr update-branch cap, and rounds=1 review-upgrade lease release", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wl-sj26-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repoDir = path.join(dir, "repo");
+  const ledgerDir = path.join(dir, "ledger");
+  const homeDir = path.join(dir, "home");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".copilot"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const cleanEnv = { ...process.env };
+  for (const k of Object.keys(cleanEnv)) {
+    if (k === "NODE_TEST_CONTEXT" || k.startsWith("GIT_")) delete cleanEnv[k];
+  }
+  const gitEnv = { ...cleanEnv, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" };
+  for (const args of [
+    ["init", "-b", "feat"],
+    ["config", "user.email", "t@example.com"],
+    ["config", "user.name", "T"],
+    ["remote", "add", "origin", "https://github.com/example/project.git"],
+  ]) {
+    assert.equal(spawnSync("git", args, { cwd: repoDir, env: gitEnv }).status, 0);
+  }
+  fs.writeFileSync(path.join(repoDir, "a.txt"), "v1\n");
+  assert.equal(spawnSync("git", ["add", "a.txt"], { cwd: repoDir, env: gitEnv }).status, 0);
+  assert.equal(spawnSync("git", ["commit", "-m", "c1"], { cwd: repoDir, env: gitEnv }).status, 0);
+  const sha1 = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, env: gitEnv, encoding: "utf8" }).stdout.trim();
+  const sha2 = "2222222222222222222222222222222222222222";
+  const sha3 = "3333333333333333333333333333333333333333";
+
+  const stateFile = path.join(dir, "gh-state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ head: sha1, rounds: 3, req: false, outage: false }));
+  const fakeGh = path.join(binDir, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (st.outage) process.exit(1);
+const shas = st.revs || ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccc"];
+const revs = shas.slice(0, st.rounds).map((oid) => ({ author: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit: { oid } }));
+process.stdout.write(JSON.stringify({
+  number: 42,
+  headRefOid: st.head,
+  state: "OPEN",
+  headRefName: "feat",
+  url: "https://github.com/example/project/pull/42",
+  reviews: revs,
+  reviewRequests: st.req ? [{ login: "copilot-pull-request-reviewer[bot]" }] : [],
+}));
+`,
+    { mode: 0o755 },
+  );
+
+  const { fileURLToPath } = await import("node:url");
+  const root = path.dirname(fileURLToPath(import.meta.url));
+  const driver = path.join(dir, "driver-sj26.mjs");
+  fs.writeFileSync(
+    driver,
+    `import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const stateFile = ${JSON.stringify(stateFile)};
+const ledgerFile = ${JSON.stringify(path.join(ledgerDir, "ledger.json"))};
+const sha1 = ${JSON.stringify(sha1)};
+const sha2 = ${JSON.stringify(sha2)};
+const sha3 = ${JSON.stringify(sha3)};
+const setGh = (patch) => fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile, "utf8")), ...patch }));
+
+await import(pathToFileURL(${JSON.stringify(path.join(root, "extension.mjs"))}).href);
+await new Promise((r) => setTimeout(r, 80));
+const { options, callbacks, session } = globalThis.ledgerTestHost;
+const say = (id, content) => { const p = globalThis.ledgerTestHost.nextLog(); callbacks.get("user.message")({ id, data: { content } }); return p; };
+const pre = (toolName, toolArgs, extra = {}) => options.hooks.onPreToolUse({ toolName, toolCallId: extra.toolCallId || "tc-" + Math.random(), toolArgs, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+const post = (toolName, toolArgs, textResultForLlm = "ok", extra = {}) =>
+  options.hooks.onPostToolUse({ toolName, toolCallId: extra.toolCallId || "tc-" + Math.random(), toolArgs, toolResult: { resultType: extra.resultType || "success", textResultForLlm }, workingDirectory: process.cwd() }, { sessionId: session.sessionId });
+
+await options.hooks.onSessionStart({ workingDirectory: process.cwd() });
+
+// 1. SJ26-1: MCP push_files & update_pull_request_branch enforce cap, release grant on failed MCP call, and consume grant on succeeded MCP call!
+assert.equal((await pre("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, { toolCallId: "m0" }))?.permissionDecision, "deny");
+assert.equal((await pre("github-mcp-server-update_pull_request_branch", { owner: "example", repo: "project", pullNumber: 42 }, { toolCallId: "m0b" }))?.permissionDecision, "deny");
+assert.equal((await pre("github-mcp-server-push_files", { owner: "example", repo: "..", branch: "feat" }, { toolCallId: "m0c" }))?.permissionDecision, "deny");
+assert.equal((await pre("bash", { command: "gh pr update-branch 42" }, { toolCallId: "m0d" }))?.permissionDecision, "deny");
+assert.equal((await pre("bash", { command: "gh api -X PUT repos/example/project/pulls/42/update-branch" }, { toolCallId: "m0e" }))?.permissionDecision, "deny");
+
+// Grant "review again #42": failed MCP push_files (even during a transient prHead outage) must release grant so retry succeeds; succeeded MCP push_files must consume grant!
+await say("g1", "review again #42");
+assert.equal(await pre("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, { toolCallId: "m1" }), undefined);
+setGh({ outage: true });
+await post("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, "failed", { toolCallId: "m1", resultType: "failure" });
+setGh({ outage: false });
+
+// Retry with same grant g1 succeeds, advances remote SHA to sha2, and postToolUse consumes g1!
+assert.equal(await pre("github-mcp-server-update_pull_request_branch", { owner: "example", repo: "project", pullNumber: 42 }, { toolCallId: "m2" }), undefined);
+setGh({ head: sha2 });
+await post("github-mcp-server-update_pull_request_branch", { owner: "example", repo: "project", pullNumber: 42 }, "updated", { toolCallId: "m2" });
+
+// Second MCP push_files without a new grant must now be DENIED because g1 was consumed in postToolUse!
+assert.equal((await pre("github-mcp-server-push_files", { owner: "example", repo: "project", branch: "feat" }, { toolCallId: "m3" }))?.permissionDecision, "deny", "consumed grant must block second MCP branch write");
+const ldAfterMcp = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+assert.ok(ldAfterMcp.approvals.find((a) => a.kind === "review")?.usedAt, "grant must be marked usedAt in ledger.json");
+
+// 2. SJ26-5: Under-cap (rounds=1 -> cap=3) combined (git push && gh pr edit --add-reviewer @copilot) attaches curLeases to review-upgrade
+// AND releases prLeases after settlement so the 3rd allowed round is NOT blocked by an orphaned lease!
+fs.writeFileSync(ledgerFile, JSON.stringify({ version: 1, units: {}, approvals: [], guards: {}, away: null }));
+setGh({ head: sha1, rounds: 1, req: false });
+const combo = "git push origin feat && gh pr edit 42 -R example/project --add-reviewer @copilot";
+assert.equal(await pre("bash", { command: combo }, { toolCallId: "u1" }), undefined);
+setGh({ head: sha3, rounds: 1, req: true });
+await post("bash", { command: combo }, "<shellId: 60 completed with exit code 0>", { toolCallId: "u1" });
+// Now rounds on GitHub/ledger = 2 (aaaa... + sha3), cap = 3 -> one more push MUST be allowed if prLeases was cleanly released!
+setGh({ head: sha3, rounds: 2, req: false, revs: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sha3] });
+assert.equal(await pre("bash", { command: "git push origin feat" }, { toolCallId: "u2" }), undefined, "3rd round push must not be blocked by orphaned lease after rounds=1 review-upgrade");
+
+console.log("sj26a passed");
+`,
+  );
+
+  const run = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-loader", path.join(root, "fixtures/sdk-loader.mjs"), driver],
+    {
+      cwd: repoDir,
+      env: { ...gitEnv, PATH: `${binDir}:${cleanEnv.PATH || ""}`, WORK_LEDGER_GH: fakeGh, WORK_LEDGER_DIR: ledgerDir, TEST_SESSION_ID: "sj26-s1", COPILOT_HOME: path.join(homeDir, ".copilot") },
+      encoding: "utf8",
+      timeout: 30000,
+    },
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /sj26a passed/);
+});
+
 
 
 

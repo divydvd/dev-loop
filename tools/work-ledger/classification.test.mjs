@@ -1146,5 +1146,52 @@ test("SJ25: backtick cwd/env divergence, git -c/exec/ext::/HOME, gh api pflag/gr
   assert.equal(classify("git commit --fixup amend:HEAD", { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
 });
 
+test("SJ26: gh api normalization/placeholders/duplicate-fields/graphql-uXXXX/merges/update-branch, git -mtest --amend, and GIT_ALLOW_PROTOCOL/ext::/nullG", () => {
+  // SJ26-2: percent-decoding, path-traversal fail-closed, {branch} placeholder, duplicate -f/-F, --input, \uXXXX GraphQL, merges, and update-branch
+  assert.ok(classify("gh api -X PUT repos/o/r/pulls/42%2fmerge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify("gh api -X PATCH repos/o/r/git/refs/heads/feat/../main -f sha=abc", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"));
+  assert.deepEqual(classify("gh api -X PATCH repos/o/r/git/ref/heads/feat -f sha=abc", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  const tplRef = classify("gh api -X PATCH repos/{owner}/{repo}/git/refs/heads/{branch} -f sha=abc", { cwd: "/repo" }).findings;
+  assert.ok(tplRef.some((f) => f.rule === "push-main") && tplRef.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  const dupForce = classify("gh api -X PATCH repos/o/r/git/refs/heads/feat -f force=false -F force=true -f sha=abc", { cwd: "/repo" }).findings;
+  assert.ok(dupForce.some((f) => f.rule === "force-push"));
+  const dupBr = classify("gh api -X PUT repos/o/r/contents/a.txt -f branch=feat -f branch=main -f message=m -f content=eA==", { cwd: "/repo" }).findings;
+  assert.ok(dupBr.some((f) => f.rule === "push-main") && dupBr.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  const dupPostRef = classify("gh api -X POST repos/o/r/git/refs -f ref=refs/heads/feat -f ref=refs/heads/main -f sha=abc", { cwd: "/repo" }).findings;
+  assert.ok(dupPostRef.some((f) => f.rule === "push-main") && dupPostRef.some((f) => f.rule === "push-branch" && f.ambiguousRef));
+  const mergesMain = classify("gh api -X POST repos/o/r/merges -f base=main -f head=feat", { cwd: "/repo" }).findings;
+  assert.ok(mergesMain.some((f) => f.rule === "push-main"));
+  const mergesFeat = classify("gh api -X POST repos/o/r/merges -f base=feat -f head=other", { cwd: "/repo" }).findings;
+  assert.deepEqual(mergesFeat.find((f) => f.rule === "push-branch")?.branches, ["feat"]);
+  const updApi = classify("gh api -X PUT repos/o/r/pulls/42/update-branch -f update_method=rebase", { cwd: "/repo" }).findings;
+  assert.ok(updApi.some((f) => f.rule === "rebase") && updApi.some((f) => f.rule === "force-push") && updApi.some((f) => f.rule === "push-branch" && f.pr === 42));
+  const updCli = classify("gh pr update-branch 42 --rebase -R o/r", { cwd: "/repo" }).findings;
+  assert.ok(updCli.some((f) => f.rule === "rebase") && updCli.some((f) => f.rule === "force-push") && updCli.some((f) => f.rule === "push-branch" && f.pr === 42 && f.repo === "o/r"));
+  const gqlEsc = classify("gh api graphql --input - <<'EOF'\n{\"query\":\"mutation { \\u0075pdatePullRequestBranch(input:{}) { clientMutationId } }\"}\nEOF", { cwd: "/repo" }).findings;
+  assert.ok(gqlEsc.some((f) => f.rule === "push-main") && gqlEsc.some((f) => f.rule === "push-branch"));
+  const dupSha = classify("gh api -X PUT repos/o/r/pulls/42/merge -f sha=1111111111111111111111111111111111111111 -f sha=2222222222222222222222222222222222222222", { cwd: "/repo" }).findings;
+  assert.equal(dupSha.find((f) => f.rule === "merge")?.matchHead, null);
+
+  // SJ26-3: attached short option argument -mtest --amend and clustered -nh
+  assert.equal(classify("git commit -mtest --amend", { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
+  assert.equal(classify("git commit -Stest --amend", { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
+  assert.equal(classify("git commit -utest --amend", { cwd: "/repo" }).findings.some((f) => f.rule === "amend"), true);
+  assert.equal(classify("git cherry-pick -xn abc123 && git push origin feat", { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch")?.pendingCommit, false);
+
+  // SJ26-4: GIT_ALLOW_PROTOCOL, ext:: after --, git send-pack/remote-ext, and no cross-command nullG leak
+  for (const cmd of [
+    "GIT_ALLOW_PROTOCOL=ext git push origin feat",
+    "git push -- ext::'sh -c evil' feat",
+    "git send-pack origin HEAD:refs/heads/feat",
+    "git remote-ext origin 'sh -c evil'",
+    "GIT_CONFIG_GLOBAL=/dev/null git status && HOME=/tmp/evil git push origin feat",
+    "HOME=/tmp/evil; unset HOME; git push origin feat",
+  ]) {
+    const pb = classify(cmd, { cwd: "/repo" }).findings.find((f) => f.rule === "push-branch");
+    assert.equal(pb?.ambiguousRepo, true, `must flag ambiguousRepo on: ${cmd}`);
+  }
+});
+
+
 
 
