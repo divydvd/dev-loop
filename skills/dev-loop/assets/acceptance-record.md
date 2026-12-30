@@ -27,7 +27,7 @@
 - Overall assignment: <status, remaining scope, and required final integration checks; separate from milestone status>
 
 ### Compact test matrix
-<For substantive changes only. Use detailed cases instead when risk or complexity requires them.>
+<For substantive changes only. Commit planned `not run` / `none` rows before Step 6 `Verify`; record final `HEAD` results and tested identities in `assets/pr-body.md`, `work_ledger_record`, and the untracked execution ledger without a post-Verify SHA-chase commit. Use detailed cases instead when risk or complexity requires them.>
 
 | Case | Requirement / risk | Required? | Setup / input | Expected result | Method | Test location | Status | Evidence | Tested identity |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -94,13 +94,25 @@ npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 7
 npx github:divydvd/dev-loop metrics --repo <owner/repo> --days 30 --checkout . --format json
 ```
 
+## Pre-push check and Revert-to-Red
+
+Verify clean-worktree `HEAD`, route-aware production line budgets, zero post-Verify SHA-chase commits, open-PR Copilot review caps (`3` rounds), and isolated `Revert-to-Red` bug-fix test sensitivity before `git push`:
+
+```bash
+# Feature or refactor pre-push check
+npx github:divydvd/dev-loop pre-push --repo-root . --base origin/main --route feature --json
+
+# Bug fix pre-push check with isolated Revert-to-Red verification
+npx github:divydvd/dev-loop pre-push --repo-root . --base origin/main --route bug --test-cmd "npm test" --json
+```
+
 ## What is in this repo
 
 | Part | Path | Job |
 | --- | --- | --- |
 | Core rules & host sync | `com.github.copilot/rules/core.mdc`, `dev-loop-context.md`, `scripts/sync-host-core.mjs` | Single `44`-line standing rule set synced across Copilot, Claude Code (`.claude-plugin/`), and Gemini CLI (`gemini-extension.json`). |
 | Skills | `skills/dev-loop/`, `skills/design-review/`, `skills/flow-docs/`, `skills/infra-review/` | Task loop, pre-approval design review, `docs/flows/` maintenance, and weekly evidence-driven process review. |
-| Project CLI & metrics | `package.json`, `scripts/dev-loop-cli.mjs`, `scripts/init-project.mjs`, `scripts/collect-metrics.mjs` | Zero-dependency `npx` entry points for `dev-loop init` and `dev-loop metrics`. |
+| Project CLI & metrics | `package.json`, `scripts/dev-loop-cli.mjs`, `scripts/init-project.mjs`, `scripts/collect-metrics.mjs`, `scripts/pre-push-check.mjs` | Zero-dependency `npx` entry points for `dev-loop init`, `dev-loop metrics`, `dev-loop pack`, and `dev-loop pre-push`. |
 | Plugin check & benchmark | `scripts/check.mjs`, `scripts/run-benchmark.mjs` | Manifest/rule/startup-budget validator and isolated `B1`–`B6` anti-tampering harness benchmark. |
 | Work-ledger source | `tools/work-ledger/` | Optional, advanced owner-only `@github/copilot-sdk/extension` tool; external community plugin users do not install it, the plugin does not load it, and it does not run on Claude Code or Gemini CLI. |
 

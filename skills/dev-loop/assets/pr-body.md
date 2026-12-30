@@ -18,7 +18,7 @@
 | Device test | <scenario, or "not needed: reason"> | <pass, fail, or waived (<raw status>), and a note> | `<sha7>` |
 
 ## Test coverage
-<Link or include the saved matrix. Use portable paths or evidence links, not machine-specific session paths.
+<Include the saved matrix with final case statuses and `Tested identity` SHAs here when the committed plan matrix holds pre-Verify `not run` / `none` rows. Use portable paths or evidence links, not machine-specific session paths.
 For a harmless spelling or formatting change, write "not applicable: harmless edit".>
 - Acceptance mapping: <each acceptance condition -> case IDs and actual evidence; include important risks>
 - Regression selection: <inventory path; selected permanent case IDs and levels -> current evidence; triggers/exclusions; inventory updates or reason unchanged; missing setup/coverage gaps>

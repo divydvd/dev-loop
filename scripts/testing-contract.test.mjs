@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { scanFlowDrift } from "../skills/flow-docs/scripts/scan-flow-drift.mjs";
+import { runPrePushCli } from "../skills/dev-loop/scripts/pre-push-check.mjs";
 
 const read = (path) => {
   const url = new URL(`../${path}`, import.meta.url);
@@ -1010,3 +1011,141 @@ test("refactor route wires characterization tests, Two-Hats separation, upfront 
   assert.match(budgetTdd, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
   assert.match(guidance, /pure `Refactor`[\s\S]*Risky areas[\s\S]*characterization tests/i);
 });
+
+test("M1-T6: SKILL.md, testing.md, host guides, templates, and check.yml wire pre-push-check.mjs, Revert-to-Red, and zero SHA-chase commits", () => {
+  const verifySection = skill.split("## 6. Verify")[1]?.split("## 7. Ship")[0] ?? "";
+  const shipSection = skill.split("## 7. Ship")[1]?.split("## After an authorized merge")[0] ?? "";
+  const planCases = guidance.split("## Plan the cases")[1]?.split("## User-POV feature map")[0] ?? "";
+  const verifyReport = guidance.split("## Verify and report")[1]?.split("## Conclusion")[0] ?? "";
+
+  let prePushUsage = "";
+  assert.equal(runPrePushCli(["--help"], { stdout: (s) => { prePushUsage += s; } }), 0);
+
+  for (const [label, sec] of [["SKILL.md ## 6. Verify", verifySection], ["SKILL.md ## 7. Ship", shipSection], ["testing.md ## Verify and report", verifyReport]]) {
+    assert.match(sec, /scripts\/pre-push-check\.mjs/, `${label} must invoke scripts/pre-push-check.mjs`);
+    assert.match(sec, /--repo-root <repo-root>/, `${label} must pass --repo-root <repo-root>`);
+    assert.match(sec, /--test-cmd/, `${label} must document --test-cmd`);
+    assert.match(sec, /--skip-revert-to-red/, `${label} must document --skip-revert-to-red`);
+    for (const cmdMatch of sec.matchAll(/`node <dev-loop-skill-dir>\/scripts\/pre-push-check\.mjs[^`]*`/g)) {
+      for (const [flag] of cmdMatch[0].matchAll(/--[a-z-]+/g)) {
+        assert.ok(prePushUsage.includes(flag), `${label} documents unknown pre-push-check.mjs flag ${flag}`);
+      }
+    }
+  }
+  assert.match(verifySection, /Revert-to-Red/i);
+  assert.match(verifySection, /SHA-chase/i);
+  assert.match(shipSection, /--owner-extra-round/);
+  assert.match(
+    shipSection,
+    /direct typed owner[\s\S]*active chat[\s\S]*(?:never|not).*PR comments/i,
+    "SKILL.md ## 7. Ship must scope --owner-extra-round to one extra round after a direct typed owner chat message (never PR comments, issues, or relays)",
+  );
+  assert.doesNotMatch(shipSection, /--review-again-approved/);
+  assert.match(shipSection, /non-zero|stop before `git push`/i);
+  assert.match(shipSection, /SHA-chase/i);
+
+  assert.match(planCases, /before.*Verify[\s\S]*SHA-chase/i);
+  assert.match(verifyReport, /Revert-to-Red/i);
+  assert.match(verifyReport, /SHA-chase/i);
+
+  for (const hostPath of [
+    "skills/dev-loop/references/hosts/README.md",
+    "skills/dev-loop/references/hosts/claude.md",
+    "skills/dev-loop/references/hosts/gemini.md",
+  ]) {
+    const hostDoc = read(hostPath);
+    assert.doesNotMatch(
+      hostDoc,
+      /in the committed plan(?: or execution)? ledger/i,
+      `${hostPath} must not instruct post-Verify SHA edits to the committed plan`,
+    );
+    assert.match(hostDoc, /SHA-chase|pre-push-check\.mjs/i, `${hostPath} must guard against post-Verify SHA-chase commits`);
+  }
+  const infraSkill = read("skills/infra-review/SKILL.md");
+  assert.doesNotMatch(infraSkill, /committed plan ledger/i);
+
+  assert.match(acceptance, /SHA-chase/i);
+  assert.match(matrix, /SHA-chase/i);
+  assert.match(pr.split("## Test coverage")[1]?.split("## Device handoff")[0] ?? "", /not run|Tested identity|final case statuses/i);
+
+  const workflow = read(".github/workflows/check.yml");
+  assert.match(workflow, /node --test scripts\/pre-push-check\.test\.mjs/);
+});
+
+test("M1-T8: README, application-checks, CHANGELOG 0.5.37, and all 6 manifests document pre-push-check.mjs and Revert-to-Red without local OS paths", () => {
+  const readme = read("README.md");
+  assert.match(readme, /dev-loop pre-push|scripts\/pre-push-check\.mjs/);
+
+  const appChecks = read("docs/reference/application-checks.md");
+  const ruleMap = appChecks.split("## Rule/check map")[1]?.split(/\n#{2,3} /)[0] ?? "";
+  assert.match(ruleMap, /skills\/dev-loop\/scripts\/pre-push-check\.mjs/);
+  assert.match(ruleMap, /scripts\/pre-push-check\.test\.mjs/);
+  assert.match(ruleMap, /scripts\/dev-loop-cli\.test\.mjs/);
+
+  const prePushDoc = appChecks.split("## Pre-push checks and Revert-to-Red")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(prePushDoc.length > 0, "application-checks.md must include ## Pre-push checks and Revert-to-Red");
+  assert.match(prePushDoc, /### Abstract/);
+  assert.match(prePushDoc, /### Application checks/);
+  assert.match(prePushDoc, /### Conclusion/);
+  for (const id of ["PP-S1", "PP-S2", "PP-S3"]) {
+    assert.match(prePushDoc, new RegExp(`\\b${id}\\b`), `Pre-push section must document ${id}`);
+  }
+
+  const changelog0537 = read("CHANGELOG.md").split("## 0.5.37 (")[1]?.split("\n## ")[0] ?? "";
+  assert.ok(changelog0537.length > 0, "CHANGELOG.md must include ## 0.5.37");
+  assert.match(changelog0537, /pre-push-check\.mjs/);
+  assert.match(changelog0537, /Revert-to-Red/);
+  assert.match(changelog0537, /SHA-chase/);
+  assert.doesNotMatch(changelog0537, /--revert-timeout-ms|paginated REST|--find-renames=0|commit-subject keywords/i);
+
+  let prePushUsage = "";
+  assert.equal(runPrePushCli(["--help"], { stdout: (s) => { prePushUsage += s; } }), 0);
+  assert.doesNotMatch(prePushDoc, /--revert-timeout-ms|classifyChangedPath|copilotCap\.ok/);
+  assert.match(prePushDoc, /--timeout-ms/);
+  assert.match(prePushDoc, /isTestFilePath/);
+  assert.match(prePushDoc, /checks\.reviewRounds\.ok/);
+  assert.match(prePushDoc, /checks\.revertToRed\.ok/);
+  for (const [label, text] of [
+    ["application-checks.md Pre-push", prePushDoc],
+    ["CHANGELOG.md 0.5.37 What", changelog0537.split("- **Why:**")[0] ?? ""],
+  ]) {
+    for (const [flag] of text.matchAll(/--[a-z][a-z-]*/g)) {
+      if (flag === "--offline" || prePushUsage.includes(flag)) continue;
+      assert.fail(`${label} references unimplemented pre-push CLI flag: ${flag}`);
+    }
+  }
+
+  const parseSemver = (v) => String(v).split(".").map((n) => Number.parseInt(n, 10));
+  const atLeast0537 = (v) => {
+    const [maj, min, pat] = parseSemver(v);
+    return maj > 0 || (maj === 0 && (min > 5 || (min === 5 && pat >= 37)));
+  };
+  const pkgVer = JSON.parse(read("package.json")).version;
+  assert.ok(atLeast0537(pkgVer), `package.json version ${pkgVer} must be >= 0.5.37`);
+  for (const rel of ["plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json"]) {
+    assert.equal(JSON.parse(read(rel)).version, pkgVer, `${rel} must match package.json version`);
+  }
+  for (const rel of [".github/plugin/marketplace.json", ".claude-plugin/marketplace.json"]) {
+    const mp = JSON.parse(read(rel));
+    assert.equal(mp.metadata?.version, pkgVer, `${rel} metadata.version must match`);
+    assert.equal(mp.plugins?.[0]?.version, pkgVer, `${rel} plugins[0].version must match`);
+  }
+
+  for (const rel of [
+    "README.md",
+    "CHANGELOG.md",
+    "docs/reference/application-checks.md",
+    "docs/superpowers/specs/2026-12-28-speed-and-revert-to-red-design.md",
+    "docs/superpowers/plans/2026-12-28-pre-push-revert-to-red-m1.md",
+    "skills/dev-loop/SKILL.md",
+    "skills/dev-loop/references/testing.md",
+    "skills/dev-loop/scripts/pre-push-check.mjs",
+  ]) {
+    assert.doesNotMatch(
+      read(rel),
+      /\/(?:Users|home|Volumes)\/[A-Za-z0-9][A-Za-z0-9._-]*|C:\\Users\\[A-Za-z0-9][A-Za-z0-9._-]*/,
+      `${rel} must not contain local machine OS paths`,
+    );
+  }
+});
+

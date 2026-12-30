@@ -593,5 +593,28 @@ process.stdout.write(JSON.stringify({ prs: [], truncated: false }));
   assert.ok(!badManifestErr.join("").includes("AbCd1234"), `leaked JSON excerpt secret in metrics stderr: ${badManifestErr.join("")}`);
 });
 
+test("M1-T1-CLI: dev-loop pre-push subcommand dispatches help, passing checks, and unknown command lists pre-push", (t) => {
+  const { root } = makePackRepo(t);
+
+  const helpOut = [];
+  assert.equal(runDevLoopCli(["pre-push", "--help"], { stdout: (s) => helpOut.push(s), stderr: () => {} }), 0);
+  assert.match(helpOut.join("\n"), /--route/);
+
+  const jsonOut = [];
+  assert.equal(
+    runDevLoopCli(["pre-push", "--repo-root", root, "--base", "main", "--route", "feature", "--offline", "--json"], {
+      stdout: (s) => jsonOut.push(s),
+      stderr: () => {},
+    }),
+    0
+  );
+  assert.equal(JSON.parse(jsonOut.join("\n")).ok, true);
+
+  const unknownErr = [];
+  assert.equal(runDevLoopCli(["bogus"], { stdout: () => {}, stderr: (s) => unknownErr.push(s) }), 1);
+  assert.match(unknownErr.join("\n"), /pre-push/);
+});
+
+
 
 

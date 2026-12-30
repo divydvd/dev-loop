@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import { runMetricsCli } from "./collect-metrics.mjs";
 import { isDirectCliExecution, runInitCli } from "./init-project.mjs";
 import { loadProjectPack, runPackCli, sanitizeSecretText } from "./pack-loader.mjs";
+import { runPrePushCli } from "./pre-push-check.mjs";
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const USAGE = [
@@ -16,6 +17,7 @@ const USAGE = [
   "  init --host copilot|claude|gemini [--dir <path>] [--force]   Initialize a repository for dev-loop",
   "  metrics [--repo <owner/repo>] [--days <n>] [--format markdown|json]  Collect objective dev-loop metrics",
   "  pack <init|check|validate|lock|run-validators> [options]     Validate, lock, or run .dev-loop/pack.json",
+  "  pre-push --route <feature|bug|refactor|trivial> [options]    Verify clean tree, budget, review cap, and Revert-to-Red",
   "  -h, --help      Show help",
   "  -v, --version   Show version",
 ].join("\n");
@@ -58,8 +60,9 @@ export function runDevLoopCli(argv = process.argv.slice(2), io = {}) {
   }
   if (cmd === "init") return runInitCli(argv.slice(1), io);
   if (cmd === "pack") return runPackCli(argv.slice(1), io);
+  if (cmd === "pre-push") return runPrePushCli(argv.slice(1), io);
   if (cmd === "metrics") return runMetricsWithOptionalPack(argv.slice(1), io);
-  stderr(`dev-loop error: unknown command "${cmd}". Expected "init", "metrics", or "pack".`);
+  stderr(`dev-loop error: unknown command "${cmd}". Expected "init", "metrics", "pack", or "pre-push".`);
   return 1;
 }
 
