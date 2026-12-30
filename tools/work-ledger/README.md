@@ -122,6 +122,13 @@ Direct legacy commands retain case and whitespace compatibility, including `guar
 Quoted, forwarded, agent, and initial messages still cannot change guard state.
 No new command writes the legacy `DISABLED` file.
 
+The `review-limit` check caps Copilot review rounds at `reviewCap` (default `3`) for each open pull request.
+It checks both `@copilot` review requests and `git push` commands that update an open pull request branch.
+Pushes to branches without an open pull request, closed or merged pull requests, `--dry-run`, `--delete`, and tag-only pushes pass.
+When GitHub cannot verify pull request state for a GitHub remote, `git push` fails closed unless a confirmed `review-limit` pause applies.
+Each typed `"review again #N"` owner approval allows one extra round (`git push` plus at most one `@copilot` request at the pushed commit).
+A failed `git push` keeps that approval unused for a retry.
+
 Repository pauses apply across worktrees that resolve to the same canonical GitHub repository.
 Policy uses the action repository, not a configured fallback repository.
 Git pushes through named remotes resolve their actual push URLs, including Git URL rewrites, not only their fetch URL.

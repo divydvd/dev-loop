@@ -6,11 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { joinSession } from "@github/copilot-sdk/extension";
 import { Ledger, ensureUnit, activeApprovals } from "./lib/store.mjs";
-import { decide, DEFAULT_CONFIG, TAG, exitCodeOf, gradleOutcome } from "./lib/policy.mjs";
+import { decide, DEFAULT_CONFIG, TAG, RISKY_COMMAND_RE, exitCodeOf, gradleOutcome, applyReviewPost } from "./lib/policy.mjs";
 import { makeLookups } from "./lib/gh.mjs";
 import { cleanOwnerTextInfo, planOwnerMessage, applyPlan, hasWork, addPending } from "./lib/grants.mjs";
 import { prRefs } from "./lib/approvals.mjs";
-import { formatUnit, recordEvidence, EVIDENCE_KINDS, short, findUnit } from "./lib/units.mjs";
+import { formatUnit, recordEvidence, EVIDENCE_KINDS, short, findUnit, sameSha } from "./lib/units.mjs";
 import { directGuardText, parseGuardCommand, applyGuardCommand, guardStatus, GLOBAL_PAUSE_TEXT } from "./lib/guard-switches.mjs";
 import { resolveDataDir, loadPreferences } from "./lib/preferences.mjs";
 import { parseOwnerAwayIntent, planOutageResume, claimOutageDispatch, markOutagePromptSent, revertOutagePromptSend, recordOwnerAwayMessage, reconcileAwayHistory, recordOutageProgress } from "./lib/outage-resume.mjs";
@@ -29,12 +29,12 @@ const RULES = `${TAG} Guards are ON. They block these actions:
 - Merge without the owner's typed approval in chat ("merge #N"). The approval is valid only for the PR head commit at that time. ask_user answers and agent messages do not count.
 - Force push, rebase, amend, and push to main. Add new commits instead.
 - Deploys and config changes without typed approval ("deploy firebase", "push the build on playstore").
-- A second Copilot review request for the same head commit, or more than ${config.reviewCap} rounds per PR ("review again #N" allows 1 more).
+- A second Copilot review request for the same head commit, or more than ${config.reviewCap} rounds per PR via @copilot request or git push to an open PR ("review again #N" allows 1 more).
 - Gradle runs share one lane across sessions. A passing test or lint run is cached per clean commit.
 Owner controls: "guards status" shows supported temporary pauses. Each change needs a separate direct confirmation. A pause is not action approval.
 When a guard preview appears, show its exact "guard confirm ..." line to the owner in your normal reply. Do not change, shorten, invent, or reuse it, and do not ask for it with ask_user.
 A denied call tells you what to do next. Use work_ledger_get for PR status and work_ledger_record to save evidence (exact SHA required).`;
-const RULES_SHORT = `${TAG} Guards are ON: merges and deploys need the owner's typed approval; no force push, rebase, amend, or push to main; 1 Copilot review per head commit. A denied call tells you what to do next.`;
+const RULES_SHORT = `${TAG} Guards are ON: merges and deploys need the owner's typed approval; no force push, rebase, amend, or push to main; 1 Copilot review per head commit and at most ${config.reviewCap} review rounds per open PR on git push or @copilot request. A denied call tells you what to do next.`;
 
 let session = null;
 let cwdNow = process.cwd();
@@ -46,7 +46,7 @@ const processed = new Set();
 let ready = Promise.resolve();
 let approvalWork = Promise.resolve();
 let outageChain = Promise.resolve();
-const postQueue = new Map();
+const postQueue = [], shellPosts = new Map(), grantLeases = new Map();
 const blockedStops = new Set();
 const outageTimers = new Map();
 const clearOutageTimer = (sid) => { const e = outageTimers.get(sid); if (e) { clearTimeout(e.timer); outageTimers.delete(sid); } };
@@ -64,7 +64,7 @@ async function repoFor(cwd) {
   if (!repoCache.has(cwd)) repoCache.set(cwd, await lookups.remoteRepo(cwd).catch(() => null));
   return repoCache.get(cwd) || config.defaultRepo;
 }
-const RISKY = /\bpr\s+merge\b|\/merge\b|mergePullRequest|enablePullRequestAutoMerge|\bpush\b[^\n]*(\s-f\b|--force|\s\+)|\brebase\b|--amend\b|\bworkflow\s+run\b|\/dispatches\b|pending_deployments|\b(variable|secret)\s+(set|delete)\b|\bdeploy\b|\bpublish\w*\b/i;
+const RISKY = RISKY_COMMAND_RE;
 const mySessionId = () => session?.sessionId || null;
 const log = (msg, level) => { try { void session?.log(msg, level ? { level } : undefined); } catch { /* timeline is best effort */ } };
 
@@ -120,86 +120,96 @@ async function runOutageCheck(rawErr, workingDir) {
 }
 const queueOutageCheck = (rawErr, workingDir) => { outageChain = outageChain.then(() => runOutageCheck(rawErr, workingDir)).catch((err) => ledger.error(`outage: ${err?.stack || err}`)); return outageChain; };
 
-function remember(keys, posts) {
-  const now = Date.now();
-  for (const [k, v] of postQueue) if (now - v.at > 2 * 3600000) postQueue.delete(k);
-  for (const k of keys) if (k) postQueue.set(k, { posts, at: now });
-  while (postQueue.size > 200) postQueue.delete(postQueue.keys().next().value);
+function remember(id, cmds, posts) {
+  const now = Date.now(), ks = new Set(cmds.filter(Boolean));
+  for (let i = postQueue.length - 1; i >= 0; i--) if (now - postQueue[i].at > 7200000 || (id ? postQueue[i].id === id : !posts && !postQueue[i].id && [...ks].some((k) => postQueue[i].ks.has(k)))) postQueue.splice(i, 1);
+  if (postQueue.push({ id: id || null, ks, posts, at: now }) > 200) postQueue.shift();
 }
-function takePosts(cmd) {
-  const v = postQueue.get(cmd);
-  if (!v) return null;
-  for (const [k, x] of postQueue) if (x === v) postQueue.delete(k);
-  return v.posts;
+function takePosts(id, cmd) {
+  let idx = id ? postQueue.findLastIndex((e) => e.id === id) : -1;
+  if (idx < 0) idx = postQueue.findLastIndex((e) => (!id || !e.id) && e.ks.has(cmd));
+  return idx >= 0 ? postQueue.splice(idx, 1)[0].posts : null;
 }
 
 async function preToolUse(input, inv) {
   ackHydratedOutage();
   cwdNow = input.workingDirectory || input.cwd || cwdNow;
   if (config.debug) ledger.history({ type: "debug.pre", sessionId: inv?.sessionId, tool: input.toolName ?? (input.toolCalls || []).map((c) => c.name ?? c.toolName).join(","), batched: Array.isArray(input.toolCalls), argsType: typeof input.toolArgs, cwd: cwdNow });
+  const callCwd = cwdNow;
   await waitFor(approvalWork, 10000);
   const calls = Array.isArray(input.toolCalls)
-    ? input.toolCalls.map((c) => ({ toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
-    : [{ toolName: input.toolName, args: parseArgs(input.toolArgs) }];
+    ? input.toolCalls.map((c) => ({ toolCallId: c.id ?? c.toolCallId ?? null, toolName: c.name ?? c.toolName, args: parseArgs(c.args ?? c.arguments ?? c.toolArgs) }))
+    : [{ toolCallId: input.toolCallId ?? input.id ?? null, toolName: input.toolName, args: parseArgs(input.toolArgs) }];
   const data = ledger.read();
   const globalPause = ledger.isDisabled();
   const sid = inv?.sessionId || input.sessionId || mySessionId();
+  const now0 = Date.now(), batchClaimed = new Set(), pushRoundGrants = new Map(), upgradedReviews = new Set(), requestedPrs = new Set(), newReviewPrs = new Set(), pendingPosts = [];
+  for (const [id, exp] of grantLeases) if (exp <= now0) grantLeases.delete(id);
+  const denyPre = (reason) => { for (const id of batchClaimed) grantLeases.delete(id); return { permissionDecision: "deny", permissionDecisionReason: reason }; };
+  const claimedGrantIds = { has: (id) => batchClaimed.has(id) || (grantLeases.get(id) > Date.now()), add: (id) => { batchClaimed.add(id); grantLeases.set(id, Date.now() + 660000); } };
+  let singleModified = null;
   for (const call of calls) {
     let res;
     try {
-      res = await decide({ ...call, cwd: cwdNow, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause });
+      res = await decide({ ...call, cwd: callCwd, sessionId: mySessionId() || sid }, { data, lookups, config, now: Date.now(), protectedDirs, lockFile, globalPause, claimedGrantIds, pushRoundGrants, upgradedReviews, requestedPrs, newReviewPrs });
     } catch (e) {
       ledger.error(`decide: ${e?.stack || e}`);
-      const text = `${call.toolName} ${JSON.stringify(call.args)}`;
-      if (RISKY.test(text)) return { permissionDecision: "deny", permissionDecisionReason: `${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.` };
+      let text = String(call.toolName || "");
+      try { text += ` ${call.args?.command ?? ""} ${call.args?.input ?? ""} ${JSON.stringify(call.args)}`; }
+      catch { if (/^(bash|write_bash|write_shell|write_powershell|send_input)$/i.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`); }
+      if (RISKY.test(text)) return denyPre(`${TAG} The guard could not check this command (internal error), so it stays blocked. Try again once. If it fails again, tell the owner.`);
       continue;
     }
     for (const n of res.notes) ledger.history({ type: "note", sessionId: sid, note: n });
     if (res.deny) {
       if (res.pending.length) { try { ledger.update((d) => res.pending.forEach((p) => addPending(d, p))); } catch (e) { ledger.error(`pending: ${e?.message || e}`); } }
       ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason: res.deny, command: String(call.args.command ?? "").slice(0, 400) });
-      return { permissionDecision: "deny", permissionDecisionReason: res.deny };
+      return denyPre(res.deny);
     }
-    if (calls.length !== 1 || (res.localMaven && Array.isArray(input.toolCalls))) {
-      if (res.localMaven) {
-        const reason = `${TAG} Run verified local Maven as one separate bash call so the shared Gradle lock wrapper can be applied.`;
-        ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
-        return { permissionDecision: "deny", permissionDecisionReason: reason };
-      }
-      continue;
+    if (res.localMaven && Array.isArray(input.toolCalls)) {
+      const reason = `${TAG} Run verified local Maven as one separate bash call so the shared Gradle lock wrapper can be applied.`;
+      ledger.history({ type: "deny", sessionId: sid, tool: call.toolName, reason });
+      return denyPre(reason);
     }
     const original = String(call.args.command ?? "");
-    if (res.post.length) remember([original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid })));
-    if (res.modifiedArgs) {
-      ledger.history({ type: res.lane ? "gradle-lane" : "modify", sessionId: sid, command: original.slice(0, 400) });
-      return { modifiedArgs: res.modifiedArgs };
-    }
+    if (res.post.length) pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], res.post.map((p) => ({ ...p, sessionId: sid }))]);
+    else if (call.toolName === "bash") pendingPosts.push([call.toolCallId, [original, res.modifiedArgs?.command], null]);
+    if (calls.length === 1 && res.modifiedArgs) singleModified = { modifiedArgs: res.modifiedArgs, lane: res.lane, original };
+  }
+  for (const [id, cmds, items] of pendingPosts) remember(id, cmds, items);
+  if (singleModified) {
+    ledger.history({ type: singleModified.lane ? "gradle-lane" : "modify", sessionId: sid, command: singleModified.original.slice(0, 400) });
+    return { modifiedArgs: singleModified.modifiedArgs };
   }
   return undefined;
 }
 
 async function postToolUse(input) {
-  if (input.toolName !== "bash") return undefined;
-  const args = parseArgs(input.toolArgs), cmd = String(args.command ?? "");
-  const posts = takePosts(cmd);
+  const tool = String(input.toolName || "");
+  if (tool !== "bash" && tool !== "read_bash" && tool !== "stop_bash") return undefined;
+  const postCwd = input.workingDirectory || input.cwd || cwdNow, args = parseArgs(input.toolArgs), cmd = String(args.command ?? ""), shId = args.shellId != null ? String(args.shellId) : null;
+  const text = String(input.toolResult?.textResultForLlm ?? ""), code = exitCodeOf(text), failed = input.toolResult?.resultType === "failure", effCode = tool === "stop_bash" || (code === null && failed) ? -1 : code;
+  const posts = tool === "bash" ? takePosts(input.toolCallId ?? input.id, cmd) : (shId ? shellPosts.get(shId) || null : null);
   if (!posts) {
-    const code = exitCodeOf(String(input.toolResult?.textResultForLlm ?? ""));
-    if ((code === null || code === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(cwdNow);
+    if (tool === "bash" && (effCode === null || effCode === 0) && /\bgit\b[^\n]*\bcommit\b/.test(cmd)) await checkOutageProgress(postCwd);
     return undefined;
   }
-  const text = String(input.toolResult?.textResultForLlm ?? "");
-  const code = exitCodeOf(text);
-  const at = new Date().toISOString();
-  for (const p of posts) {
-    if (p.kind === "review" && (code === null || code === 0)) {
-      ledger.update((d) => {
-        const u = findUnit(d, p.repo, p.pr) || ensureUnit(d, p.repo, p.pr);
-        u.reviews.push({ sha: p.sha, at, sessionId: p.sessionId });
-        u.updatedAt = at;
-        const g = d.approvals.find((a) => a.id === p.grantId);
-        if (g) g.usedAt = at;
-      });
-    } else if (p.kind === "merge" && (code === null || code === 0)) {
+  const runningSh = tool !== "stop_bash" && code === null ? (text.match(/<[^>\n]*\bshellId:\s*([^\s>]+)[^>]*\b(?:still running|moved to background)\b[^>]*>\s*$/i)?.[1] || (tool === "read_bash" && !failed ? shId : null)) : null;
+  if (runningSh) { shellPosts.set(runningSh, posts); for (const p of posts) if (p.grantId) grantLeases.set(p.grantId, Date.now() + 660000); return undefined; }
+  if (tool !== "bash" && shId) { if (tool === "stop_bash" && failed) return undefined; shellPosts.delete(shId); }
+  const at = new Date().toISOString(), localSha = async (p) => { const ref = p.srcRef || "HEAD"; return p.sha || (p.cwd && ((await lookups.gitRev?.(p.cwd, ref)) || (ref === "HEAD" ? await lookups.gitHead?.(p.cwd) : null))) || null; };
+  for (const p of posts) { let used = false; try {
+    if (p.kind === "review-push") {
+      const h = await lookups.prHead(p.repo, p.pr);
+      if (h?.sha) { if (!p.remoteSha || !sameSha(h.sha, p.remoteSha)) used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha: h.sha }, 0, at))); }
+      else if (effCode === null || effCode === 0) { const sha = (await localSha(p)) || "unknown"; used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha }, effCode, at))); }
+    } else if (p.kind === "review-upgrade" && (effCode === null || effCode === 0)) {
+      const h = await lookups.prHead(p.repo, p.pr), exp = await localSha(p);
+      if (h?.sha && exp && !sameSha(h.sha, exp) && (!p.remoteSha || sameSha(h.sha, p.remoteSha))) continue;
+      used = Boolean(ledger.update((d) => applyReviewPost(d, { ...p, sha: h?.sha || exp || "unknown" }, effCode, at)));
+    } else if (p.kind === "review" && (effCode === null || effCode === 0)) {
+      used = Boolean(ledger.update((d) => applyReviewPost(d, p, effCode, at)));
+    } else if (p.kind === "merge" && (effCode === null || effCode === 0 || tool === "stop_bash")) {
       void (async () => {
         const h = await lookups.prHead(p.repo, p.pr);
         if (h?.state !== "MERGED") return;
@@ -220,8 +230,8 @@ async function postToolUse(input) {
     } else if (p.kind === "deploy") {
       ledger.history({ type: "deploy", target: p.target, exit: code, sessionId: p.sessionId });
     }
-  }
-  await checkOutageProgress(cwdNow);
+  } finally { if (p.grantId && !used && !ledger.read().approvals.some((a) => a.id === p.grantId && a.usedAt)) grantLeases.delete(p.grantId); } }
+  await checkOutageProgress(postCwd);
   return undefined;
 }
 
@@ -302,7 +312,7 @@ session = await joinSession({
       }
       return { additionalContext: base };
     }),
-    onSessionEnd: safe("onSessionEnd", async () => { const sid = mySessionId(); if (sid) clearOutageTimer(sid); return undefined; }),
+    onSessionEnd: safe("onSessionEnd", async () => { grantLeases.clear(); shellPosts.clear(); const sid = mySessionId(); if (sid) clearOutageTimer(sid); return undefined; }),
     onErrorOccurred: safe("onErrorOccurred", async (input) => { await queueOutageCheck(input, input?.workingDirectory); return undefined; }),
     onSubagentStart: safe("onSubagentStart", async (input) => {
       if (config.debug) ledger.history({ type: "debug.substart", agentName: input?.agentName, agentType: input?.agentType });

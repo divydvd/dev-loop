@@ -148,11 +148,11 @@ test("rejects unknown runtime source even with a refreshed installed snapshot", 
 test("upgrades only the exact previous reviewed runtime release, including 11-to-13 read-only upgrades", async t => {
   const f = await fixture(t);
   const previous = fs.readFileSync(path.join(source, "PREVIOUS.sha256"), "utf8");
-  assert.equal(hash(previous), "68af23bda605a8f0d2cf844fbf9d87d2c9fe67d06ba989fb8d86fcfc7c0eedaa", "previous manifest is the PR #41 release");
+  assert.equal(hash(previous), "c9a0e75a5a8b71e29c8a8317b735026fefe72d23f2b2809b77df9c96bb01d445", "previous manifest matches pre-M2 SOURCE.sha256");
   const prevFiles = previous.trim().split("\n").map(line => line.slice(66));
-  assert.equal(prevFiles.length, 11);
-  assert.equal(prevFiles.includes("lib/outage-resume.mjs"), false);
-  assert.equal(prevFiles.includes("lib/preferences.mjs"), false);
+  assert.equal(prevFiles.length, 13);
+  assert.equal(prevFiles.includes("lib/outage-resume.mjs"), true);
+  assert.equal(prevFiles.includes("lib/preferences.mjs"), true);
 
   const installer = await import(`${pathToFileURL(path.join(f.candidate, "owner-install.mjs")).href}?previous`);
   for (const added of ["lib/outage-resume.mjs", "lib/preferences.mjs"]) {

@@ -52,6 +52,59 @@ test("literal URLs retain enforcement and named remotes use Git URL rewrites", a
   assert.equal(await lookups.scopeRepo(dir, "origin"), "example/push");
 });
 
+test("branch push checks effective push remote and fails closed on multi-destination GitHub remotes", async (t) => {
+  const { dir, git } = fixture(t);
+  git("checkout", "-b", "topic");
+  const baseLookups = makeLookups({ gh: null });
+  const makeDeps = () => ({
+    data: emptyLedger(),
+    config: { ...DEFAULT_CONFIG, reviewCap: 3 },
+    now: Date.now(),
+    lookups: {
+      ...baseLookups,
+      gitBranch: async () => "topic",
+      gitHead: async () => "a".repeat(40),
+      prPushState: async (repo, branch) => (
+        repo === "example/project" && branch === "topic"
+          ? { status: "ok", pr: { pr: 42, state: "OPEN", sha: "b".repeat(40), copilotRounds: 3 } }
+          : { status: "none", pr: null }
+      ),
+    },
+  });
+
+  // 1. Multi-destination remote including GitHub fails closed on both explicit and bare git push (even when fetch URL is non-GitHub)
+  git("remote", "set-url", "origin", "https://gitlab.com/example/mirror.git");
+  git("remote", "set-url", "--push", "origin", "https://gitlab.com/example/mirror.git");
+  git("remote", "set-url", "--add", "--push", "origin", "https://github.com/example/project.git");
+  const explicitMulti = await decide({ toolName: "bash", args: { command: "git push origin topic" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.ok(explicitMulti.deny, "explicit push to multi-URL GitHub remote must fail closed");
+  const bareMulti = await decide({ toolName: "bash", args: { command: "git push" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.ok(bareMulti.deny, "bare push to multi-URL GitHub remote must fail closed");
+
+  // 2. Non-GitHub origin with remote.pushDefault pointing to GitHub still enforces reviewCap on bare git push
+  git("remote", "remove", "origin");
+  git("remote", "add", "origin", "https://gitlab.com/example/mirror.git");
+  git("remote", "add", "ghmirror", "https://github.com/example/project.git");
+  git("config", "remote.pushDefault", "ghmirror");
+  const pushDefaultBlocked = await decide({ toolName: "bash", args: { command: "git push" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.ok(pushDefaultBlocked.deny, "bare push with remote.pushDefault -> GitHub must enforce reviewCap");
+
+  // 3. Pure non-GitHub remote allows both explicit and bare git push
+  git("config", "--unset", "remote.pushDefault");
+  const pureNonGhBare = await decide({ toolName: "bash", args: { command: "git push" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.equal(pureNonGhBare.deny, null);
+  const pureNonGhExplicit = await decide({ toolName: "bash", args: { command: "git push origin topic" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.equal(pureNonGhExplicit.deny, null);
+
+  // 4. Single-destination credentialed GitHub remote allows pushes below cap (new branch) and blocks at cap (topic)
+  git("remote", "set-url", "origin", "https://x-access-token:tok@GitHub.com/example/project.git/");
+  git("remote", "set-url", "--push", "origin", "https://x-access-token:tok@GitHub.com/example/project.git/");
+  const credNewBranch = await decide({ toolName: "bash", args: { command: "git push origin fresh-branch" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.equal(credNewBranch.deny, null, "credentialed single-URL GitHub remote must allow new branch push");
+  const credAtCap = await decide({ toolName: "bash", args: { command: "git push origin topic" }, cwd: dir, sessionId: "s1" }, makeDeps());
+  assert.match(credAtCap.deny || "", /#42 already had 3 Copilot review rounds/);
+});
+
 test("symlink plus parent traversal cannot transfer a pause through lexical path normalization", async (t) => {
   const { dir, git } = fixture(t);
   for (const name of ["base/target", "physical/child", "physical/target"]) fs.mkdirSync(path.join(dir, name), { recursive: true });
