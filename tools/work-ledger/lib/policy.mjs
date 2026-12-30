@@ -244,7 +244,7 @@ const roundSetSize = (ledgerRevs, ghRevs, ghAtHead, head, ghReq = false) => { co
 // ---------- rules ----------
 async function onMerge(f, ctx, res) {
   const { deps, cwd, sessionId } = ctx;
-  if (f.via === "graphql" || f.via === "curl" || f.unknownRef || f.unknownRepo || (!f.repo && f.envRepo)) {
+  if (f.via === "graphql" || f.via === "curl" || f.unknownRef || f.unknownRepo || (!f.repo && f.envRepo) || (f.current && (f.repo || f.branchSwitched || f.cwd === null))) {
     return deny(res, `Merge with an explicit PR number: gh pr merge <N> -R <owner/repo>. The guard must check the owner's approval for that PR. ${ASK}`);
   }
   const repo = await resolveRepo(f, cwd, deps);
@@ -276,7 +276,7 @@ async function onMerge(f, ctx, res) {
 
 async function onReview(f, ctx, res) {
   const { deps, cwd, sessionId } = ctx;
-  if (f.unknownRef || f.unknownRepo || (!f.repo && f.envRepo)) return deny(res, "Request Copilot reviews with an explicit PR number, for example: gh pr edit <N> -R <owner/repo> --add-reviewer @copilot. The guard counts review rounds per PR.");
+  if (f.unknownRef || f.unknownRepo || (!f.repo && f.envRepo) || (f.current && (f.repo || f.branchSwitched || f.cwd === null))) return deny(res, "Request Copilot reviews with an explicit PR number, for example: gh pr edit <N> -R <owner/repo> --add-reviewer @copilot. The guard counts review rounds per PR.");
   const repo = await resolveRepo(f, cwd, deps);
   const shared0 = repo && f.pr && f.andChain ? ctx.pushRoundGrants.get(`${String(repo).toLowerCase()}#${f.pr}`) : null, info = (repo ? await resolvePr(f, repo, cwd, deps) : null) || (shared0?.andChain === f.andChain ? shared0.prInfo : null);
   if (!info) return (!!ctx.deps.globalPause || !!f.repo) && await guardPaused("review-limit", f, ctx, res, repo) ? res : deny(res, `Cannot read PR ${f.pr ? `#${f.pr}` : f.branch || "(current)"} from GitHub, so the Copilot review request stays blocked (fail closed). Check the PR number and repo, then try again.`);
@@ -429,10 +429,10 @@ export async function decide(call, deps) {
         break;
       case "run-rerun": {
         const repo = await resolveRepo(f, cwd, deps);
-        const wf = repo && (f.runId || f.jobId) ? (f.runId ? await deps.lookups.runWorkflow(repo, f.runId, f.cwd || cwd) : await deps.lookups.jobWorkflow(repo, f.jobId)) : null;
+        const wf = repo && (f.runId || f.jobId) ? (f.jobId ? await deps.lookups.jobWorkflow(repo, f.jobId) : await deps.lookups.runWorkflow(repo, f.runId, f.cwd === undefined ? cwd : f.cwd)) : null;
         const t = wf ? deployTargetForWorkflow(wf, deps.config.deployWorkflows || undefined) : null;
         if (t) onDeploy(t, `re-run of "${wf}"`, ctx, res);
-        else if (!wf) deny(res, `Cannot verify workflow for re-run ${f.runId || f.jobId || "(unknown)"}, so the re-run stays blocked (fail closed). Specify -R <owner/repo> with a numeric run or job ID and check gh auth.`);
+        else if (!wf) deny(res, `Cannot verify workflow for re-run ${f.jobId || f.runId || "(unknown)"}, so the re-run stays blocked (fail closed). Specify -R <owner/repo> with a numeric run or job ID and check gh auth.`);
         break;
       }
       case "gradle": gradle.push(f); break;

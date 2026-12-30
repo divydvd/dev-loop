@@ -1345,6 +1345,27 @@ test("SJ29: +=/bare-export/sudo env wrappers, multi-heredoc/pipe-newline/0>&3, G
   assert.ok(classify("curl -X POST https://ghe.example.com/api/v3/repos/o/r/merges -d '{\"base\":\"main\",\"head\":\"feat\"}'", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"));
   assert.ok(classify("curl -K /tmp/curlrc https://api.github.com/repos/o/r/pulls", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
   assert.deepEqual(classify("curl -sX POST https://example.com/api/v1/items -d '{\"a\":1}'", { cwd: "/repo" }).findings, []);
+
+  // SJ30-1..SJ30-7 & SJ30-10: curl arity, -K/--expand-*, schemeless URLs, shWords quote-aware GraphQL exp, GHES #% & //, read-only/local UX, eval/source tainting
+  assert.ok(classify("curl -B -X PUT https://api.github.com/repos/example/project/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42));
+  assert.ok(classify("curl -B -X PUT https://api.github.com/repos/example/project/pulls/42/update-branch", { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch" && f.pr === 42));
+  assert.ok(classify("curl --quote -- --get -d '{\"ref\":\"refs/heads/main\"}' -X POST https://api.github.com/repos/example/project/git/refs", { cwd: "/repo" }).findings.some((f) => f.rule === "push-main"));
+  assert.deepEqual(classify("curl -b cookies.txt -c jar.txt https://api.github.com/repos/example/project/pulls/42", { cwd: "/repo" }).findings, []);
+  assert.ok(classify("curl -K - https://example.com <<'EOF'\nnext\nurl = \"https://api.github.com/repos/example/project/pulls/42/merge\"\nrequest = \"PUT\"\nEOF", { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('curl --variable a=api.github --variable b=.com --expand-url "https://{{a}}{{b}}/repos/example/project/pulls/42/update-branch" -X PUT https://example.com', { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch"));
+  assert.deepEqual(classify("curl -K ~/.curlrc https://example.com/health", { cwd: "/repo" }).findings, []);
+  assert.ok(classify("curl --proto-default https -X PUT api.github.com/repos/example/project/pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.pr === 42));
+  assert.ok(classify("curl --proto-default https -X PUT //api.github.com/repos/example/project/pulls/42/update-branch", { cwd: "/repo" }).findings.some((f) => f.rule === "push-branch" && f.pr === 42));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; curl "-d" "{\\"query\\":\\"query { viewer { login } } $EVIL\\"}" https://api.github.com/graphql', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.ok(classify('EVIL=\'mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }\'; gh api graphql -f \'query=\'"query { viewer { login } } $EVIL"', { cwd: "/repo" }).findings.some((f) => f.rule === "merge"));
+  assert.deepEqual(classify('gh api graphql -f query=\'query($pr:Int!){ node(id:"1") { id } }\' -F pr="$PR"', { cwd: "/repo" }).findings, []);
+  assert.ok(classify("curl -X PUT 'https://ghe.example.com/%61pi/v3/%72epos/o/r/pulls/42/merge#%zz'", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo));
+  assert.ok(classify("curl -X PUT https://ghe.example.com//repos//o//r//pulls/42/merge", { cwd: "/repo" }).findings.some((f) => f.rule === "merge" && f.unknownRepo));
+  assert.deepEqual(classify('curl -s "https://api.github.com/repos/divydvd/dev-loop/pulls/$PR"', { cwd: "/repo" }).findings, []);
+  assert.deepEqual(classify("curl -s http://localhost:4000/graphql -d @query.json", { cwd: "/repo" }).findings, []);
+  assert.equal(classify("HOME=/tmp/evil eval :; git push origin feat", { cwd: "/repo" }).over, true);
+  assert.ok(classify("source ./set-env.sh && gh pr edit 42 --add-reviewer @copilot", { cwd: "/repo" }).findings.some((f) => f.rule === "review-request" && f.envRepo && f.unknownRepo));
+  assert.deepEqual(classify('eval "$(brew shellenv)" && source ~/.zshrc && git status', { cwd: "/repo" }).findings, []);
 });
 
 

@@ -4358,6 +4358,32 @@ test("SJ29: protected-path +=/sudo enforcement, curl & gh repo sync review-cap e
   fOutage.deps.lookups.runWorkflow = async () => null;
   assert.ok((await decide({ toolName: "bash", args: { command: "gh pr edit 999 -R example/project --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fOutage.deps)).deny);
   assert.ok((await decide({ toolName: "bash", args: { command: "gh run rerun 999 -R example/project" }, cwd: "/project", sessionId: "s1" }, fOutage.deps)).deny);
+
+  // SJ30-5, SJ30-8, SJ30-9: run-rerun --job precedence, GH_HOST unknownRepo in resolveRepo, GHES PR URL pause isolation, and stale current-branch PR lookups
+  const fRerun = makePushFixture({ ghRounds: 0 });
+  fRerun.deps.lookups.runWorkflow = async () => "ci.yml";
+  fRerun.deps.lookups.jobWorkflow = async (_repo, jid) => jid === "22222" ? "deploy-firebase.yml" : "ci.yml";
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh run rerun 11111 --job 22222 -R example/project" }, cwd: "/project", sessionId: "s1" }, fRerun.deps)).deny, "--job deploy workflow must not be masked by <run-id>");
+  assert.ok((await decide({ toolName: "bash", args: { command: "GH_HOST=ghe.example.com gh api -X POST repos/example/project/actions/runs/11111/rerun" }, cwd: "/project", sessionId: "s1" }, fRerun.deps)).deny, "GH_HOST gh api rerun must fail closed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "GH_HOST=ghe.example.com gh api -X POST repos/{owner}/{repo}/actions/runs/11111/rerun" }, cwd: "/project", sessionId: "s1" }, fRerun.deps)).deny, "GH_HOST gh api {owner}/{repo} rerun must fail closed");
+
+  const { applyGuardCommand, parseGuardCommand } = await import("./lib/guard-switches.mjs");
+  const fPauseIso = makePushFixture({ ghRounds: 0 });
+  for (const [idx, g] of ["rebase", "force-push", "push-main", "review-limit"].entries()) {
+    const prev = applyGuardCommand(fPauseIso.data, parseGuardCommand(`guard ${g} off in repository`), { owner: true, repo: "example/project", sessionId: "s1", messageId: `m-p${idx}a`, now: fPauseIso.deps.now - 10 + idx * 2 });
+    applyGuardCommand(fPauseIso.data, parseGuardCommand(prev.confirmation), { owner: true, repo: "example/project", sessionId: "s1", messageId: `m-p${idx}b`, now: fPauseIso.deps.now - 9 + idx * 2 });
+  }
+  assert.equal(Boolean((await decide({ toolName: "bash", args: { command: "gh pr update-branch https://github.com/example/project/pull/41 --rebase" }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny), false, "paused example/project allows its own PR");
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr update-branch https://ghe.example.com/secret/other/pull/42 --rebase" }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "GHES PR URL must not inherit local repo pauses");
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr update-branch HTTPS://github.com/secret/other/pull/42 --rebase" }, cwd: "/project", sessionId: "s1" }, fPauseIso.deps)).deny, "uppercase GitHub PR URL must resolve to secret/other, not local repo");
+
+  const fSw = makePushFixture({ ghRounds: 0 });
+  fSw.deps.lookups.prCurrent = async () => ({ pr: 41, sha: "1".repeat(40), state: "OPEN", repo: "example/project", copilotRounds: 0, copilotReviews: [] });
+  assert.ok((await decide({ toolName: "bash", args: { command: "git checkout feat2 && gh pr edit --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fSw.deps)).deny, "post-checkout implicit gh pr edit must fail closed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "git checkout feat2 && gh pr merge" }, cwd: "/project", sessionId: "s1" }, fSw.deps)).deny, "post-checkout implicit gh pr merge must fail closed");
+  assert.ok((await decide({ toolName: "bash", args: { command: "gh pr edit -R other/repo --add-reviewer @copilot" }, cwd: "/project", sessionId: "s1" }, fSw.deps)).deny, "implicit gh pr edit with -R must not read local prCurrent");
+  assert.equal(Boolean((await decide({ toolName: "bash", args: { command: "source venv/bin/activate && python3 app.py" }, cwd: "/project", sessionId: "s1" }, { ...fSw.deps, protectedDirs: ["/secret/work-ledger"] })).deny), false);
+  assert.equal(Boolean((await decide({ toolName: "bash", args: { command: 'eval "$(brew shellenv)" && node --test' }, cwd: "/project", sessionId: "s1" }, { ...fSw.deps, protectedDirs: ["/secret/work-ledger"] })).deny), false);
 });
 
 
