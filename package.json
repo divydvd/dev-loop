@@ -1,6 +1,6 @@
 {
   "name": "dev-loop",
-  "version": "0.5.37",
+  "version": "0.5.38",
   "description": "One-prompt software engineering workflow plugin and setup CLI for GitHub Copilot, Claude Code, and Gemini CLI.",
   "private": false,
   "license": "MIT",
@@ -16,6 +16,6 @@
   "scripts": {
     "canaries": "node scripts/run-canaries.mjs",
     "check": "node scripts/check.mjs",
-    "test": "node --test scripts/*.test.mjs tools/work-ledger/*.test.mjs"
+    "test": "node --test --test-concurrency=4 scripts/*.test.mjs tools/work-ledger/*.test.mjs"
   }
 }

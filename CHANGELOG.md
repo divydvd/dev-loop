@@ -2,6 +2,12 @@
 
 Each entry says what changed, why (the evidence), and how the next weekly review checks that the change helped.
 
+## 0.5.38 (2026-12-31)
+- **Limit local `npm test` to four test files at a time.**
+  - **What:** Set `--test-concurrency=4`. Keep both test groups, the existing timeouts, and CI unchanged.
+  - **Why:** [#82](https://github.com/divydvd/dev-loop/pull/82) and [#83](https://github.com/divydvd/dev-loop/pull/83) report the same 60-second work-ledger host test timeout. The full suite in #83 passed with four workers.
+  - **Check:** Run `node scripts/check.mjs` and `npm test`. Next week, count host test timeouts during `npm test`. The target is zero.
+
 ## 0.5.37 (2026-12-28)
 - **Add `dev-loop pre-push` (`pre-push-check.mjs`) for isolated `Revert-to-Red` bug-fix verification, zero post-Verify SHA-chase commits, route-aware size checks, and `3`-round Copilot review caps.**
   - **What:** Add `skills/dev-loop/scripts/pre-push-check.mjs`, repo-root wrapper `scripts/pre-push-check.mjs`, and `dev-loop pre-push` in `scripts/dev-loop-cli.mjs` (`--repo-root`, `--base`, `--head`, `--route`, `--test-cmd`, `--skip-revert-to-red`, `--repo`, `--pr`, `--offline`, `--owner-extra-round`, `--timeout-ms`, `--json`).
