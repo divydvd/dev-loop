@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -2613,6 +2613,113 @@ test("CLI entry resolves .bin symlinks and exports runMetricsCli with --help and
       assert.equal(timing.runMetricsCli(badArgs, { stderr: (s) => badErr.push(s), nowMs: fixedNowMs }), 1);
       assert.match(badErr.join("\n"), pattern);
     }
+
+    const outJsonPath = join(dir, "nested", "report.json");
+    const jsonOut = [];
+    const jsonErr = [];
+    assert.equal(
+      timing.runMetricsCli(["--output", outJsonPath, "--format", "json", ...emptyOpts], {
+        cwd: dir,
+        stdout: (s) => jsonOut.push(s),
+        stderr: (s) => jsonErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      0,
+    );
+    assert.equal(jsonOut.length, 0);
+    assert.match(jsonErr.join("\n"), /Wrote json report/);
+    const parsedJson = JSON.parse(readFileSync(outJsonPath, "utf8"));
+    assert.equal(typeof parsedJson.window, "object");
+
+    const outMdPath = join(dir, "report.md");
+    const mdOut = [];
+    const mdErr = [];
+    assert.equal(
+      timing.runMetricsCli(["-o", outMdPath, ...emptyOpts], {
+        cwd: dir,
+        stdout: (s) => mdOut.push(s),
+        stderr: (s) => mdErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      0,
+    );
+    assert.equal(mdOut.length, 0);
+    assert.match(mdErr.join("\n"), /Wrote markdown report/);
+    assert.match(readFileSync(outMdPath, "utf8"), /# /);
+
+    // Safety regressions:
+    // 1. Higher ancestor symlink (outsideDir <- ancestorLink/sub/report.md) must fail closed.
+    const outsideTarget = join(dir, "outside-target");
+    mkdirSync(outsideTarget, { recursive: true });
+    const ancestorLink = join(dir, "ancestor-link");
+    symlinkSync(outsideTarget, ancestorLink);
+    const ancErr = [];
+    assert.equal(
+      timing.runMetricsCli(["--output", join("ancestor-link", "sub", "nested", "report.md"), ...emptyOpts], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: (s) => ancErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      1,
+    );
+    assert.match(ancErr.join("\n"), /symlink/i);
+    assert.deepEqual(readdirSync(outsideTarget), []);
+
+    // 2. Dangling destination symlink must fail closed without creating the target.
+    const danglingTarget = join(dir, "nonexistent-target.md");
+    const danglingLink = join(dir, "dangling-report.md");
+    symlinkSync(danglingTarget, danglingLink);
+    const dangErr = [];
+    assert.equal(
+      timing.runMetricsCli(["--output", "dangling-report.md", ...emptyOpts], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: (s) => dangErr.push(s),
+        nowMs: fixedNowMs,
+      }),
+      1,
+    );
+    assert.match(dangErr.join("\n"), /symlink/i);
+
+    // 3. Partial/failed staged write must preserve existing bytes, permissions, and leave no temp files.
+    const guardedOutDir = join(dir, "guarded");
+    mkdirSync(guardedOutDir, { recursive: true });
+    const existingReport = join(guardedOutDir, "existing.md");
+    writeFileSync(existingReport, "ORIGINAL_REPORT_BYTES\n", "utf8");
+    chmodSync(existingReport, 0o640);
+    const beforeMode = statSync(existingReport).mode & 0o777;
+    const failErr = [];
+    assert.equal(
+      timing.runMetricsCli(["--output", join("guarded", "existing.md"), ...emptyOpts], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: (s) => failErr.push(s),
+        nowMs: fixedNowMs,
+        stageWrite: (tmpPath) => {
+          writeFileSync(tmpPath, "PARTIAL_", "utf8");
+          throw new Error("simulated partial write failure");
+        },
+      }),
+      1,
+    );
+    assert.match(failErr.join("\n"), /simulated partial write failure/);
+    assert.equal(readFileSync(existingReport, "utf8"), "ORIGINAL_REPORT_BYTES\n");
+    assert.equal(statSync(existingReport).mode & 0o777, beforeMode);
+    assert.deepEqual(readdirSync(guardedOutDir), ["existing.md"]);
+
+    // Successful overwrite preserves existing file permissions as well.
+    assert.equal(
+      timing.runMetricsCli(["--output", join("guarded", "existing.md"), ...emptyOpts], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: () => {},
+        nowMs: fixedNowMs,
+      }),
+      0,
+    );
+    assert.match(readFileSync(existingReport, "utf8"), /# /);
+    assert.equal(statSync(existingReport).mode & 0o777, beforeMode);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
